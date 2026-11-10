@@ -1,0 +1,7 @@
+[package]
+name = "computharp-udp"
+description = "UDP phone touch receiver for Computharp"
+edition = "2024"
+
+[dependencies]
+computharp-core = { path = "../computharp-core" }

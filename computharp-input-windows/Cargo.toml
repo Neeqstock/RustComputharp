@@ -1,0 +1,14 @@
+[package]
+name = "computharp-input-windows"
+description = "Windows Raw Input keyboard source for Computharp"
+edition = "2024"
+
+[dependencies]
+computharp-core = { path = "../computharp-core" }
+windows = { version = "0.59", features = [
+    "Win32_UI_Input",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Foundation",
+    "Win32_System_LibraryLoader",
+    "Win32_Graphics_Gdi",
+] }

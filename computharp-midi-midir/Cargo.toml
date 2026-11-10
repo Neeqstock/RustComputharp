@@ -1,0 +1,8 @@
+[package]
+name = "computharp-midi-midir"
+description = "MIDI output adapter using midir for Computharp"
+edition = "2024"
+
+[dependencies]
+computharp-core = { path = "../computharp-core" }
+midir = "0.8"

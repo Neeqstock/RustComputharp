@@ -1,0 +1,8 @@
+[package]
+name = "computharp-input-linux"
+description = "Linux evdev keyboard source for Computharp"
+edition = "2024"
+
+[dependencies]
+computharp-core = { path = "../computharp-core" }
+evdev = "1.4"

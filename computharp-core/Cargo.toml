@@ -1,0 +1,6 @@
+[package]
+name = "computharp-core"
+description = "Core instrument logic for Computharp: music theory, keyboard state, view model"
+edition = "2024"
+
+[dependencies]

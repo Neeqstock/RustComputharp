@@ -1,0 +1,15 @@
+{
+    "rust-analyzer.serverPath": "rust-analyzer",
+    "rust-analyzer.check.command": "check",
+    "rust-analyzer.check.extraArgs": [],
+    "rust-analyzer.linkedProjects": [],
+    "rust-analyzer.cargo.loadOutDirsFromCheck": true,
+    "rust-analyzer.procMacro.attributes": [
+        "derive",
+        "macro_export",
+        "proc_macro"
+    ],
+    "files.associations": {
+        "*.rs": "rust"
+    }
+}

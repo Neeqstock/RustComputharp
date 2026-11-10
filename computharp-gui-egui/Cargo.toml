@@ -1,0 +1,9 @@
+[package]
+name = "computharp-gui-egui"
+description = "egui GUI adapter for Computharp"
+edition = "2024"
+
+[dependencies]
+computharp-core = { path = "../computharp-core" }
+egui = "0.29"
+eframe = "0.29"

@@ -1,0 +1,18 @@
+use crate::keyboard::KeyPressState;
+
+/// A raw key event from a physical keyboard.
+/// The device_name is used to discriminate between multiple keyboards.
+#[derive(Debug, Clone)]
+pub struct RawKeyEvent {
+    pub device_name: String,
+    pub key_code: u16,
+    pub state: KeyPressState,
+}
+
+/// Trait for raw keyboard input sources.
+/// Implemented per-OS: Windows (Raw Input API), Linux (evdev), macOS (IOKit).
+/// Core depends only on this trait — no OS-specific code.
+pub trait KeyboardSource: Send + 'static {
+    /// Poll for new raw key events. Returns all pending events.
+    fn poll_events(&mut self) -> Vec<RawKeyEvent>;
+}

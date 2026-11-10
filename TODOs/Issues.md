@@ -1,0 +1,2 @@
+- Keyboard is reversed: i want zxcvb row lower than asdfghj row, etc.
+- 

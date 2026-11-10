@@ -1,0 +1,18 @@
+[workspace]
+resolver = "2"
+members = [
+    "computharp-core",
+    "computharp-input-windows",
+    "computharp-midi-midir",
+    "computharp-gui-egui",
+    "computharp-udp",
+    "computharp",
+]
+# computharp-input-linux is Linux-only; add to members when building on Linux
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[profile.release]
+opt-level = 3
