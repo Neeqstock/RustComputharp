@@ -1,0 +1,8 @@
+[package]
+name = "computharp-gui-iced"
+description = "iced GUI adapter for Computharp (oldschool aesthetic)"
+edition = "2024"
+
+[dependencies]
+computharp-core = { path = "../computharp-core" }
+iced = "0.13"

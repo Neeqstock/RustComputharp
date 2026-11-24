@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["null_comptr_check"],"struct":["AccelerationStructure","Adapter","Api","BindGroup","BindGroupLayout","Buffer","CommandBuffer","CommandEncoder","ComputePipeline","Device","Fence","Instance","PipelineLayout","QuerySet","Queue","RenderPipeline","Sampler","ShaderModule","Surface","Texture","TextureView"]};

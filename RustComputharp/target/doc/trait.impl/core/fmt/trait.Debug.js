@@ -1,0 +1,9 @@
+(function() {
+    const implementors = Object.fromEntries([["iced",[["impl <a class=\"trait\" href=\"https://doc.rust-lang.org/1.99.1/core/fmt/trait.Debug.html\" title=\"trait core::fmt::Debug\">Debug</a> for <a class=\"enum\" href=\"iced/enum.Error.html\" title=\"enum iced::Error\">Error</a>",0],["impl <a class=\"trait\" href=\"https://doc.rust-lang.org/1.99.1/core/fmt/trait.Debug.html\" title=\"trait core::fmt::Debug\">Debug</a> for <a class=\"enum\" href=\"iced/window/icon/enum.Error.html\" title=\"enum iced::window::icon::Error\">Error</a>",0],["impl <a class=\"trait\" href=\"https://doc.rust-lang.org/1.99.1/core/fmt/trait.Debug.html\" title=\"trait core::fmt::Debug\">Debug</a> for <a class=\"struct\" href=\"iced/settings/struct.Settings.html\" title=\"struct iced::settings::Settings\">Settings</a>",0],["impl&lt;P: <a class=\"trait\" href=\"https://doc.rust-lang.org/1.99.1/core/fmt/trait.Debug.html\" title=\"trait core::fmt::Debug\">Debug</a> + Program&gt; <a class=\"trait\" href=\"https://doc.rust-lang.org/1.99.1/core/fmt/trait.Debug.html\" title=\"trait core::fmt::Debug\">Debug</a> for <a class=\"struct\" href=\"iced/application/struct.Application.html\" title=\"struct iced::application::Application\">Application</a>&lt;P&gt;",0],["impl&lt;P: <a class=\"trait\" href=\"https://doc.rust-lang.org/1.99.1/core/fmt/trait.Debug.html\" title=\"trait core::fmt::Debug\">Debug</a> + Program&gt; <a class=\"trait\" href=\"https://doc.rust-lang.org/1.99.1/core/fmt/trait.Debug.html\" title=\"trait core::fmt::Debug\">Debug</a> for <a class=\"struct\" href=\"iced/daemon/struct.Daemon.html\" title=\"struct iced::daemon::Daemon\">Daemon</a>&lt;P&gt;",0]]]]);
+    if (window.register_implementors) {
+        window.register_implementors(implementors);
+    } else {
+        window.pending_implementors = implementors;
+    }
+})()
+//{"start":59,"fragment_lengths":[1611]}

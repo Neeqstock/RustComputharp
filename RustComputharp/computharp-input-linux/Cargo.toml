@@ -1,0 +1,11 @@
+[package]
+name = "computharp-input-linux"
+description = "Linux evdev keyboard source for Computharp"
+version.workspace = true
+edition = "2024"
+
+[dependencies]
+computharp-core = { path = "../computharp-core" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+evdev = "0.13"

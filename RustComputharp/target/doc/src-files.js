@@ -1,0 +1,2 @@
+createSrcSidebar('[["iced",["",[["window",[],["icon.rs"]]],["application.rs","daemon.rs","error.rs","lib.rs","program.rs","settings.rs","time.rs","window.rs"]]]]');
+//{"start":19,"fragment_lengths":[141]}

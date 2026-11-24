@@ -1,0 +1,105 @@
+//! Linux evdev keyboard source for Computharp.
+//! Reads every keyboard under /dev/input/event* (needs membership of the `input` group)
+//! and emits events with Windows VK codes, as the core expects.
+
+#[cfg(target_os = "linux")]
+mod imp {
+    use computharp_core::input::{KeyboardSource, RawKeyEvent};
+    use computharp_core::keyboard::KeyPressState;
+    use evdev::{Device, EventSummary, KeyCode};
+    use std::sync::mpsc;
+    use std::thread;
+
+    pub struct EvdevInput {
+        receiver: mpsc::Receiver<RawKeyEvent>,
+    }
+
+    impl EvdevInput {
+        /// Spawns one reader thread per keyboard device found.
+        pub fn new() -> std::io::Result<Self> {
+            let (sender, receiver) = mpsc::channel();
+            let mut found = 0;
+            for (_, device) in evdev::enumerate() {
+                let is_keyboard = device
+                    .supported_keys()
+                    .is_some_and(|k| k.contains(KeyCode::KEY_A) && k.contains(KeyCode::KEY_SPACE));
+                if !is_keyboard {
+                    continue;
+                }
+                found += 1;
+                let sender = sender.clone();
+                thread::spawn(move || read_loop(device, sender));
+            }
+            if found == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "no readable keyboard in /dev/input (is the user in the `input` group?)",
+                ));
+            }
+            Ok(Self { receiver })
+        }
+    }
+
+    fn read_loop(mut device: Device, sender: mpsc::Sender<RawKeyEvent>) {
+        let name = device.name().unwrap_or("unknown").to_string();
+        loop {
+            let Ok(events) = device.fetch_events() else { return };
+            for ev in events {
+                if let EventSummary::Key(_, code, value) = ev.destructure() {
+                    let state = match value {
+                        0 => KeyPressState::Up,
+                        1 => KeyPressState::Down,
+                        _ => continue, // ignore auto-repeat
+                    };
+                    let Some(vk) = evdev_to_vk(code) else { continue };
+                    if sender.send(RawKeyEvent { device_name: name.clone(), key_code: vk, state }).is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    fn evdev_to_vk(code: KeyCode) -> Option<u16> {
+        use KeyCode as K;
+        Some(match code {
+            K::KEY_A => 0x41, K::KEY_B => 0x42, K::KEY_C => 0x43, K::KEY_D => 0x44, K::KEY_E => 0x45,
+            K::KEY_F => 0x46, K::KEY_G => 0x47, K::KEY_H => 0x48, K::KEY_I => 0x49, K::KEY_J => 0x4A,
+            K::KEY_K => 0x4B, K::KEY_L => 0x4C, K::KEY_M => 0x4D, K::KEY_N => 0x4E, K::KEY_O => 0x4F,
+            K::KEY_P => 0x50, K::KEY_Q => 0x51, K::KEY_R => 0x52, K::KEY_S => 0x53, K::KEY_T => 0x54,
+            K::KEY_U => 0x55, K::KEY_V => 0x56, K::KEY_W => 0x57, K::KEY_X => 0x58, K::KEY_Y => 0x59,
+            K::KEY_Z => 0x5A,
+            K::KEY_1 => 0x31, K::KEY_2 => 0x32, K::KEY_3 => 0x33, K::KEY_4 => 0x34, K::KEY_5 => 0x35,
+            K::KEY_6 => 0x36, K::KEY_7 => 0x37, K::KEY_8 => 0x38, K::KEY_9 => 0x39, K::KEY_0 => 0x30,
+            K::KEY_F1 => 0x70, K::KEY_F2 => 0x71, K::KEY_F3 => 0x72, K::KEY_F4 => 0x73,
+            K::KEY_F5 => 0x74, K::KEY_F6 => 0x75, K::KEY_F7 => 0x76, K::KEY_F8 => 0x77,
+            K::KEY_F9 => 0x78, K::KEY_F10 => 0x79, K::KEY_F11 => 0x7A, K::KEY_F12 => 0x7B,
+            K::KEY_COMMA => 0xBC, K::KEY_DOT => 0xBE, K::KEY_MINUS => 0xBD, K::KEY_SEMICOLON => 0xBA,
+            K::KEY_APOSTROPHE => 0xDE, K::KEY_SLASH => 0xBF, K::KEY_LEFTBRACE => 0xDB,
+            K::KEY_RIGHTBRACE => 0xDD, K::KEY_EQUAL => 0xBB,
+            K::KEY_LEFTCTRL => 0xA2, K::KEY_RIGHTCTRL => 0xA3, K::KEY_LEFTALT => 0xA4,
+            K::KEY_RIGHTALT => 0xA5, K::KEY_LEFTSHIFT => 0xA0, K::KEY_RIGHTSHIFT => 0xA1,
+            K::KEY_LEFTMETA => 0x5B, K::KEY_COMPOSE => 0x5D, K::KEY_SPACE => 0x20,
+            K::KEY_LEFT => 0x25, K::KEY_UP => 0x26, K::KEY_RIGHT => 0x27, K::KEY_DOWN => 0x28,
+            K::KEY_CAPSLOCK => 0x14, K::KEY_TAB => 0x09, K::KEY_ENTER => 0x0D,
+            K::KEY_BACKSPACE => 0x08, K::KEY_ESC => 0x1B, K::KEY_SYSRQ => 0x2C,
+            K::KEY_INSERT => 0x2D, K::KEY_DELETE => 0x2E, K::KEY_HOME => 0x24, K::KEY_END => 0x23,
+            K::KEY_PAGEUP => 0x21, K::KEY_PAGEDOWN => 0x22, K::KEY_NUMLOCK => 0x90,
+            K::KEY_KPPLUS => 0x6B, K::KEY_KPMINUS => 0x6D, K::KEY_KPSLASH => 0x6F,
+            K::KEY_KPASTERISK => 0x6A, K::KEY_KPDOT => 0x6E,
+            K::KEY_KP0 => 0x60, K::KEY_KP1 => 0x61, K::KEY_KP2 => 0x62, K::KEY_KP3 => 0x63,
+            K::KEY_KP4 => 0x64, K::KEY_KP5 => 0x65, K::KEY_KP6 => 0x66, K::KEY_KP7 => 0x67,
+            K::KEY_KP8 => 0x68, K::KEY_KP9 => 0x69,
+            _ => return None,
+        })
+    }
+
+    impl KeyboardSource for EvdevInput {
+        fn poll_events(&mut self) -> Vec<RawKeyEvent> {
+            self.receiver.try_iter().collect()
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub use imp::EvdevInput;

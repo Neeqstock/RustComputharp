@@ -1,0 +1,18 @@
+[workspace]
+resolver = "2"
+members = [
+    "computharp-core",
+    "computharp-input-windows",
+    "computharp-midi-midir",
+    "computharp-gui-iced",
+    "computharp-udp",
+    "computharp-input-linux",
+    "computharp",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[profile.release]
+opt-level = 3
