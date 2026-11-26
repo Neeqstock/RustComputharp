@@ -3,6 +3,16 @@
 ## Project identity
 Computharp is a software MIDI controller that turns PC keyboards into a musical instrument. It distinguishes between **multiple physical keyboards** and assigns controls to them independently (e.g. left hand on one keyboard, right hand on another). The layout is isomorphic: each key row is a "string" tuned by a configurable interval (default 3 semitones). Touchpad/mouse or phone touch acts as a violin bow for pressure control.
 
+## Rust workspace status
+- The Rust workspace is in this directory; run `cargo check --workspace --locked` and `cargo test -p computharp --locked` here.
+- The iced binary opens the first MIDI output, then starts the platform keyboard adapter. It displays startup errors if either fails. On each 10 ms tick it processes queued keyboard events; this is not a sub-millisecond input path.
+- The iced interface shows one shared Italian ISO keyboard, including a separate navigation cluster and numpad. Primary presses are white, secondary presses gray, and simultaneous presses are split. Main Return and numpad Enter have separate highlights but both act as selectors. Original wood textures are embedded from `computharp/Backgrounds`; scale colors use the primary layout.
+- Scale highlighting is off initially, as in the original. Hold Return and press a note to select its major scale; select the same root again to toggle major/minor. Return+1 through Return+6 also set the vertical interval (and horizontal interval to 1). The numpad selects scale roots; numpad multiply clears the scale.
+- On Linux the evdev adapter requires read access to `/dev/input/event*`; the `input` group provides broad access to input devices, including keystrokes. Devices are identified by event path for the current run. Assign keyboards with Insert (primary) and Delete (secondary). Hot-plugging requires a restart.
+- The MIDI output must already exist when the application starts; Page Up/Down refresh and cycle outputs when no notes are active. MIDI send failures are reported in the terminal. The Linux backend is ALSA MIDI; PipeWire's MIDI bridge can expose it to JACK, but native JACK and plugin formats are not implemented.
+- UDP phone touch is not connected to the binary. Mouse/phone bow behavior is not verified end-to-end. Windows input and real MIDI hardware have not been verified by the Linux build/test.
+- `computharp/` is a nested Git repository in this checkout; its Rust `Cargo.toml` and `src/` may be untracked there. Check both repositories' status before committing.
+
 ## Current codebase (C# / WPF, .NET 9)
 Location: `D:\github_c87\RustComputharp\Computharp\`
 - Solution references 3 sibling projects: `NITHlibrary`, `NITHemulation`, `NITHdmis`
@@ -101,20 +111,20 @@ egui_adapter.render(&mut ui, &view_model);
 | Music theory | NITHdmis.Music | custom enums (computharp-core/music.rs) |
 | Filters/mappers | NITHlibrary | custom (computharp-core/filter.rs) |
 
-### Milestones
+### Historical milestones (implementation claims, not end-to-end verification)
 1. ✅ Headless core crate (music theory, keyboard, layout, view model, filters, MIDI trait, function keys) — BUILT
 2. ✅ Raw input + two-keyboard discrimination (Windows) — BUILT (background thread with hidden message window)
 3. ✅ MIDI output via midir — BUILT
 4. ✅ GUI with key visualization, layout switching, scale selection (egui) — BUILT (key colors by note, repaint on state change)
 5. ✅ Bow modes (mouse/phone), pedals, drone, octave — BUILT (octave pedal retunes held notes, drone pedal clears previous drones, fuzzy scale selection)
 6. ✅ UDP phone touch input — BUILT (computharp-udp crate, port 20103)
-7. 🟡 Linux evdev adapter — BUILT (computharp-input-linux, in workspace, emits Windows VK codes; needs `input` group; not yet wired in main.rs). macOS still missing.
+7. 🟡 Linux evdev adapter — wired into the binary, emits Windows VK codes; requires device permissions. macOS still missing.
 
-### All milestones complete on Windows
-The app builds and runs. Keys light up with note colors, two keyboards can be assigned (Insert=Primary, Delete=Secondary), MIDI notes are sent, bow modes work, pedals work, scale selection toggles major/minor.
+### Integration status
+The binary now connects keyboard events to the core and the first MIDI output. The previous Windows-complete claim is unverified; several features, including phone touch, are not connected end-to-end.
 
 ### Known remaining issues
-- macOS input adapter not implemented; Linux adapter not yet wired into `computharp/src/main.rs` (main currently only uses Windows input/UDP types)
+- macOS input adapter not implemented; UDP phone touch is not wired into the binary
 - GUI renders keyboard rows reversed (F-row on top, Z-row at bottom) per TODOs/Issues.md
 
 ### Decisions

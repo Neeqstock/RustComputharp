@@ -10,6 +10,7 @@ pub trait MidiPort: Send + 'static {
     fn send_message(&mut self, byte1: u8, byte2: u8, byte3: u8);
     fn set_expression(&mut self, expression: u8);
     fn get_interfaces(&self) -> Vec<String>;
+    fn refresh_interfaces(&mut self) -> Result<(), String>;
     fn get_current_device_name(&self) -> Option<String>;
     fn set_output_device(&mut self, index: usize) -> bool;
 }

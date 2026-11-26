@@ -4,7 +4,7 @@
 
 #[cfg(target_os = "linux")]
 mod imp {
-    use computharp_core::input::{KeyboardSource, RawKeyEvent};
+    use computharp_core::input::{KeyboardSource, RawKeyEvent, NUMPAD_ENTER};
     use computharp_core::keyboard::KeyPressState;
     use evdev::{Device, EventSummary, KeyCode};
     use std::sync::mpsc;
@@ -19,7 +19,7 @@ mod imp {
         pub fn new() -> std::io::Result<Self> {
             let (sender, receiver) = mpsc::channel();
             let mut found = 0;
-            for (_, device) in evdev::enumerate() {
+            for (path, device) in evdev::enumerate() {
                 let is_keyboard = device
                     .supported_keys()
                     .is_some_and(|k| k.contains(KeyCode::KEY_A) && k.contains(KeyCode::KEY_SPACE));
@@ -28,7 +28,7 @@ mod imp {
                 }
                 found += 1;
                 let sender = sender.clone();
-                thread::spawn(move || read_loop(device, sender));
+                thread::spawn(move || read_loop(device, path.display().to_string(), sender));
             }
             if found == 0 {
                 return Err(std::io::Error::new(
@@ -40,10 +40,15 @@ mod imp {
         }
     }
 
-    fn read_loop(mut device: Device, sender: mpsc::Sender<RawKeyEvent>) {
-        let name = device.name().unwrap_or("unknown").to_string();
+    fn read_loop(mut device: Device, name: String, sender: mpsc::Sender<RawKeyEvent>) {
         loop {
-            let Ok(events) = device.fetch_events() else { return };
+            let events = match device.fetch_events() {
+                Ok(events) => events,
+                Err(error) => {
+                    eprintln!("Keyboard {name}: {error}");
+                    return;
+                }
+            };
             for ev in events {
                 if let EventSummary::Key(_, code, value) = ev.destructure() {
                     let state = match value {
@@ -74,14 +79,18 @@ mod imp {
             K::KEY_F1 => 0x70, K::KEY_F2 => 0x71, K::KEY_F3 => 0x72, K::KEY_F4 => 0x73,
             K::KEY_F5 => 0x74, K::KEY_F6 => 0x75, K::KEY_F7 => 0x76, K::KEY_F8 => 0x77,
             K::KEY_F9 => 0x78, K::KEY_F10 => 0x79, K::KEY_F11 => 0x7A, K::KEY_F12 => 0x7B,
-            K::KEY_COMMA => 0xBC, K::KEY_DOT => 0xBE, K::KEY_MINUS => 0xBD, K::KEY_SEMICOLON => 0xBA,
-            K::KEY_APOSTROPHE => 0xDE, K::KEY_SLASH => 0xBF, K::KEY_LEFTBRACE => 0xDB,
-            K::KEY_RIGHTBRACE => 0xDD, K::KEY_EQUAL => 0xBB,
+            K::KEY_COMMA => 0xBC, K::KEY_DOT => 0xBE, K::KEY_SLASH => 0xBD,
+            K::KEY_SEMICOLON => 0xC0, K::KEY_APOSTROPHE => 0xDE, K::KEY_BACKSLASH => 0xBF,
+            K::KEY_GRAVE => 0xDC, K::KEY_102ND => 0xE2,
+            K::KEY_LEFTBRACE => 0xBA, K::KEY_RIGHTBRACE => 0xBB,
+            K::KEY_MINUS => 0xDB, K::KEY_EQUAL => 0xDD,
             K::KEY_LEFTCTRL => 0xA2, K::KEY_RIGHTCTRL => 0xA3, K::KEY_LEFTALT => 0xA4,
             K::KEY_RIGHTALT => 0xA5, K::KEY_LEFTSHIFT => 0xA0, K::KEY_RIGHTSHIFT => 0xA1,
-            K::KEY_LEFTMETA => 0x5B, K::KEY_COMPOSE => 0x5D, K::KEY_SPACE => 0x20,
+            K::KEY_LEFTMETA => 0x5B, K::KEY_RIGHTMETA => 0x5C,
+            K::KEY_COMPOSE => 0x5D, K::KEY_SPACE => 0x20,
             K::KEY_LEFT => 0x25, K::KEY_UP => 0x26, K::KEY_RIGHT => 0x27, K::KEY_DOWN => 0x28,
             K::KEY_CAPSLOCK => 0x14, K::KEY_TAB => 0x09, K::KEY_ENTER => 0x0D,
+            K::KEY_KPENTER => NUMPAD_ENTER,
             K::KEY_BACKSPACE => 0x08, K::KEY_ESC => 0x1B, K::KEY_SYSRQ => 0x2C,
             K::KEY_INSERT => 0x2D, K::KEY_DELETE => 0x2E, K::KEY_HOME => 0x24, K::KEY_END => 0x23,
             K::KEY_PAGEUP => 0x21, K::KEY_PAGEDOWN => 0x22, K::KEY_NUMLOCK => 0x90,
@@ -97,6 +106,23 @@ mod imp {
     impl KeyboardSource for EvdevInput {
         fn poll_events(&mut self) -> Vec<RawKeyEvent> {
             self.receiver.try_iter().collect()
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn italian_physical_keys_map_to_distinct_original_key_codes() {
+            assert_eq!(evdev_to_vk(KeyCode::KEY_MINUS), Some(0xDB));
+            assert_eq!(evdev_to_vk(KeyCode::KEY_LEFTBRACE), Some(0xBA));
+            assert_eq!(evdev_to_vk(KeyCode::KEY_SEMICOLON), Some(0xC0));
+            assert_eq!(evdev_to_vk(KeyCode::KEY_GRAVE), Some(0xDC));
+            assert_eq!(evdev_to_vk(KeyCode::KEY_102ND), Some(0xE2));
+            assert_eq!(evdev_to_vk(KeyCode::KEY_ENTER), Some(0x0D));
+            assert_eq!(evdev_to_vk(KeyCode::KEY_KPENTER), Some(NUMPAD_ENTER));
+            assert_eq!(evdev_to_vk(KeyCode::KEY_RIGHTMETA), Some(0x5C));
         }
     }
 }

@@ -1,5 +1,8 @@
 use crate::keyboard::KeyPressState;
 
+/// Distinguishes the extended numpad Enter key from the main Return key.
+pub const NUMPAD_ENTER: u16 = 0x10D;
+
 /// A raw key event from a physical keyboard.
 /// The device_name is used to discriminate between multiple keyboards.
 #[derive(Debug, Clone)]

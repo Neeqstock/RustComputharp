@@ -14,6 +14,7 @@ pub struct ViewModel {
     pub scale: Option<ScaleView>,
     pub bow_mode: BowModeView,
     pub pressure: u8,
+    pub midi_output: Option<String>,
     pub master_pitch: i32,
     pub h_rule: i32,
     pub v_rule: i32,
@@ -25,6 +26,7 @@ pub struct KeyboardView {
     pub octave: i32,
     pub transp: i32,
     pub is_active: bool,
+    pub device_name: Option<String>,
     pub rows: Vec<Vec<KeyView>>,
     pub fun_keys: Vec<KeyView>,
 }
@@ -62,6 +64,7 @@ impl ViewModel {
                 octave: 0,
                 transp: 0,
                 is_active: true,
+                device_name: None,
                 rows: Vec::new(),
                 fun_keys: Vec::new(),
             },
@@ -70,6 +73,7 @@ impl ViewModel {
                 octave: 0,
                 transp: 0,
                 is_active: false,
+                device_name: None,
                 rows: Vec::new(),
                 fun_keys: Vec::new(),
             },
@@ -78,8 +82,9 @@ impl ViewModel {
             scale: None,
             bow_mode: BowModeView::Off,
             pressure: 127,
+            midi_output: None,
             master_pitch: 60,
-            h_rule: 3,
+            h_rule: 1,
             v_rule: 3,
         }
     }

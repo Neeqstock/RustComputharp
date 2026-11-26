@@ -2,7 +2,9 @@
 //! Uses the Windows Raw Input API (RegisterRawInputDevices + WM_INPUT)
 //! to discriminate between multiple physical keyboards.
 
-use computharp_core::input::{KeyboardSource, RawKeyEvent};
+#![cfg(target_os = "windows")]
+
+use computharp_core::input::{KeyboardSource, RawKeyEvent, NUMPAD_ENTER};
 use computharp_core::keyboard::KeyPressState;
 use std::ptr::null_mut;
 use std::sync::mpsc;
@@ -193,7 +195,11 @@ fn handle_raw_input(lparam: LPARAM) {
 
             let event = RawKeyEvent {
                 device_name,
-                key_code: keyboard.VKey as u16,
+                key_code: if keyboard.VKey == 0x0D && keyboard.Flags & 0x02 != 0 {
+                    NUMPAD_ENTER
+                } else {
+                    keyboard.VKey as u16
+                },
                 state,
             };
 
