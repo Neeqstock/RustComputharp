@@ -400,6 +400,10 @@ FodyWeavers.xsd
 # JetBrains Rider
 *.sln.iml
 
+# Legacy NITH projects and the original Computharp app.
+NITH*/
+/Computharp/
+
 # RustComputharp release packages are published assets.
 !RustComputharp/release/
 !RustComputharp/release/**
