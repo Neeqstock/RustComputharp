@@ -10,10 +10,58 @@ Computharp is a software MIDI controller that turns PC keyboards into a musical 
 - Scale highlighting is off initially, as in the original. Hold Return and press a note to select its major scale; select the same root again to toggle major/minor. Return+1 through Return+6 also set the vertical interval (and horizontal interval to 1). The numpad selects scale roots; numpad multiply clears the scale.
 - On Linux the evdev adapter requires read access to `/dev/input/event*`; the `input` group provides broad access to input devices, including keystrokes. Devices are identified by event path for the current run. Assign keyboards with Insert (primary) and Delete (secondary). Hot-plugging requires a restart.
 - The MIDI output must already exist when the application starts; Page Up/Down refresh and cycle outputs when no notes are active. MIDI send failures are reported in the terminal. The Linux backend is ALSA MIDI; PipeWire's MIDI bridge can expose it to JACK, but native JACK and plugin formats are not implemented.
-- UDP phone touch is not connected to the binary. Mouse/phone bow behavior is not verified end-to-end. Windows input and real MIDI hardware have not been verified by the Linux build/test.
+- UDP phone touch is not connected to the binary. Play modes are Off, PFP bow/pad/guitar and Touchpad bow/pad/guitar; the legacy Mouse and Phone modes have been removed. Use touchpad modes for raw Linux touchpad input. Windows input and real MIDI hardware have not been verified by the Linux build/test.
+- PFP bow/pad/guitar use a separately selected `midir` input, with editable channel/X-Y CC mapping and a vibrato toggle in iced. The pure-core `pfp` module handles touch gating, onset Y (20 ms deadline), bow speed/pressure and guitar priority. Input loss is checked every second; mode/input/mapping changes clear the touch. Defaults CC 40/41 are unverified. See `release/README.md` for setup and semantics. Linux virtual MIDI can be checked with `cargo test -p computharp-midi-midir --locked -- --ignored`; this does not verify the actual phone app or Windows loopback drivers.
+- Linux automatically exposes/selects the ALSA destination `Computharp:PFP input`. External source selection remains available; Windows requires an external loopback driver. Mapping changes retain the connection and discard older queued events by timestamp, rather than recreating the port and breaking patchbay routes. `cargo test -p computharp --locked -- --ignored` verifies the exposed input and mapping-change route stability without opening physical keyboards.
+- A pinned MIDI IN panel at the bottom of the window, in a white rectangular frame below the scrollable keyboard, shows unfiltered receive count, last-message preview and a 250 ms activity flash, plus the mapped PFP X/Y/touch/velocity levels. The adapter forwards previews of all incoming packet types (at most three bytes, no payload allocation); PFP mapping still only interprets Note On/Off and its configured CCs.
+- Linux MIDI input uses the `alsa` crate directly with local monotonic receive times. `midir` 0.9.1 panics inside its ALSA worker on events without a real-time timestamp; do not route Linux input back through that worker. MIDI output and Windows input still use `midir`. The ignored MIDI tests cover direct/tick-stamped input with no real-time timestamp, for both exposed destinations and source subscriptions.
 - `computharp/` is a nested Git repository in this checkout; its Rust `Cargo.toml` and `src/` may be untracked there. Check both repositories' status before committing.
+- Linux **Touchpad bow** reads normalized type-B evdev touch frames (monotonic hardware timestamps, single primary contact, no cursor warping) and shares PFP bow's note gating, onset Y velocity and speed-pressure mapping. Sensitivity and smoothing are adjustable in iced. Only one readable touchpad is supported. Capture is exclusive only while selected, focused and not manually paused; focus loss, mode exit, errors and shutdown release it. Esc toggles capture only while the window is focused; Pause/Resume capture buttons remain available. Pausing stops notes without leaving the mode, keeping sliders visible; manual pause survives focus changes until explicitly resumed. Esc uses only window key events, with release tracking to suppress auto-repeat and avoid double toggles from raw input. Resting contacts require a lift before onset, extra fingers do not take over, and reported palms are excluded. Core/adapter/app tests cover gating, motion, contact handoff and focus/release policy. The ignored `computharp-input-linux` test briefly captures/releases the real touchpad twice; it does not validate musical response or desktop focus delivery.
+
+PFP and touchpad each offer bow, pad and guitar, defaulting to CC11 Expression
+instead of channel pressure. Bow maps speed to expression; pad/guitar map Y
+to expression/new-note velocity and optional X to CC1. Both guitar modes share
+a saved Guitar voices selector: full polyphony or last-held-key monophony per
+physical keyboard row (default). Rows on the two keyboards are independent;
+full polyphony sustains all played notes until lift. Row monophony falls back
+within the same row while keys remain, and sustains the row's last selection
+when empty. The selector updates live without resetting touch. Identical pitches
+are deduplicated across held/sustained selections. Lift, mode changes and touch
+resets clear the sustained selections. This replaces global monophony.
+All touchpad
+modes share capture/pause; sensitivity/smoothing apply to bow only. Selecting
+Off restores CC11 to 127. The pinned level bar labels the applied expression destination.
+Both input sources feed the same normalized surface-response processing.
+PFP preserves its incoming musical-Y direction, accepts fresh coordinates
+within 20 ms before/after Note On, and ignores repeated Note On for the same
+active touch. Release/reset clears the coordinate cache.
+The surface panel has shared saved sensitivity/smoothing and a 0-25% per-edge
+border deadzone (default 0), visible in all six PFP/touchpad modes.
+Bands saturate at X/Y endpoints, with the central area rescaled; touches are
+not ignored. It applies to all PFP/touchpad modes. Changing it clears
+motion samples to avoid artificial bow speed without retriggering held notes.
+The optional `border_deadzone_percent` setting defaults to 0 in older files.
+
+The pinned MIDI OUT editor saves separate expression and X/modulation destinations
+for each PFP/touchpad mode: arbitrary CC, channel pressure, bipolar pitch bend or
+Disabled. Defaults remain CC11/CC1. Apply/Reset stop touch notes; mapped bend
+returns to neutral on lift, pause, disconnect and mode changes. Input mappings
+remain separate. Output mappings share `touchpad.conf`; missing fields use defaults.
+The ignored `mapped_pressure_and_bipolar_bend_are_delivered_as_real_midi_messages`
+test verifies outgoing pressure/bend bytes through a local ALSA destination.
+The output dropdowns list all CC0-127 with MIDI Association names, including
+modulation, LSB and undefined entries. Channel-mode CC120-127 show a warning;
+entries still send single raw CCs, not multi-message RPN/NRPN or bank presets.
+
+The Rust binary wraps MIDI output in the core `OutputGuard`: pressure and mapped controls
+share a saved 10-100 messages/sec budget (default 30), adjustable in the pinned
+output bar. Latest values are coalesced, unchanged values suppressed, and
+pending streams alternate fairly. Notes and zero resets bypass the guard.
+The app flushes pending expression on its 10 ms poll. Port changes discard
+pending values. The saved `expression_hz` field is optional for older settings.
 
 ## Current codebase (C# / WPF, .NET 9)
+
 Location: `D:\github_c87\RustComputharp\Computharp\`
 - Solution references 3 sibling projects: `NITHlibrary`, `NITHemulation`, `NITHdmis`
 - Main app is WPF (`UseWPF=true`, `net9.0-windows7.0`)

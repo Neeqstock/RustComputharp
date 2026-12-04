@@ -634,6 +634,7 @@ version = "0.1.0"
 dependencies = [
  "computharp-core",
  "evdev",
+ "nix 0.29.0",
 ]
 
 [[package]]
@@ -648,6 +649,7 @@ dependencies = [
 name = "computharp-midi-midir"
 version = "0.0.0"
 dependencies = [
+ "alsa",
  "computharp-core",
  "midir",
 ]

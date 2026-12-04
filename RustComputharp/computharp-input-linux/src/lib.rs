@@ -3,6 +3,11 @@
 //! and emits events with Windows VK codes, as the core expects.
 
 #[cfg(target_os = "linux")]
+mod touchpad;
+#[cfg(target_os = "linux")]
+pub use touchpad::TouchpadInput;
+
+#[cfg(target_os = "linux")]
 mod imp {
     use computharp_core::input::{KeyboardSource, RawKeyEvent, NUMPAD_ENTER};
     use computharp_core::keyboard::KeyPressState;

@@ -4,13 +4,15 @@ pub mod input;
 pub mod keyboard;
 pub mod layout;
 pub mod midi;
+pub mod output_guard;
 pub mod music;
+pub mod pfp;
 pub mod view_model;
 
 use color::RgbaColor;
 use keyboard::{Keyboard, KeyboardId, KeyPressState, KKeyType};
 use layout::{AccordionLayoutFactory, LayoutType};
-use midi::MidiPort;
+use midi::{MidiPort, OutputMapping};
 use music::{AbsNotes, MidiNotes, Scale, ScaleCodes};
 use view_model::{BowModeView, KeyboardView, KeyView, ScaleView, ViewModel};
 
@@ -39,6 +41,8 @@ pub struct Instrument {
     pub phone_touch_active: bool,
     pub phone_note_velocity: u8,
     pub current_port_index: usize,
+    pub pfp: pfp::PfpState,
+    output_mappings: [OutputMapping; 6],
 }
 
 impl Instrument {
@@ -73,6 +77,8 @@ impl Instrument {
             phone_touch_active: false,
             phone_note_velocity: 127,
             current_port_index: 0,
+            pfp: pfp::PfpState::default(),
+            output_mappings: [OutputMapping::default(); 6],
         };
 
         // Build both keyboards with the default Strings layout
@@ -88,11 +94,17 @@ impl Instrument {
 
     /// Set the raw device name for the primary keyboard.
     pub fn set_primary_device(&mut self, name: String) {
+        if self.primary_keyboard.raw_device_name.as_ref() != Some(&name) {
+            self.pfp_keyboard_changed(KeyboardId::Primary);
+        }
         self.primary_keyboard.raw_device_name = Some(name);
     }
 
     /// Set the raw device name for the secondary keyboard.
     pub fn set_secondary_device(&mut self, name: String) {
+        if self.secondary_keyboard.raw_device_name.as_ref() != Some(&name) {
+            self.pfp_keyboard_changed(KeyboardId::Secondary);
+        }
         self.secondary_keyboard.raw_device_name = Some(name);
     }
 
@@ -117,7 +129,7 @@ impl Instrument {
                     if let Some(index) = self.selector_keys.iter().position(|key| *key == selector_key) {
                         self.selector_keys.remove(index);
                     } else {
-                        self.process_note_key(kb_id, base_note, state);
+                        self.process_note_key(kb_id, key_code, base_note, state);
                     }
                 } else if self.alt_selector {
                     if previous_state == KeyPressState::Up && !self.selector_keys.contains(&selector_key) {
@@ -131,7 +143,7 @@ impl Instrument {
                         self.set_key_state(kb_id, key_code, state);
                     }
                 } else if !self.selector_keys.contains(&selector_key) {
-                    self.process_note_key(kb_id, base_note, state);
+                    self.process_note_key(kb_id, key_code, base_note, state);
                 }
             }
             KKeyType::Functional => {
@@ -139,6 +151,9 @@ impl Instrument {
             }
         }
 
+        if self.bow_mode.is_touch_gated() {
+            self.sync_pfp_notes();
+        }
         true
     }
 
@@ -245,7 +260,11 @@ impl Instrument {
         }
     }
 
-    fn process_note_key(&mut self, kb_id: KeyboardId, base_note: MidiNotes, state: KeyPressState) {
+    fn process_note_key(&mut self, kb_id: KeyboardId, key_code: u16, base_note: MidiNotes, state: KeyPressState) {
+        self.pfp_key(kb_id, key_code, state);
+        if self.bow_mode.is_touch_gated() {
+            return;
+        }
         let keyboard = match kb_id {
             KeyboardId::Primary => &self.primary_keyboard,
             KeyboardId::Secondary => &self.secondary_keyboard,
@@ -272,9 +291,6 @@ impl Instrument {
                 }
             }
             KeyPressState::Down => {
-                if self.bow_mode == BowModeView::Phone && !self.phone_touch_active {
-                    return;
-                }
                 if !self.notes_on.contains(&note) {
                     self.notes_on.push(note);
                     self.midi_port.note_on(note.pitch_value() as u8, self.pressure);
@@ -285,6 +301,9 @@ impl Instrument {
 
     /// Retune all held non-drone notes when octave pedal toggles.
     fn retune_held_notes(&mut self) {
+        if self.bow_mode.is_touch_gated() {
+            return;
+        }
         let mut retuned = Vec::new();
         for note in self.notes_on.iter() {
             if self.drone_notes.contains(note) {
@@ -357,7 +376,9 @@ impl Instrument {
                     }
                     // Modulator key (Back/Backspace)
                     0x08 => { // Back
-                        self.midi_port.set_modulation(50); // ModulationMax
+                        if !self.bow_mode.is_touch_gated() {
+                            self.midi_port.set_modulation(50); // ModulationMax
+                        }
                     }
                     // Octave pedal down
                     0x20 => { // Space
@@ -418,7 +439,9 @@ impl Instrument {
                     }
                     // Modulator key release (Back/Backspace)
                     0x08 => { // Back
-                        self.midi_port.set_modulation(0); // ModulationMin
+                        if !self.bow_mode.is_touch_gated() {
+                            self.midi_port.set_modulation(0); // ModulationMin
+                        }
                     }
                     _ => {}
                 }
@@ -451,25 +474,31 @@ impl Instrument {
             (None, true) => 0,
             (None, false) => ports.len() - 1,
         };
+        if self.bow_mode.is_touch_gated() {
+            self.reset_pfp_touch();
+        }
         if self.midi_port.set_output_device(next) {
             self.current_port_index = next;
         }
     }
 
     fn cycle_bow_mode(&mut self) {
-        self.bow_mode = match self.bow_mode {
-            BowModeView::Off => BowModeView::Mouse,
-            BowModeView::Mouse => BowModeView::Phone,
-            BowModeView::Phone => BowModeView::Off,
+        let next = match self.bow_mode {
+            BowModeView::Off => BowModeView::PfpBow,
+            BowModeView::PfpBow => BowModeView::PfpPad,
+            BowModeView::PfpPad => BowModeView::PfpGuitar,
+            BowModeView::PfpGuitar => BowModeView::Touchpad,
+            BowModeView::Touchpad => BowModeView::TouchpadPad,
+            BowModeView::TouchpadPad => BowModeView::TouchpadGuitar,
+            BowModeView::TouchpadGuitar => BowModeView::Off,
         };
-        match self.bow_mode {
-            BowModeView::Off => self.pressure = 127,
-            BowModeView::Mouse => self.pressure = 0,
-            BowModeView::Phone => self.pressure = 0,
-        }
+        self.set_bow_mode(next);
     }
 
     fn process_drone_pedal(&mut self) {
+        if self.bow_mode.is_touch_gated() {
+            return;
+        }
         // Turn off previous drone notes
         for note in self.drone_notes.iter() {
             self.midi_port.note_off(note.pitch_value() as u8);
@@ -537,12 +566,18 @@ impl Instrument {
             LayoutType::Accordion => LayoutType::Strings,
         };
         self.rebuild_primary_keyboard();
+        if self.bow_mode.is_touch_gated() {
+            self.sync_pfp_notes();
+        }
     }
 
     pub fn set_layout(&mut self, layout: LayoutType) {
         if self.current_layout != layout {
             self.current_layout = layout;
             self.rebuild_primary_keyboard();
+            if self.bow_mode.is_touch_gated() {
+                self.sync_pfp_notes();
+            }
         }
     }
 
@@ -615,6 +650,8 @@ impl Instrument {
     /// Produce the ViewModel for GUI rendering.
     pub fn view_model(&self) -> ViewModel {
         ViewModel {
+            guitar_voicing: self.guitar_voicing(),
+            output_mapping: self.output_mapping(self.bow_mode),
             primary_keyboard: KeyboardView {
                 id: KeyboardId::Primary,
                 octave: self.primary_keyboard.octave,
@@ -681,6 +718,7 @@ impl Instrument {
             }),
             bow_mode: self.bow_mode,
             pressure: self.pressure,
+            pfp_input: self.pfp.input,
             midi_output: self.midi_port.get_current_device_name(),
             master_pitch: self.master_pitch,
             h_rule: self.h_rule,

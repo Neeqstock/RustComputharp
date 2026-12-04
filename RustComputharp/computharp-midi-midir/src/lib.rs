@@ -1,8 +1,93 @@
-//! MIDI output adapter using midir for Computharp.
+//! MIDI input and output adapters using midir for Computharp.
 //! Implements the MidiPort trait for sending MIDI note on/off, pressure, modulation, etc.
 
 use computharp_core::midi::MidiPort;
 use midir::{MidiOutput, MidiOutputConnection, MidiOutputPort};
+#[cfg(not(target_os = "linux"))]
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::Duration;
+#[cfg(not(target_os = "linux"))]
+use std::time::Instant;
+
+#[cfg(target_os = "linux")]
+mod alsa_input;
+#[cfg(target_os = "linux")]
+pub use alsa_input::AlsaInput as MidirInput;
+
+pub struct MidiInputEvent {
+    message: [u8; 3],
+    len: usize,
+    pub at: Duration,
+}
+
+impl MidiInputEvent {
+    fn from_message(message: &[u8], at: Duration) -> Option<Self> {
+        if message.is_empty() {
+            return None;
+        }
+        let len = message.len().min(3);
+        let mut preview = [0; 3];
+        preview[..len].copy_from_slice(&message[..len]);
+        Some(Self { message: preview, len, at })
+    }
+
+    pub fn message(&self) -> &[u8] {
+        &self.message[..self.len]
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub struct MidirInput {
+    _connection: midir::MidiInputConnection<()>,
+    receiver: Receiver<MidiInputEvent>,
+}
+
+#[cfg(not(target_os = "linux"))]
+impl MidirInput {
+    pub fn port_names() -> Result<Vec<String>, String> {
+        let input = midir::MidiInput::new("Computharp input").map_err(|error| error.to_string())?;
+        input.ports().iter()
+            .map(|port| input.port_name(port).map_err(|error| error.to_string()))
+            .collect()
+    }
+
+    pub fn connect(name: &str, clock: Instant) -> Result<Self, String> {
+        let mut input = midir::MidiInput::new("Computharp input").map_err(|error| error.to_string())?;
+        input.ignore(midir::Ignore::None);
+        let mut selected = None;
+        for port in input.ports() {
+            if input.port_name(&port).map_err(|error| error.to_string())? == name {
+                selected = Some(port);
+                break;
+            }
+        }
+        let port = selected.ok_or_else(|| format!("MIDI input '{name}' was not found"))?;
+        let (sender, receiver) = mpsc::channel();
+        let connection = input.connect(&port, "Computharp PFP input", move |_, message, _| {
+            Self::forward_message(&sender, clock, message);
+        }, ()).map_err(|error| error.to_string())?;
+        Ok(Self { _connection: connection, receiver })
+    }
+
+    fn forward_message(sender: &mpsc::Sender<MidiInputEvent>, clock: Instant, message: &[u8]) {
+        if let Some(event) = MidiInputEvent::from_message(message, clock.elapsed()) {
+            if let Err(error) = sender.send(event) {
+                eprintln!("MIDI input delivery failed: {error}");
+            }
+        }
+    }
+
+    pub fn poll_events(&mut self) -> Result<Vec<MidiInputEvent>, String> {
+        let mut events = Vec::new();
+        loop {
+            match self.receiver.try_recv() {
+                Ok(event) => events.push(event),
+                Err(TryRecvError::Empty) => return Ok(events),
+                Err(TryRecvError::Disconnected) => return Err("MIDI input disconnected".into()),
+            }
+        }
+    }
+}
 
 /// MIDI output using the midir crate.
 /// Implements the `MidiPort` trait from `computharp-core`.
@@ -95,8 +180,12 @@ impl MidiPort for MidirPort {
         self.send(&[status, 1, modulation]);
     }
 
+    fn set_control_change(&mut self, controller: u8, value: u8) {
+        self.send(&[self.cc_status(), controller, value]);
+    }
+
     fn set_pitch_bend(&mut self, value: i16) {
-        let bent = ((value as i32 + 8192) as u16).clamp(0, 16383);
+        let bent = (i32::from(value) + 8192).clamp(0, 16383) as u16;
         let lsb = (bent & 0x7F) as u8;
         let msb = ((bent >> 7) & 0x7F) as u8;
         self.send(&[0xE0 | (self.channel - 1), lsb, msb]);
@@ -180,10 +269,199 @@ impl Drop for MidirPort {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+    use computharp_core::{Instrument, keyboard::KeyPressState, view_model::BowModeView};
     use midir::os::unix::{VirtualInput, VirtualOutput};
     use midir::MidiInput;
     use std::sync::mpsc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    #[ignore = "requires an ALSA sequencer"]
+    fn guarded_touchpad_motion_emits_cc11_not_aftertouch_or_modulation() {
+        use computharp_core::input::TouchpadFrame;
+        use computharp_core::output_guard::OutputGuard;
+
+        let name = format!("Computharp-touchpad-output-test-{}", std::process::id());
+        let (sender, receiver) = mpsc::channel();
+        let _sink = MidiInput::new(&name).unwrap()
+            .create_virtual("synth", move |_, message, _| {
+                sender.send(message.to_vec()).unwrap();
+            }, ()).unwrap();
+        let mut output = MidirPort::new().unwrap();
+        let sink_name = output.get_interfaces().into_iter()
+            .find(|port| port.contains(&name)).unwrap();
+        assert!(output.set_output_device_by_name(&sink_name));
+        let mut instrument = Instrument::new(Box::new(OutputGuard::new(Box::new(output))));
+        instrument.set_primary_device("keyboard".into());
+        instrument.set_bow_mode(BowModeView::Touchpad);
+        instrument.process_key_event("keyboard", 0x5A, KeyPressState::Down);
+        instrument.process_touchpad(TouchpadFrame {
+            position: Some((0.2, 0.5)), at: Duration::ZERO,
+        }).unwrap();
+        instrument.process_touchpad(TouchpadFrame {
+            position: Some((0.22, 0.5)), at: Duration::from_millis(20),
+        }).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut messages = Vec::new();
+        loop {
+            instrument.midi_port.flush_expression();
+            messages.extend(receiver.try_iter());
+            if messages.iter().any(|message| message == &[0xB0, 11, 127]) { break; }
+            assert!(Instant::now() < deadline, "Expected CC11 B0 0B 7F; got {messages:?}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        instrument.process_touchpad(TouchpadFrame {
+            position: None, at: Duration::from_millis(21),
+        }).unwrap();
+        loop {
+            let message = receiver.recv_timeout(Duration::from_secs(3)).unwrap();
+            let released = message == [0xB0, 11, 0];
+            messages.push(message);
+            if released { break; }
+        }
+        assert!(messages.iter().any(|message| message == &[0x90, 60, 64]));
+        assert!(messages.iter().any(|message| message == &[0x90, 60, 0]));
+        assert!(!messages.iter().any(|message| {
+            matches!(message.as_slice(), [0xB0, 1, value] if *value > 0)
+        }), "Touchpad motion must not emit modulation: {messages:?}");
+        assert!(!messages.iter().any(|message| message[0] & 0xF0 == 0xD0),
+            "Touchpad motion must not emit aftertouch: {messages:?}");
+    }
+
+    #[test]
+    #[ignore = "requires an ALSA sequencer"]
+    fn mapped_pressure_and_bipolar_bend_are_delivered_as_real_midi_messages() {
+        use computharp_core::input::TouchpadFrame;
+        use computharp_core::midi::{OutputDestination, OutputMapping};
+        use computharp_core::output_guard::OutputGuard;
+
+        let known_ports = MidirPort::new().unwrap().get_interfaces();
+        let mut sink = MidirInput::create_virtual(Instant::now()).unwrap();
+        let mut output = MidirPort::new().unwrap();
+        let destination = output.get_interfaces().into_iter()
+            .find(|name| name.contains("Computharp:PFP input") && !known_ports.contains(name)).unwrap();
+        assert!(output.set_output_device_by_name(&destination));
+        let mut instrument = Instrument::new(Box::new(OutputGuard::new(Box::new(output))));
+        instrument.configure_output_mapping(BowModeView::TouchpadPad, OutputMapping {
+            expression: OutputDestination::ChannelPressure, modulation: OutputDestination::PitchBend,
+        }).unwrap();
+        instrument.set_bow_mode(BowModeView::TouchpadPad);
+        instrument.set_primary_device("keyboard".into());
+        instrument.process_key_event("keyboard", 0x5A, KeyPressState::Down);
+        instrument.process_touchpad(TouchpadFrame {
+            position: Some((1.0, 0.25)), at: Duration::ZERO,
+        }).unwrap();
+        let mut messages = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !messages.contains(&vec![0xD0, 95]) || !messages.contains(&vec![0xE0, 127, 127]) {
+            instrument.midi_port.flush_expression();
+            messages.extend(sink.poll_events().unwrap().iter().map(|event| event.message().to_vec()));
+            assert!(Instant::now() < deadline, "Mapped output was not delivered: {messages:?}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        instrument.process_touchpad(TouchpadFrame {
+            position: Some((0.0, 0.25)), at: Duration::from_millis(20),
+        }).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !messages.contains(&vec![0xE0, 0, 0]) {
+            instrument.midi_port.flush_expression();
+            messages.extend(sink.poll_events().unwrap().iter().map(|event| event.message().to_vec()));
+            assert!(Instant::now() < deadline, "Full negative bend was not delivered: {messages:?}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let before_release = messages.len();
+        instrument.process_touchpad(TouchpadFrame { position: None, at: Duration::from_millis(21) }).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !messages[before_release..].contains(&vec![0xD0, 0])
+            || !messages[before_release..].contains(&vec![0xE0, 0, 64])
+        {
+            messages.extend(sink.poll_events().unwrap().iter().map(|event| event.message().to_vec()));
+            assert!(Instant::now() < deadline, "Neutral resets were not delivered: {messages:?}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(messages.contains(&vec![0x90, 60, 95]));
+        assert!(messages.contains(&vec![0x90, 60, 0]));
+        assert!(!messages.iter().any(|message| matches!(message.as_slice(), [0xB0, 1, value] if *value > 0)));
+    }
+
+    #[test]
+    #[ignore = "requires an ALSA sequencer"]
+    fn pfp_virtual_midi_round_trip() {
+        let prefix = format!("Computharp-pfp-test-{}", std::process::id());
+        let mut source = MidiOutput::new(&format!("{prefix}-source")).unwrap()
+            .create_virtual("touch").unwrap();
+        let (sender, receiver) = mpsc::channel();
+        let _sink = MidiInput::new(&format!("{prefix}-sink")).unwrap()
+            .create_virtual("synth", move |_, message, _| {
+                sender.send(message.to_vec()).unwrap();
+            }, ()).unwrap();
+        let source_name = MidirInput::port_names().unwrap().into_iter()
+            .find(|name| name.contains(&format!("{prefix}-source"))).unwrap();
+        let clock = Instant::now();
+        let mut input = MidirInput::connect(&source_name, clock).unwrap();
+        let mut output = MidirPort::new().unwrap();
+        let sink_name = output.get_interfaces().into_iter()
+            .find(|name| name.contains(&format!("{prefix}-sink"))).unwrap();
+        assert!(output.set_output_device_by_name(&sink_name));
+        let mut instrument = Instrument::new(Box::new(output));
+        instrument.set_primary_device("keyboard".into());
+        instrument.set_bow_mode(BowModeView::PfpPad);
+        instrument.process_key_event("keyboard", 0x5A, KeyPressState::Down);
+
+        source.send(&[0x90, 36, 100]).unwrap();
+        source.send(&[0xB0, 40, 64]).unwrap();
+        source.send(&[0xB0, 41, 95]).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while instrument.notes_on.is_empty() {
+            assert!(Instant::now() < deadline, "PFP MIDI onset was not delivered");
+            for event in input.poll_events().unwrap() {
+                assert!(event.at <= clock.elapsed());
+                instrument.process_pfp_midi(event.message(), event.at);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        for expected in [
+            vec![0xB0, 11, 0], vec![0xB0, 1, 0], vec![0xB0, 1, 0],
+            vec![0xB0, 1, 64], vec![0xB0, 11, 95], vec![0x90, 60, 95],
+        ] {
+            assert_eq!(receiver.recv_timeout(Duration::from_secs(3)).unwrap(), expected);
+        }
+        source.send(&[0xB0, 41, 30]).unwrap();
+        source.send(&[0xB0, 40, 127]).unwrap();
+        source.send(&[0x90, 36, 0]).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !instrument.notes_on.is_empty() {
+            assert!(Instant::now() < deadline, "PFP MIDI release was not delivered");
+            for event in input.poll_events().unwrap() {
+                instrument.process_pfp_midi(event.message(), event.at);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        for expected in [
+            vec![0xB0, 11, 30], vec![0xB0, 1, 127], vec![0x90, 60, 0],
+            vec![0xB0, 11, 0], vec![0xB0, 1, 0],
+        ] {
+            assert_eq!(receiver.recv_timeout(Duration::from_secs(3)).unwrap(), expected);
+        }
+        let received_before = instrument.view_model().pfp_input.received_count;
+        source.send(&[0xD2, 99]).unwrap();
+        source.send(&[0xF8]).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while instrument.view_model().pfp_input.received_count < received_before + 2 {
+            assert!(Instant::now() < deadline, "Short MIDI messages were not delivered to the monitor");
+            for event in input.poll_events().unwrap() {
+                instrument.process_pfp_midi(event.message(), event.at);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let monitor = instrument.view_model().pfp_input;
+        assert_eq!(monitor.last_message, Some([0xF8, 0, 0]));
+        assert_eq!(monitor.last_message_len, 1);
+        assert!(instrument.notes_on.is_empty());
+        assert!(receiver.try_recv().is_err());
+        drop(source);
+        assert!(!MidirInput::port_names().unwrap().contains(&source_name));
+    }
 
     #[test]
     #[ignore = "requires an ALSA sequencer"]

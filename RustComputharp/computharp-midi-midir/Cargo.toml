@@ -6,3 +6,6 @@ edition = "2024"
 [dependencies]
 computharp-core = { path = "../computharp-core" }
 midir = "0.9"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+alsa = "0.7.1"
