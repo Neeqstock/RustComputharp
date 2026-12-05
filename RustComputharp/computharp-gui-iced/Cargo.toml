@@ -5,4 +5,4 @@ edition = "2024"
 
 [dependencies]
 computharp-core = { path = "../computharp-core" }
-iced = { version = "0.13", features = ["image"] }
+iced = { version = "0.13", features = ["image", "canvas"] }

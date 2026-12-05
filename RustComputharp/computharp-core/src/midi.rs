@@ -1,6 +1,16 @@
 /// Trait for MIDI output ports.
 /// Converted from NITHdmis.Modules.MIDI.IMidiModule.
 pub trait MidiPort: Send + 'static {
+    fn set_control_source(&mut self, _source: crate::view_model::ControlSource) {}
+    fn set_control_touch(&mut self, _started_at: Option<std::time::Duration>) {}
+    fn restore_keyboard_controls(&mut self) {
+        self.set_control_change(121, 0);
+        self.set_control_change(7, 127);
+        self.set_expression(127);
+        self.set_modulation(0);
+        self.set_pressure(0);
+        self.set_pitch_no_bend();
+    }
     fn set_output_mapping(&mut self, mapping: OutputMapping) -> Result<(), String> {
         mapping.validate()?;
         if mapping == OutputMapping::default() {
@@ -11,6 +21,10 @@ pub trait MidiPort: Send + 'static {
     }
     fn reset_expression(&mut self) { self.set_expression(0); }
     fn reset_modulation(&mut self) { self.set_modulation(0); }
+    fn set_multitouch_distance(&mut self, _value: u8) {}
+    fn reset_multitouch_distance(&mut self) { self.set_multitouch_distance(0); }
+    fn set_multitouch_area(&mut self, _value: u8) {}
+    fn reset_multitouch_area(&mut self) { self.set_multitouch_area(0); }
     fn set_control_change(&mut self, controller: u8, value: u8) {
         self.send_message(0xB0, controller, value);
     }
@@ -38,6 +52,112 @@ pub enum OutputDestination {
     ChannelPressure,
     PitchBend,
     Disabled,
+}
+
+/// Number of selectable output destinations: Disabled, pitch bend, channel pressure and CC0-127.
+pub const OUTPUT_CHOICES: usize = 131;
+
+impl OutputDestination {
+    /// Position in the shared picker order: Disabled, Pitch bend, Channel pressure, CC0..=CC127.
+    pub fn choice_index(self) -> usize {
+        match self {
+            Self::Disabled => 0,
+            Self::PitchBend => 1,
+            Self::ChannelPressure => 2,
+            Self::Cc(cc) => 3 + usize::from(cc.min(127)),
+        }
+    }
+
+    pub fn from_choice_index(index: usize) -> Self {
+        match index {
+            0 => Self::Disabled,
+            1 => Self::PitchBend,
+            2 => Self::ChannelPressure,
+            _ => Self::Cc((index - 3).min(127) as u8),
+        }
+    }
+
+    /// Moves through the picker order, wrapping at both ends.
+    pub fn stepped(self, delta: i32) -> Self {
+        let count = OUTPUT_CHOICES as i32;
+        Self::from_choice_index((self.choice_index() as i32 + delta).rem_euclid(count) as usize)
+    }
+
+    /// Human-readable name shown in pickers, using the MIDI Association CC names.
+    pub fn label(self) -> String {
+        match self {
+            Self::Cc(cc @ 32..=63) => format!("CC{cc} ({} LSB)", cc_name(cc - 32)),
+            Self::Cc(cc @ (0 | 6)) => format!("CC{cc} ({} MSB)", cc_name(cc)),
+            Self::Cc(cc) => format!("CC{cc} ({})", cc_name(cc)),
+            Self::ChannelPressure => "Channel pressure (Aftertouch)".into(),
+            Self::PitchBend => "Pitch bend".into(),
+            Self::Disabled => "Disabled".into(),
+        }
+    }
+}
+
+// MIDI Association CC assignments; undefined numbers may have device-specific uses.
+pub fn cc_name(cc: u8) -> &'static str {
+    match cc {
+        0 => "Bank select",
+        1 => "Modulation wheel",
+        2 => "Breath controller",
+        4 => "Foot controller",
+        5 => "Portamento time",
+        6 => "Data entry",
+        7 => "Channel volume",
+        8 => "Balance",
+        10 => "Pan",
+        11 => "Expression",
+        12 => "Effect control 1",
+        13 => "Effect control 2",
+        16 => "General purpose controller 1",
+        17 => "General purpose controller 2",
+        18 => "General purpose controller 3",
+        19 => "General purpose controller 4",
+        64 => "Sustain / Damper pedal",
+        65 => "Portamento on/off",
+        66 => "Sostenuto",
+        67 => "Soft pedal",
+        68 => "Legato footswitch",
+        69 => "Hold 2",
+        70 => "Sound variation",
+        71 => "Timbre / Harmonic intensity",
+        72 => "Release time",
+        73 => "Attack time",
+        74 => "Brightness",
+        75 => "Decay time",
+        76 => "Vibrato rate",
+        77 => "Vibrato depth",
+        78 => "Vibrato delay",
+        79 => "Sound controller 10 - undefined",
+        80 => "General purpose controller 5",
+        81 => "General purpose controller 6",
+        82 => "General purpose controller 7",
+        83 => "General purpose controller 8",
+        84 => "Portamento control",
+        88 => "High-resolution velocity prefix",
+        91 => "Effects 1 depth / Reverb send",
+        92 => "Effects 2 depth / Tremolo",
+        93 => "Effects 3 depth / Chorus send",
+        94 => "Effects 4 depth / Detune",
+        95 => "Effects 5 depth / Phaser",
+        96 => "Data increment",
+        97 => "Data decrement",
+        98 => "NRPN LSB",
+        99 => "NRPN MSB",
+        100 => "RPN LSB",
+        101 => "RPN MSB",
+        120 => "All sound off - channel mode",
+        121 => "Reset all controllers - channel mode",
+        122 => "Local control on/off - channel mode",
+        123 => "All notes off - channel mode",
+        124 => "Omni mode off - channel mode",
+        125 => "Omni mode on - channel mode",
+        126 => "Mono mode on - channel mode",
+        127 => "Poly mode on - channel mode",
+        _ => "Undefined",
+    }
 }
 
 impl std::fmt::Display for OutputDestination {
@@ -73,23 +193,50 @@ impl std::str::FromStr for OutputDestination {
 pub struct OutputMapping {
     pub expression: OutputDestination,
     pub modulation: OutputDestination,
+    pub multitouch_distance: OutputDestination,
+    pub multitouch_area: OutputDestination,
 }
 
 impl Default for OutputMapping {
     fn default() -> Self {
-        Self { expression: OutputDestination::Cc(11), modulation: OutputDestination::Cc(1) }
+        Self {
+            expression: OutputDestination::Cc(11), modulation: OutputDestination::Cc(1),
+            multitouch_distance: OutputDestination::Disabled,
+            multitouch_area: OutputDestination::Disabled,
+        }
     }
 }
 
 impl OutputMapping {
+    pub fn validate_for_source(self, source: crate::view_model::ControlSource) -> Result<(), String> {
+        self.validate()?;
+        if source != crate::view_model::ControlSource::Touchpad
+            && [self.multitouch_distance, self.multitouch_area].iter()
+                .any(|destination| *destination != OutputDestination::Disabled)
+        {
+            return Err("Multitouch outputs require the touchpad controller".into());
+        }
+        Ok(())
+    }
+
     pub fn validate(self) -> Result<(), String> {
-        for destination in [self.expression, self.modulation] {
+        for destination in [self.expression, self.modulation, self.multitouch_distance, self.multitouch_area] {
             if matches!(destination, OutputDestination::Cc(cc) if cc > 127) {
                 return Err("MIDI output CC must be between 0 and 127".into());
             }
         }
         if self.expression == self.modulation && self.expression != OutputDestination::Disabled {
             return Err("Expression and modulation must use different MIDI output destinations".into());
+        }
+        if self.multitouch_distance != OutputDestination::Disabled
+            && [self.expression, self.modulation].contains(&self.multitouch_distance)
+        {
+            return Err("Multitouch distance must use a different MIDI output destination".into());
+        }
+        if self.multitouch_area != OutputDestination::Disabled
+            && [self.expression, self.modulation, self.multitouch_distance].contains(&self.multitouch_area)
+        {
+            return Err("Multitouch area must use a different MIDI output destination".into());
         }
         Ok(())
     }

@@ -1,6 +1,6 @@
 use crate::color::RgbaColor;
 use crate::keyboard::{KeyboardId, KeyPressState};
-use crate::layout::LayoutType;
+use crate::layout::LayoutPreset;
 use crate::music::{AbsNotes, MidiNotes, ScaleCodes};
 use crate::pfp::PfpInputMonitor;
 use crate::midi::OutputMapping;
@@ -11,13 +11,21 @@ use crate::midi::OutputMapping;
 pub struct ViewModel {
     pub primary_keyboard: KeyboardView,
     pub secondary_keyboard: KeyboardView,
-    pub layout_type: LayoutType,
+    pub keyboard_display: KeyboardDisplay,
+    pub layout_preset: LayoutPreset,
     pub layout_name: String,
     pub scale: Option<ScaleView>,
+    pub last_note: Option<MidiNotes>,
     pub bow_mode: BowModeView,
     pub guitar_voicing: GuitarVoicing,
+    pub console: crate::console::ConsoleView,
     pub pressure: u8,
+    pub output_source: ControlSource,
+    pub modulation: u8,
+    pub multitouch_distance: Option<u8>,
+    pub multitouch_area: Option<u8>,
     pub output_mapping: OutputMapping,
+    pub touchpad_output_mapping: OutputMapping,
     pub pfp_input: PfpInputMonitor,
     pub midi_output: Option<String>,
     pub master_pitch: i32,
@@ -42,9 +50,163 @@ pub struct KeyView {
     pub key_code: u16,
     pub state: KeyPressState,
     pub midi_note: Option<MidiNotes>,
+    pub effective_note: Option<MidiNotes>,
     pub key_type: crate::keyboard::KKeyType,
     pub background: RgbaColor,
     pub is_active_key: bool,
+    pub is_drone: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyboardDisplay {
+    pub note_labels: bool,
+    pub centered: bool,
+    /// Color intensity; the historical field name preserves settings compatibility.
+    pub color_saturation: u8,
+    pub color_scheme: KeyColorScheme,
+    pub profile: KeyboardProfile,
+    pub legends: KeyboardLegends,
+}
+
+impl Default for KeyboardDisplay {
+    fn default() -> Self {
+        Self {
+            note_labels: false,
+            centered: false,
+            color_saturation: 70,
+            color_scheme: KeyColorScheme::Colored,
+            profile: KeyboardProfile::FullSizeIso,
+            legends: KeyboardLegends::Italian,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KeyColorScheme {
+    #[default]
+    Colored,
+    Neutral,
+}
+
+impl KeyColorScheme {
+    pub const ALL: [Self; 2] = [Self::Colored, Self::Neutral];
+
+    pub fn name(self) -> &'static str {
+        match self { Self::Colored => "Colored", Self::Neutral => "Neutral" }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self { Self::Colored => "colored", Self::Neutral => "neutral" }
+    }
+
+    pub fn from_key(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|scheme| scheme.key() == value)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KeyboardProfile {
+    #[default]
+    FullSizeIso,
+    FullSizeAnsi,
+    FullSizeJis,
+    Tkl,
+    Compact96,
+    LaptopNumpadNav,
+    Compact75,
+    LaptopIntegratedIso,
+}
+
+impl KeyboardProfile {
+    pub const ALL: [Self; 8] = [
+        Self::FullSizeIso, Self::FullSizeAnsi, Self::FullSizeJis, Self::Tkl,
+        Self::Compact96, Self::LaptopNumpadNav, Self::Compact75,
+        Self::LaptopIntegratedIso,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::FullSizeIso => "Full ISO (105)",
+            Self::FullSizeAnsi => "Full ANSI (104)",
+            Self::FullSizeJis => "Full JIS (109)",
+            Self::Tkl => "TKL (no numpad)",
+            Self::Compact96 => "96% / 1800",
+            Self::LaptopNumpadNav => "Laptop nav above numpad",
+            Self::Compact75 => "75% compact",
+            Self::LaptopIntegratedIso => "Laptop ISO integrated numpad",
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::FullSizeIso => "full_iso",
+            Self::FullSizeAnsi => "full_ansi",
+            Self::FullSizeJis => "full_jis",
+            Self::Tkl => "tkl",
+            Self::Compact96 => "compact_96",
+            Self::LaptopNumpadNav => "laptop_numpad_nav",
+            Self::Compact75 => "compact_75",
+            Self::LaptopIntegratedIso => "laptop_integrated_iso",
+        }
+    }
+
+    pub fn has_numpad(self) -> bool {
+        !matches!(self, Self::Tkl | Self::Compact75)
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|profile| profile.key() == key)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KeyboardLegends {
+    #[default]
+    Italian,
+    Us,
+    Uk,
+    German,
+    French,
+    Spanish,
+    Nordic,
+    Japanese,
+}
+
+impl KeyboardLegends {
+    pub const ALL: [Self; 8] = [
+        Self::Italian, Self::Us, Self::Uk, Self::German,
+        Self::French, Self::Spanish, Self::Nordic, Self::Japanese,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Italian => "Italian QWERTY",
+            Self::Us => "US QWERTY",
+            Self::Uk => "UK QWERTY",
+            Self::German => "German QWERTZ",
+            Self::French => "French AZERTY",
+            Self::Spanish => "Spanish QWERTY",
+            Self::Nordic => "Nordic",
+            Self::Japanese => "Japanese JIS",
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Italian => "it",
+            Self::Us => "us",
+            Self::Uk => "uk",
+            Self::German => "de",
+            Self::French => "fr",
+            Self::Spanish => "es",
+            Self::Nordic => "nordic",
+            Self::Japanese => "jp",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|legends| legends.key() == key)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,12 +219,30 @@ pub struct ScaleView {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BowModeView {
     Off,
-    PfpBow,
-    PfpPad,
-    PfpGuitar,
+    Bow,
+    Pad,
+    Guitar,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ControlSource {
+    #[default]
     Touchpad,
-    TouchpadPad,
-    TouchpadGuitar,
+    Pmp,
+}
+
+impl ControlSource {
+    pub const ALL: [Self; 2] = [Self::Touchpad, Self::Pmp];
+
+    pub fn index(self) -> usize {
+        match self { Self::Touchpad => 0, Self::Pmp => 1 }
+    }
+}
+
+impl std::fmt::Display for ControlSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self { Self::Touchpad => "Touchpad", Self::Pmp => "PMP" })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -86,46 +266,38 @@ impl std::fmt::Display for GuitarVoicing {
 }
 
 impl BowModeView {
-    pub const ALL: [Self; 7] = [
-        Self::Off, Self::PfpBow, Self::PfpPad, Self::PfpGuitar,
-        Self::Touchpad, Self::TouchpadPad, Self::TouchpadGuitar,
+    pub const ALL: [Self; 4] = [Self::Off, Self::Bow, Self::Pad, Self::Guitar];
+    // Keep the persisted pre-merge bank order.
+    pub const MAPPING_SLOTS: [(Self, ControlSource); 6] = [
+        (Self::Bow, ControlSource::Pmp), (Self::Pad, ControlSource::Pmp),
+        (Self::Guitar, ControlSource::Pmp), (Self::Bow, ControlSource::Touchpad),
+        (Self::Pad, ControlSource::Touchpad), (Self::Guitar, ControlSource::Touchpad),
     ];
-
-    pub fn is_pfp(self) -> bool {
-        matches!(self, Self::PfpBow | Self::PfpPad | Self::PfpGuitar)
-    }
 
     pub fn output_mapping_index(self) -> Option<usize> {
         Self::ALL.iter().position(|mode| *mode == self).and_then(|index| index.checked_sub(1))
     }
 
     pub fn is_touch_gated(self) -> bool {
-        self.is_pfp() || self.is_touchpad()
-    }
-
-    pub fn is_touchpad(self) -> bool {
-        matches!(self, Self::Touchpad | Self::TouchpadPad | Self::TouchpadGuitar)
+        self != Self::Off
     }
 
     pub fn is_guitar(self) -> bool {
-        matches!(self, Self::PfpGuitar | Self::TouchpadGuitar)
+        self == Self::Guitar
     }
 
     pub fn is_speed_bow(self) -> bool {
-        matches!(self, Self::PfpBow | Self::Touchpad)
+        self == Self::Bow
     }
 }
 
 impl std::fmt::Display for BowModeView {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::Off => "Off",
-            Self::PfpBow => "PFP bow",
-            Self::PfpPad => "PFP pad",
-            Self::PfpGuitar => "PFP guitar",
-            Self::Touchpad => "Touchpad bow",
-            Self::TouchpadPad => "Touchpad pad",
-            Self::TouchpadGuitar => "Touchpad guitar",
+            Self::Off => "Keyboard",
+            Self::Bow => "Bow",
+            Self::Pad => "Pad",
+            Self::Guitar => "Guitar",
         })
     }
 }
@@ -151,13 +323,24 @@ impl ViewModel {
                 rows: Vec::new(),
                 fun_keys: Vec::new(),
             },
-            layout_type: LayoutType::Strings,
-            layout_name: "Strings".to_string(),
+            keyboard_display: KeyboardDisplay::default(),
+            layout_preset: LayoutPreset::Computharp,
+            layout_name: "Computharp".to_string(),
             scale: None,
+            last_note: None,
             bow_mode: BowModeView::Off,
             guitar_voicing: GuitarVoicing::default(),
+            console: crate::console::ConsoleView {
+                preview: crate::console::ConsolePreview::play_modes(BowModeView::Off),
+                ..Default::default()
+            },
             pressure: 127,
+            output_source: ControlSource::Touchpad,
+            modulation: 0,
+            multitouch_distance: None,
+            multitouch_area: None,
             output_mapping: OutputMapping::default(),
+            touchpad_output_mapping: OutputMapping::default(),
             pfp_input: PfpInputMonitor::default(),
             midi_output: None,
             master_pitch: 60,

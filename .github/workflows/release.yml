@@ -40,6 +40,8 @@ jobs:
           install -m 755 RustComputharp/target/release/computharp staging/computharp
           cp RustComputharp/release/README.md staging/README.md
           cp LICENSE staging/LICENSE
+          mkdir -p staging/licenses
+          cp RustComputharp/computharp-gui-iced/assets/fonts/Hack-LICENSE.md staging/licenses/Hack-LICENSE.md
           tar -czf dist/computharp-linux-x86_64.tar.gz -C staging .
 
       - name: Package Windows release
@@ -50,6 +52,8 @@ jobs:
           Copy-Item RustComputharp/target/release/computharp.exe staging/computharp.exe
           Copy-Item RustComputharp/release/README.md staging/README.md
           Copy-Item LICENSE staging/LICENSE
+          New-Item -ItemType Directory -Force -Path staging/licenses | Out-Null
+          Copy-Item RustComputharp/computharp-gui-iced/assets/fonts/Hack-LICENSE.md staging/licenses/Hack-LICENSE.md
           Compress-Archive -Path staging/* -DestinationPath dist/computharp-windows-x86_64.zip -Force
 
       - uses: actions/upload-artifact@v4

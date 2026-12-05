@@ -1,0 +1,1299 @@
+//! Keyboard-driven console menu: a headless navigation model the GUI only draws.
+
+use crate::input::NUMPAD_ENTER;
+use crate::layout::{LayoutPreset, MAX_H_RULE, MAX_V_RULE, step_rule};
+use crate::midi::{OutputDestination, OutputMapping, OUTPUT_CHOICES};
+use crate::music::{AbsNotes, ScaleCodes};
+use crate::pfp::{PfpConfig, PfpInputMonitor};
+use crate::view_model::{BowModeView, ControlSource, KeyboardDisplay, KeyboardLegends, KeyboardProfile};
+use crate::Instrument;
+
+const ROOT_ENTRIES: [&str; 9] = [
+    "Play mode", "Sound", "Surface", "MIDI out", "MIDI in", "Music", "Mappings", "Keyboard", "General reset",
+];
+const MAX_NAME_CHARS: usize = 40;
+const MAX_PATH_CHARS: usize = 1024;
+const GUARD_STEP: i32 = 5;
+const GUARD_RANGE: std::ops::RangeInclusive<u16> = 10..=100;
+const FAST_STEP: i32 = 10;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConsoleKey {
+    Digit(u8),
+    Enter,
+    Back,
+    Up,
+    Down,
+    Left,
+    Right,
+    Plus,
+    Minus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConsoleScreen {
+    #[default]
+    Root,
+    PlayMode,
+    Sound,
+    Surface,
+    MidiOut,
+    MidiIn,
+    Music,
+    Mappings,
+    Keyboard,
+    ResetConfirm,
+}
+
+/// Something the application must persist or mirror after a console action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConsoleEvent {
+    OutputMappingChanged,
+    OutputSourceChanged,
+    ExpressionRateChanged(u16),
+    /// Surface response, guitar voicing or X output changed.
+    SettingsChanged,
+    /// Connect to the app's port at this index, or disconnect with `None`.
+    InputRequested(Option<usize>),
+    RefreshInputs,
+    /// Apply this channel/X/Y mapping to the current PMP mode.
+    InputConfigRequested(PfpConfig),
+    LearnRequested(LearnAxis),
+    /// The Mappings screen opened; the app should refresh the preset list.
+    MappingsOpened,
+    MappingLoad(String),
+    MappingSave(String),
+    MappingDelete(String),
+    MappingRename { from: String, to: String },
+    MappingDuplicate { from: String, to: String },
+    MappingImportFile(String),
+    MappingExportFile { name: String, path: String },
+    ResetSettings,
+}
+
+/// Text typed into the console, forwarded by the application.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditKey {
+    Char(char),
+    Backspace,
+    Enter,
+    Cancel,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditPurpose {
+    SaveAs,
+    Duplicate,
+    Rename,
+    ImportFile,
+    ExportFile,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TextEdit {
+    purpose: EditPurpose,
+    source: Option<String>,
+    value: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LearnAxis {
+    X,
+    Y,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Row {
+    Expression,
+    Modulation,
+    MultitouchDistance,
+    MultitouchArea,
+    MappingSource,
+    InvertX,
+    InvertY,
+    Guard,
+    Apply,
+    Reset,
+    XOutput,
+    Sensitivity,
+    Smoothing,
+    Deadzone,
+    Input,
+    Refresh,
+    Disconnect,
+    Channel,
+    XCc,
+    YCc,
+    ApplyInput,
+    ResetInput,
+    LearnX,
+    LearnY,
+    ScaleRoot,
+    ScaleType,
+    Layout,
+    HRule,
+    VRule,
+    MappingPick,
+    MappingLoad,
+    MappingSaveAs,
+    MappingDuplicate,
+    MappingRename,
+    MappingDelete,
+    MappingImport,
+    MappingExport,
+    KeyLabels,
+    KeyAlignment,
+    KeyProfile,
+    KeyLegends,
+    KeySaturation,
+    KeyColors,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ConsoleState {
+    pub(crate) mapping_source: ControlSource,
+    pub(crate) active: bool,
+    pub(crate) show_scale_types: bool,
+    pub(crate) screen: ConsoleScreen,
+    pub(crate) cursor: usize,
+    /// Unapplied MIDI OUT edits for the current play mode.
+    pending: Option<OutputMapping>,
+    message: Option<String>,
+    events: Vec<ConsoleEvent>,
+    /// Ports owned by the application, mirrored here so the menu can cycle them.
+    ports: Vec<String>,
+    port_selected: Option<usize>,
+    pending_port: Option<Option<usize>>,
+    pending_input: Option<PfpConfig>,
+    mapping_names: Vec<String>,
+    mapping_selected: usize,
+    edit: Option<TextEdit>,
+    confirm_delete: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConsoleEntry {
+    pub label: String,
+    pub value: Option<String>,
+    /// Left/Right change this entry's value instead of navigating.
+    pub editable: bool,
+    pub current: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConsoleView {
+    pub active: bool,
+    pub breadcrumb: String,
+    pub entries: Vec<ConsoleEntry>,
+    pub cursor: usize,
+    pub message: Option<String>,
+    /// Read-only status lines drawn under the entries.
+    pub footer: Vec<String>,
+    /// Text being typed: prompt and current value.
+    pub edit: Option<(String, String)>,
+    pub preview: ConsolePreview,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConsolePreview {
+    pub title: String,
+    pub entries: Vec<String>,
+    pub selected: usize,
+}
+
+impl ConsolePreview {
+    pub(crate) fn play_modes(current: BowModeView) -> Self {
+        Self {
+            title: "PLAY MODE".into(),
+            entries: BowModeView::ALL.iter().map(ToString::to_string).collect(),
+            selected: BowModeView::ALL.iter().position(|mode| *mode == current).unwrap_or(0),
+        }
+    }
+}
+
+/// Maps a raw key to a console key. Every numpad key is reserved while the
+/// console is open so the scale selectors cannot fire underneath it.
+pub(crate) fn console_key(code: u16) -> Option<Option<ConsoleKey>> {
+    match code {
+        0x60..=0x69 => Some(Some(ConsoleKey::Digit((code - 0x60) as u8))),
+        NUMPAD_ENTER | 0x0D => Some(Some(ConsoleKey::Enter)),
+        0x08 => Some(Some(ConsoleKey::Back)),
+        0x6B => Some(Some(ConsoleKey::Plus)),
+        0x6D => Some(Some(ConsoleKey::Minus)),
+        0x6A | 0x6C | 0x6E | 0x6F => Some(None),
+        0x25 => Some(Some(ConsoleKey::Left)),
+        0x26 => Some(Some(ConsoleKey::Up)),
+        0x27 => Some(Some(ConsoleKey::Right)),
+        0x28 => Some(Some(ConsoleKey::Down)),
+        _ => None,
+    }
+}
+
+impl Instrument {
+    pub fn output_source(&self) -> ControlSource { self.console.mapping_source }
+
+    pub fn set_output_source(&mut self, source: ControlSource) {
+        self.console.mapping_source = source;
+        self.console.message = None;
+        if self.console.screen == ConsoleScreen::MidiOut {
+            self.console.pending = self.bow_mode.is_touch_gated().then(|| self.output_mapping(self.bow_mode));
+            self.console.cursor = self.console.cursor.min(self.rows().len() - 1);
+        }
+        self.console.events.push(ConsoleEvent::OutputSourceChanged);
+    }
+    pub fn keyboard_display(&self) -> KeyboardDisplay {
+        self.keyboard_display
+    }
+
+    pub fn set_keyboard_display(&mut self, display: KeyboardDisplay) {
+        self.keyboard_display = display;
+    }
+    pub fn console_active(&self) -> bool {
+        self.console.active
+    }
+
+    pub fn set_console_active(&mut self, active: bool) {
+        if self.console.active == active {
+            return;
+        }
+        let (events, ports, port_selected, mapping_names, mapping_selected) = (
+            std::mem::take(&mut self.console.events),
+            std::mem::take(&mut self.console.ports),
+            self.console.port_selected,
+            std::mem::take(&mut self.console.mapping_names),
+            self.console.mapping_selected,
+        );
+        self.console = ConsoleState {
+            active, events, ports, port_selected, mapping_names, mapping_selected,
+            mapping_source: self.console.mapping_source, ..ConsoleState::default()
+        };
+        // A held Return or selector must not leak across the two modes.
+        self.alt_selector = false;
+        self.selector_keys.clear();
+        if self.bow_mode.is_touch_gated() {
+            self.reset_pfp_touch();
+        }
+    }
+
+    pub fn toggle_console(&mut self) {
+        self.set_console_active(!self.console.active);
+    }
+
+    /// Actions to persist since the last call.
+    pub fn take_console_events(&mut self) -> Vec<ConsoleEvent> {
+        std::mem::take(&mut self.console.events)
+    }
+
+    /// Mirrors the application's MIDI input list; `selected` indexes `ports`.
+    pub fn set_console_ports(&mut self, ports: Vec<String>, selected: Option<usize>) {
+        if self.console.ports != ports || self.console.port_selected != selected {
+            self.console.ports = ports;
+            self.console.port_selected = selected;
+            self.console.pending_port = None;
+        }
+    }
+
+    /// Mirrors the saved mapping presets; `selected` keeps the cursor on that name.
+    pub fn set_console_mappings(&mut self, names: Vec<String>, selected: Option<&str>) {
+        let previous = self.console.mapping_names.get(self.console.mapping_selected).cloned();
+        let wanted = selected.map(str::to_string).or(previous);
+        self.console.mapping_selected = wanted
+            .and_then(|name| names.iter().position(|candidate| *candidate == name))
+            .unwrap_or(0);
+        self.console.mapping_names = names;
+        self.console.confirm_delete = false;
+    }
+
+    /// Shows the result of an application action under the current menu.
+    pub fn set_console_message(&mut self, message: Option<String>) {
+        self.console.message = message;
+    }
+
+    pub fn console_editing(&self) -> bool {
+        self.console.edit.is_some()
+    }
+
+    /// Feeds typed text to the open prompt; ignored when no prompt is open.
+    pub fn console_edit_key(&mut self, key: EditKey) {
+        let Some(edit) = &mut self.console.edit else { return };
+        match key {
+            EditKey::Char(c) => {
+                let is_path = matches!(edit.purpose, EditPurpose::ImportFile | EditPurpose::ExportFile);
+                let allowed = if is_path {
+                    !c.is_control()
+                } else {
+                    c.is_alphanumeric() || matches!(c, ' ' | '-' | '_')
+                };
+                let limit = if is_path { MAX_PATH_CHARS } else { MAX_NAME_CHARS };
+                if allowed && edit.value.chars().count() < limit {
+                    edit.value.push(c);
+                }
+            }
+            EditKey::Backspace => {
+                edit.value.pop();
+            }
+            EditKey::Cancel => self.console.edit = None,
+            EditKey::Enter => {
+                let TextEdit { purpose, source, value } = edit.clone();
+                if value.trim().is_empty() {
+                    self.console.message = Some(if matches!(purpose, EditPurpose::ImportFile | EditPurpose::ExportFile) {
+                        "Type a file path first".into()
+                    } else {
+                        "Type a name first".into()
+                    });
+                    return;
+                }
+                let value = if matches!(purpose, EditPurpose::ImportFile | EditPurpose::ExportFile) {
+                    value
+                } else {
+                    value.trim().to_string()
+                };
+                self.console.edit = None;
+                self.console.message = None;
+                self.console.events.push(match (purpose, source) {
+                    (EditPurpose::SaveAs, _) => ConsoleEvent::MappingSave(value),
+                    (EditPurpose::Duplicate, Some(from)) => ConsoleEvent::MappingDuplicate { from, to: value },
+                    (EditPurpose::Rename, Some(from)) => ConsoleEvent::MappingRename { from, to: value },
+                    (EditPurpose::ImportFile, _) => ConsoleEvent::MappingImportFile(value),
+                    (EditPurpose::ExportFile, Some(name)) => ConsoleEvent::MappingExportFile { name, path: value },
+                    _ => return,
+                });
+            }
+        }
+    }
+
+    fn selected_mapping(&self) -> Option<String> {
+        self.console.mapping_names.get(self.console.mapping_selected).cloned()
+    }
+
+    pub fn expression_rate(&self) -> u16 {
+        self.expression_hz
+    }
+
+    pub fn set_expression_rate(&mut self, hz: u16) -> Result<(), String> {
+        self.midi_port.set_expression_rate(hz)?;
+        self.expression_hz = hz;
+        Ok(())
+    }
+
+    fn rows(&self) -> Vec<Row> {
+        match self.console.screen {
+            ConsoleScreen::Sound => vec![Row::XOutput],
+            ConsoleScreen::Music => vec![Row::ScaleRoot, Row::ScaleType, Row::Layout, Row::HRule, Row::VRule],
+            ConsoleScreen::Keyboard => vec![
+                Row::KeyLabels, Row::KeyAlignment, Row::KeyProfile, Row::KeyLegends, Row::KeySaturation, Row::KeyColors,
+            ],
+            ConsoleScreen::Mappings => vec![
+                Row::MappingPick, Row::MappingLoad, Row::MappingSaveAs, Row::MappingDuplicate,
+                Row::MappingRename, Row::MappingDelete, Row::MappingImport, Row::MappingExport,
+            ],
+            ConsoleScreen::Surface => vec![
+                Row::Sensitivity, Row::Smoothing, Row::Deadzone, Row::MappingSource, Row::InvertX, Row::InvertY,
+            ],
+            ConsoleScreen::MidiOut if self.console.pending.is_some() => {
+                let mut rows = vec![Row::Expression, Row::Modulation, Row::Guard, Row::Apply, Row::Reset];
+                if self.console.mapping_source == ControlSource::Touchpad {
+                    rows.push(Row::MultitouchDistance);
+                    rows.push(Row::MultitouchArea);
+                }
+                rows.push(Row::MappingSource);
+                rows
+            }
+            ConsoleScreen::MidiOut => vec![Row::Guard],
+            ConsoleScreen::MidiIn if self.bow_mode.is_touch_gated() => vec![
+                Row::Input, Row::Refresh, Row::Disconnect, Row::Channel, Row::XCc, Row::YCc,
+                Row::ApplyInput, Row::ResetInput, Row::LearnX, Row::LearnY,
+            ],
+            ConsoleScreen::MidiIn => vec![Row::Input, Row::Refresh, Row::Disconnect],
+            ConsoleScreen::Root | ConsoleScreen::PlayMode | ConsoleScreen::ResetConfirm => Vec::new(),
+        }
+    }
+
+    fn console_len(&self) -> usize {
+        match self.console.screen {
+            ConsoleScreen::Root => ROOT_ENTRIES.len(),
+            ConsoleScreen::PlayMode => BowModeView::ALL.len(),
+            ConsoleScreen::ResetConfirm => 2,
+            _ => self.rows().len(),
+        }
+    }
+
+    fn console_go(&mut self, screen: ConsoleScreen, cursor: usize) {
+        self.console.screen = screen;
+        self.console.cursor = cursor;
+        self.console.message = None;
+        self.console.pending = (screen == ConsoleScreen::MidiOut && self.bow_mode.is_touch_gated())
+            .then(|| self.output_mapping(self.bow_mode));
+        self.console.pending_port = None;
+        self.console.pending_input = None;
+        self.console.confirm_delete = false;
+        if screen == ConsoleScreen::Mappings {
+            self.console.events.push(ConsoleEvent::MappingsOpened);
+        }
+    }
+
+    fn console_back(&mut self) {
+        let Some(cursor) = (match self.console.screen {
+            ConsoleScreen::Root => None,
+            ConsoleScreen::PlayMode => Some(0),
+            ConsoleScreen::Sound => Some(1),
+            ConsoleScreen::Surface => Some(2),
+            ConsoleScreen::MidiOut => Some(3),
+            ConsoleScreen::MidiIn => Some(4),
+            ConsoleScreen::Music => Some(5),
+            ConsoleScreen::Mappings => Some(6),
+            ConsoleScreen::Keyboard => Some(7),
+            ConsoleScreen::ResetConfirm => Some(8),
+        }) else { return };
+        self.console_go(ConsoleScreen::Root, cursor);
+    }
+
+    fn pending_input_config(&self) -> PfpConfig {
+        self.console.pending_input.unwrap_or(self.pfp.input.config)
+    }
+
+    fn current_row(&self) -> Option<Row> {
+        self.rows().get(self.console.cursor).copied()
+    }
+
+    fn apply_pending_output(&mut self, mapping: OutputMapping) {
+        match self.configure_output_mapping(self.bow_mode, mapping) {
+            Ok(()) => {
+                self.console.pending = Some(mapping);
+                self.console.message = None;
+                self.console.events.push(ConsoleEvent::OutputMappingChanged);
+            }
+            Err(error) => self.console.message = Some(error),
+        }
+    }
+
+    fn console_activate(&mut self) {
+        match (self.console.screen, self.console.cursor) {
+            (ConsoleScreen::Root, 0) => {
+                let current = BowModeView::ALL.iter().position(|mode| *mode == self.bow_mode);
+                self.console_go(ConsoleScreen::PlayMode, current.unwrap_or(0));
+            }
+            (ConsoleScreen::Root, 1) => self.console_go(ConsoleScreen::Sound, 0),
+            (ConsoleScreen::Root, 2) => self.console_go(ConsoleScreen::Surface, 0),
+            (ConsoleScreen::Root, 3) => self.console_go(ConsoleScreen::MidiOut, 0),
+            (ConsoleScreen::Root, 4) => self.console_go(ConsoleScreen::MidiIn, 0),
+            (ConsoleScreen::Root, 5) => self.console_go(ConsoleScreen::Music, 0),
+            (ConsoleScreen::Root, 6) => self.console_go(ConsoleScreen::Mappings, 0),
+            (ConsoleScreen::Root, 7) => self.console_go(ConsoleScreen::Keyboard, 0),
+            (ConsoleScreen::Root, _) => {
+                self.console_go(ConsoleScreen::ResetConfirm, 0);
+                self.console.message = Some("Reset active settings? Saved mapping presets will be kept.".into());
+            }
+            (ConsoleScreen::ResetConfirm, 0) => self.console_go(ConsoleScreen::Root, 8),
+            (ConsoleScreen::ResetConfirm, _) => {
+                self.console_go(ConsoleScreen::Root, 8);
+                self.console.events.push(ConsoleEvent::ResetSettings);
+            }
+            (ConsoleScreen::PlayMode, index) => {
+                if let Some(mode) = BowModeView::ALL.get(index) {
+                    self.set_bow_mode(*mode);
+                }
+            }
+            (_, _) => match self.current_row() {
+                Some(Row::Expression | Row::Modulation | Row::MultitouchDistance | Row::MultitouchArea | Row::Apply) => {
+                    if let Some(mapping) = self.console.pending {
+                        self.apply_pending_output(mapping);
+                    }
+                }
+                Some(Row::Reset) => self.apply_pending_output(OutputMapping::default()),
+                Some(Row::MappingLoad) => match self.selected_mapping() {
+                    Some(name) => self.console.events.push(ConsoleEvent::MappingLoad(name)),
+                    None => self.console.message = Some("No saved mappings yet".into()),
+                },
+                Some(row @ (Row::MappingSaveAs | Row::MappingDuplicate | Row::MappingRename)) => {
+                    let source = self.selected_mapping();
+                    if row != Row::MappingSaveAs && source.is_none() {
+                        self.console.message = Some("No saved mappings yet".into());
+                    } else {
+                        let (purpose, value) = match row {
+                            Row::MappingSaveAs => (EditPurpose::SaveAs, source.clone().unwrap_or_default()),
+                            Row::MappingDuplicate => (EditPurpose::Duplicate,
+                                format!("{} copy", source.clone().unwrap_or_default())),
+                            _ => (EditPurpose::Rename, source.clone().unwrap_or_default()),
+                        };
+                        self.console.message = None;
+                        self.console.edit = Some(TextEdit { purpose, source, value });
+                    }
+                }
+                Some(Row::MappingDelete) => match self.selected_mapping() {
+                    None => self.console.message = Some("No saved mappings yet".into()),
+                    Some(name) if self.console.confirm_delete => {
+                        self.console.confirm_delete = false;
+                        self.console.events.push(ConsoleEvent::MappingDelete(name));
+                    }
+                    Some(name) => {
+                        self.console.confirm_delete = true;
+                        self.console.message = Some(format!("Press Enter again to delete '{name}'"));
+                    }
+                },
+                Some(Row::MappingImport) => {
+                    self.console.edit = Some(TextEdit {
+                        purpose: EditPurpose::ImportFile, source: None, value: String::new(),
+                    });
+                    self.console.message = None;
+                }
+                Some(Row::MappingExport) => match self.selected_mapping() {
+                    Some(name) => {
+                        self.console.edit = Some(TextEdit {
+                            purpose: EditPurpose::ExportFile, source: Some(name), value: String::new(),
+                        });
+                        self.console.message = None;
+                    }
+                    None => self.console.message = Some("Select a saved mapping to export".into()),
+                },
+                Some(Row::MappingPick) => {}
+                Some(Row::XOutput | Row::MappingSource | Row::InvertX | Row::InvertY | Row::Layout | Row::KeyLabels | Row::KeyAlignment
+                    | Row::KeyProfile | Row::KeyLegends | Row::KeySaturation | Row::KeyColors) => {
+                    self.console_adjust(1);
+                }
+                Some(Row::Input) => {
+                    let wanted = self.console.pending_port.take().unwrap_or(self.console.port_selected);
+                    self.console.events.push(ConsoleEvent::InputRequested(wanted));
+                }
+                Some(Row::Refresh) => self.console.events.push(ConsoleEvent::RefreshInputs),
+                Some(Row::Disconnect) => self.console.events.push(ConsoleEvent::InputRequested(None)),
+                Some(Row::Channel | Row::XCc | Row::YCc | Row::ApplyInput) => {
+                    let config = self.pending_input_config();
+                    match config.validate() {
+                        Ok(()) => {
+                            self.console.pending_input = None;
+                            self.console.message = None;
+                            self.console.events.push(ConsoleEvent::InputConfigRequested(config));
+                        }
+                        Err(error) => self.console.message = Some(error),
+                    }
+                }
+                Some(Row::ResetInput) => {
+                    self.console.pending_input = None;
+                    self.console.message = None;
+                    self.console.events.push(ConsoleEvent::InputConfigRequested(PfpConfig::default()));
+                }
+                Some(Row::LearnX) => self.console.events.push(ConsoleEvent::LearnRequested(LearnAxis::X)),
+                Some(Row::LearnY) => self.console.events.push(ConsoleEvent::LearnRequested(LearnAxis::Y)),
+                Some(Row::Guard | Row::Sensitivity | Row::Smoothing | Row::Deadzone | Row::ScaleRoot
+                    | Row::ScaleType | Row::HRule | Row::VRule) | None => {}
+            },
+        }
+    }
+
+    /// Changes the value of an editable row; returns false for navigation rows.
+    fn console_adjust(&mut self, delta: i32) -> bool {
+        let Some(row) = self.current_row() else { return false };
+        let big = delta.abs() >= FAST_STEP;
+        let sign = delta.signum();
+        match row {
+            Row::MappingSource => {
+                let source = match self.console.mapping_source {
+                    ControlSource::Touchpad => ControlSource::Pmp,
+                    ControlSource::Pmp => ControlSource::Touchpad,
+                };
+                self.set_output_source(source);
+                true
+            }
+            Row::InvertX | Row::InvertY => {
+                let source = self.console.mapping_source;
+                let mut inversion = self.axis_inversion(source);
+                if row == Row::InvertX { inversion.invert_x = !inversion.invert_x; }
+                else { inversion.invert_y = !inversion.invert_y; }
+                self.set_axis_inversion(source, inversion);
+                self.console.events.push(ConsoleEvent::SettingsChanged);
+                true
+            }
+            Row::Expression | Row::Modulation | Row::MultitouchDistance | Row::MultitouchArea => {
+                if let Some(mapping) = &mut self.console.pending {
+                    let target = match row {
+                        Row::Expression => &mut mapping.expression,
+                        Row::Modulation => &mut mapping.modulation,
+                        Row::MultitouchDistance => &mut mapping.multitouch_distance,
+                        _ => &mut mapping.multitouch_area,
+                    };
+                    *target = target.stepped(delta);
+                    self.console.message = None;
+                }
+                true
+            }
+            Row::Guard => {
+                let step = delta.signum() * if delta.abs() >= FAST_STEP { FAST_STEP } else { GUARD_STEP };
+                let hz = (i32::from(self.expression_hz) + step)
+                    .clamp(*GUARD_RANGE.start() as i32, *GUARD_RANGE.end() as i32) as u16;
+                if hz != self.expression_hz {
+                    match self.set_expression_rate(hz) {
+                        Ok(()) => {
+                            self.console.message = None;
+                            self.console.events.push(ConsoleEvent::ExpressionRateChanged(hz));
+                        }
+                        Err(error) => self.console.message = Some(error),
+                    }
+                }
+                true
+            }
+            Row::KeyProfile => {
+                let profiles = KeyboardProfile::ALL;
+                let current = profiles.iter().position(|profile| *profile == self.keyboard_display.profile).unwrap_or(0);
+                self.keyboard_display.profile = profiles[(current as i32 + sign)
+                    .rem_euclid(profiles.len() as i32) as usize];
+                self.console.events.push(ConsoleEvent::SettingsChanged);
+                true
+            }
+            Row::KeyLegends => {
+                let layouts = KeyboardLegends::ALL;
+                let current = layouts.iter().position(|layout| *layout == self.keyboard_display.legends).unwrap_or(0);
+                self.keyboard_display.legends = layouts[(current as i32 + sign)
+                    .rem_euclid(layouts.len() as i32) as usize];
+                self.console.events.push(ConsoleEvent::SettingsChanged);
+                true
+            }
+            Row::KeySaturation => {
+                let step = if big { 10 } else { 5 };
+                let saturation = (i32::from(self.keyboard_display.color_saturation) + sign * step)
+                    .clamp(0, 100) as u8;
+                if saturation != self.keyboard_display.color_saturation {
+                    self.keyboard_display.color_saturation = saturation;
+                    self.console.events.push(ConsoleEvent::SettingsChanged);
+                }
+                true
+            }
+            Row::KeyColors => {
+                let schemes = crate::view_model::KeyColorScheme::ALL;
+                let current = schemes.iter().position(|scheme| *scheme == self.keyboard_display.color_scheme).unwrap_or(0);
+                self.keyboard_display.color_scheme = schemes[(current as i32 + sign)
+                    .rem_euclid(schemes.len() as i32) as usize];
+                self.console.events.push(ConsoleEvent::SettingsChanged);
+                true
+            }
+            Row::XOutput => {
+                self.set_pfp_vibrato(!self.pfp_vibrato());
+                self.console.events.push(ConsoleEvent::SettingsChanged);
+                true
+            }
+            Row::KeyLabels | Row::KeyAlignment => {
+                if row == Row::KeyLabels {
+                    self.keyboard_display.note_labels = !self.keyboard_display.note_labels;
+                } else {
+                    self.keyboard_display.centered = !self.keyboard_display.centered;
+                }
+                self.console.events.push(ConsoleEvent::SettingsChanged);
+                true
+            }
+            Row::Sensitivity | Row::Smoothing | Row::Deadzone => {
+                let settings = self.touchpad_settings();
+                let result = match row {
+                    Row::Sensitivity => {
+                        let tenths = (settings.sensitivity * 10.0).round() as i32
+                            + sign * if big { 5 } else { 1 };
+                        self.set_touchpad_sensitivity(f64::from(tenths.clamp(1, 50)) / 10.0)
+                    }
+                    Row::Smoothing => {
+                        let ms = i32::from(settings.smoothing_ms) + sign * if big { 50 } else { 10 };
+                        self.set_touchpad_smoothing(ms.clamp(10, 500) as u16)
+                    }
+                    _ => {
+                        let percent = i32::from(settings.border_deadzone_percent)
+                            + sign * if big { 5 } else { 1 };
+                        self.set_touchpad_border_deadzone(percent.clamp(0, 25) as u16)
+                    }
+                };
+                match result {
+                    Ok(()) => {
+                        if self.touchpad_settings() != settings {
+                            self.console.events.push(ConsoleEvent::SettingsChanged);
+                        }
+                        self.console.message = None;
+                    }
+                    Err(error) => self.console.message = Some(error),
+                }
+                true
+            }
+            Row::Input => {
+                // Option 0 is "disconnected"; port i is option i + 1.
+                let count = self.console.ports.len() as i32 + 1;
+                let current = self.console.pending_port.unwrap_or(self.console.port_selected)
+                    .map_or(0, |index| index as i32 + 1);
+                let next = (current + sign).rem_euclid(count);
+                self.console.pending_port = Some((next > 0).then(|| next as usize - 1));
+                true
+            }
+            Row::Channel | Row::XCc | Row::YCc => {
+                let mut config = self.pending_input_config();
+                let step = sign * if big { if row == Row::Channel { 4 } else { 10 } } else { 1 };
+                match row {
+                    Row::Channel => config.channel = (i32::from(config.channel) + step).clamp(1, 16) as u8,
+                    Row::XCc => config.x_cc = (i32::from(config.x_cc) + step).clamp(0, 127) as u8,
+                    _ => config.y_cc = (i32::from(config.y_cc) + step).clamp(0, 127) as u8,
+                }
+                self.console.pending_input = Some(config);
+                self.console.message = None;
+                true
+            }
+            Row::ScaleRoot => {
+                // Option 0 is "off"; root r is option r + 1.
+                let current = self.scale.map_or(0, |scale| scale.root as i32 + 1);
+                let next = (current + sign).rem_euclid(AbsNotes::COUNT as i32 + 1);
+                let root = (next > 0).then(|| AbsNotes::from_index(next as u8 - 1));
+                self.set_scale_selection(root, self.scale_selection().1);
+                self.console.events.push(ConsoleEvent::SettingsChanged);
+                true
+            }
+            Row::ScaleType => {
+                self.cycle_scale_type(sign);
+                self.console.events.push(ConsoleEvent::SettingsChanged);
+                true
+            }
+            Row::Layout => {
+                let presets = LayoutPreset::ALL;
+                let current = presets.iter().position(|preset| *preset == self.layout_preset())
+                    .map_or(if sign > 0 { -1 } else { presets.len() as i32 }, |index| index as i32);
+                let next = (current + sign).rem_euclid(presets.len() as i32) as usize;
+                if let Err(error) = self.set_layout_preset(presets[next]) {
+                    self.console.message = Some(error);
+                } else {
+                    self.console.events.push(ConsoleEvent::SettingsChanged);
+                }
+                true
+            }
+            Row::HRule => {
+                if let Err(error) = self.set_rules(step_rule(self.h_rule, sign, MAX_H_RULE), self.v_rule) {
+                    self.console.message = Some(error);
+                } else {
+                    self.console.events.push(ConsoleEvent::SettingsChanged);
+                }
+                true
+            }
+            Row::VRule => {
+                if let Err(error) = self.set_rules(self.h_rule, step_rule(self.v_rule, sign, MAX_V_RULE)) {
+                    self.console.message = Some(error);
+                } else {
+                    self.console.events.push(ConsoleEvent::SettingsChanged);
+                }
+                true
+            }
+            Row::MappingPick => {
+                let count = self.console.mapping_names.len() as i32;
+                if count > 0 {
+                    self.console.mapping_selected =
+                        (self.console.mapping_selected as i32 + sign).rem_euclid(count) as usize;
+                }
+                true
+            }
+            Row::MappingLoad | Row::MappingSaveAs | Row::MappingDuplicate | Row::MappingRename
+            | Row::MappingDelete | Row::MappingImport | Row::MappingExport => false,
+            Row::Apply | Row::Reset | Row::Refresh | Row::Disconnect | Row::ApplyInput
+            | Row::ResetInput | Row::LearnX | Row::LearnY => false,
+        }
+    }
+
+    pub fn console_input(&mut self, key: ConsoleKey) {
+        if !self.console.active {
+            return;
+        }
+        let len = self.console_len();
+        if key != ConsoleKey::Enter {
+            if self.console.confirm_delete {
+                self.console.message = None;
+            }
+            self.console.confirm_delete = false;
+        }
+        match key {
+            ConsoleKey::Digit(0) | ConsoleKey::Back => self.console_back(),
+            ConsoleKey::Left => {
+                if !self.console_adjust(-1) {
+                    self.console_back();
+                }
+            }
+            ConsoleKey::Right => {
+                if !self.console_adjust(1) {
+                    self.console_activate();
+                }
+            }
+            ConsoleKey::Plus => {
+                self.console_adjust(FAST_STEP);
+            }
+            ConsoleKey::Minus => {
+                self.console_adjust(-FAST_STEP);
+            }
+            ConsoleKey::Digit(digit) => {
+                // Menus are numbered from 1, so digit n addresses entry n - 1.
+                let index = usize::from(digit) - 1;
+                if index < len {
+                    self.console.cursor = index;
+                    self.console_activate();
+                }
+            }
+            ConsoleKey::Up => self.console.cursor = (self.console.cursor + len - 1) % len,
+            ConsoleKey::Down => self.console.cursor = (self.console.cursor + 1) % len,
+            ConsoleKey::Enter => self.console_activate(),
+        }
+    }
+
+    pub fn console_view(&self) -> ConsoleView {
+        let entry = |label: &str, value: Option<String>, editable: bool, current: bool| ConsoleEntry {
+            label: label.into(), value, editable, current,
+        };
+        let (breadcrumb, entries) = match self.console.screen {
+            ConsoleScreen::Root => ("computharp".to_string(), ROOT_ENTRIES.iter().enumerate()
+                .map(|(index, label)| entry(label, (index == 0).then(|| self.bow_mode.to_string()), false, false))
+                .collect()),
+            ConsoleScreen::PlayMode => ("computharp > play mode".to_string(),
+                BowModeView::ALL.iter()
+                    .map(|mode| entry(&mode.to_string(), None, false, *mode == self.bow_mode))
+                    .collect()),
+            ConsoleScreen::ResetConfirm => ("computharp > general reset".to_string(), vec![
+                entry("Cancel", None, false, false),
+                entry("Reset active settings", None, false, false),
+            ]),
+            screen => {
+                let applied = self.output_mapping(self.bow_mode);
+                let pending = self.console.pending.unwrap_or(applied);
+                let source = if self.bow_mode.is_touch_gated() { "Y" } else { "Expression" };
+                let dirty = |pending: OutputDestination, applied: OutputDestination| {
+                    if pending == applied { pending.label() } else { format!("{} *", pending.label()) }
+                };
+                let settings = self.touchpad_settings();
+                let path = match screen {
+                    ConsoleScreen::Sound => "computharp > sound",
+                    ConsoleScreen::Surface => "computharp > surface",
+                    ConsoleScreen::MidiIn => "computharp > midi in",
+                    ConsoleScreen::Music => "computharp > music",
+                    ConsoleScreen::Mappings => "computharp > mappings",
+                    ConsoleScreen::Keyboard => "computharp > keyboard",
+                    ConsoleScreen::ResetConfirm => "computharp > general reset",
+                    _ => "computharp > midi out",
+                };
+                let input = self.pending_input_config();
+                let applied_input = self.pfp.input.config;
+                let port_name = |selected: Option<usize>| selected
+                    .and_then(|index| self.console.ports.get(index).cloned())
+                    .unwrap_or_else(|| "Disconnected".into());
+                let wanted_port = self.console.pending_port.unwrap_or(self.console.port_selected);
+                let number = |value: u8, applied: u8| if value == applied { value.to_string() } else { format!("{value} *") };
+                (path.to_string(), self.rows().iter().map(|row| match row {
+                    Row::MappingSource => entry("Controller mapping",
+                        Some(self.console.mapping_source.to_string()), true, false),
+                    Row::InvertX | Row::InvertY => {
+                        let inversion = self.axis_inversion(self.console.mapping_source);
+                        let enabled = if *row == Row::InvertX { inversion.invert_x } else { inversion.invert_y };
+                        entry(if *row == Row::InvertX { "Invert X" } else { "Invert Y" },
+                            Some(if enabled { "on" } else { "off" }.into()), true, false)
+                    }
+                    Row::Expression => entry(source, Some(dirty(pending.expression, applied.expression)), true, false),
+                    Row::Modulation => entry("X / mod", Some(dirty(pending.modulation, applied.modulation)), true, false),
+                    Row::MultitouchDistance => entry("Multitouch distance",
+                        Some(dirty(pending.multitouch_distance, applied.multitouch_distance)), true, false),
+                    Row::MultitouchArea => entry("Multitouch area",
+                        Some(dirty(pending.multitouch_area, applied.multitouch_area)), true, false),
+                    Row::Guard => entry("Guard", Some(format!("{} msg/s", self.expression_hz)), true, false),
+                    Row::Apply => entry("Apply", None, false, false),
+                    Row::Reset => entry("Reset", None, false, false),
+                    Row::XOutput => entry("Pad/guitar X out",
+                        Some(if self.pfp_vibrato() { "on" } else { "off" }.into()), true, false),
+                    Row::Sensitivity => entry("Bow sensitivity", Some(format!("{:.1}x", settings.sensitivity)), true, false),
+                    Row::Smoothing => entry("Bow smoothing", Some(format!("{} ms", settings.smoothing_ms)), true, false),
+                    Row::Deadzone => entry("Border deadzone",
+                        Some(format!("{}% per edge", settings.border_deadzone_percent)), true, false),
+                    Row::Input => entry("Input", Some(if wanted_port == self.console.port_selected {
+                        port_name(wanted_port)
+                    } else { format!("{} *", port_name(wanted_port)) }), true, false),
+                    Row::Refresh => entry("Refresh ports", None, false, false),
+                    Row::Disconnect => entry("Disconnect", None, false, false),
+                    Row::Channel => entry("Channel", Some(number(input.channel, applied_input.channel)), true, false),
+                    Row::XCc => entry("X CC", Some(number(input.x_cc, applied_input.x_cc)), true, false),
+                    Row::YCc => entry("Y CC", Some(number(input.y_cc, applied_input.y_cc)), true, false),
+                    Row::ApplyInput => entry("Apply", None, false, false),
+                    Row::ResetInput => entry("Reset (ch1 X40 Y41)", None, false, false),
+                    Row::LearnX => entry("Learn X", None, false, false),
+                    Row::LearnY => entry("Learn Y", None, false, false),
+                    Row::ScaleRoot => entry("Scale root", Some(self.scale.map_or_else(
+                        || "off".to_string(), |scale| scale.root.to_standard_string())), true, false),
+                    Row::ScaleType => entry("Scale / mode",
+                        Some(self.scale.map_or(self.scale_memory, |scale| scale.code).name().to_string()), true, false),
+                    Row::Layout => entry("Layout preset", Some(self.layout_preset().name().to_string()), true, false),
+                    Row::HRule => entry("H rule (semitones)", Some(self.h_rule.to_string()), true, false),
+                    Row::VRule => entry("V rule (semitones)", Some(self.v_rule.to_string()), true, false),
+                    Row::MappingPick => entry("Mapping", Some(self.selected_mapping()
+                        .unwrap_or_else(|| "(none saved)".into())), true, false),
+                    Row::MappingLoad => entry("Load", None, false, false),
+                    Row::MappingSaveAs => entry("Save as...", None, false, false),
+                    Row::MappingDuplicate => entry("Duplicate...", None, false, false),
+                    Row::MappingRename => entry("Rename...", None, false, false),
+                    Row::MappingDelete => entry("Delete", None, false, false),
+                    Row::MappingImport => entry("Import file...", None, false, false),
+                    Row::MappingExport => entry("Export file...", None, false, false),
+                    Row::KeyLabels => entry("Note keys", Some(
+                        if self.keyboard_display.note_labels { "Notes" } else { "Physical keys" }.into()), true, false),
+                    Row::KeyAlignment => entry("Alignment", Some(
+                        if self.keyboard_display.centered { "Centered" } else { "Top left" }.into()), true, false),
+                    Row::KeyProfile => entry("Keyboard profile", Some(self.keyboard_display.profile.label().into()), true, false),
+                    Row::KeyLegends => entry("Key legends", Some(self.keyboard_display.legends.label().into()), true, false),
+                    Row::KeySaturation => entry("Color intensity",
+                        Some(format!("{}%", self.keyboard_display.color_saturation)), true, false),
+                    Row::KeyColors => entry("Color scheme",
+                        Some(self.keyboard_display.color_scheme.name().into()), true, false),
+                }).collect())
+            }
+        };
+        let message = self.console.message.clone().or_else(|| match self.console.screen {
+            ConsoleScreen::MidiOut if self.console.pending.is_none() =>
+                Some("Select Bow, Pad or Guitar to map output".to_string()),
+            ConsoleScreen::MidiIn if !self.bow_mode.is_touch_gated() =>
+                Some("Select Bow, Pad or Guitar to map PMP input".to_string()),
+            _ => None,
+        });
+        let footer = if self.console.screen == ConsoleScreen::MidiIn {
+            let input = &self.pfp.input;
+            let level = |value: Option<u8>| value.map_or_else(|| "-".to_string(), |value| value.to_string());
+            vec![
+                format!("messages {}", input.received_count),
+                midi_message_text(input),
+                format!("ch{} X {} Y {} vel {}", input.config.channel, level(input.x), level(input.y), level(input.velocity)),
+                input.note.map_or_else(|| "touch off".to_string(), |note| format!("touch on ({note})")),
+            ]
+        } else {
+            Vec::new()
+        };
+        ConsoleView {
+            active: self.console.active, breadcrumb, entries, cursor: self.console.cursor, message, footer,
+            edit: self.console.edit.as_ref().map(|edit| (match edit.purpose {
+                EditPurpose::SaveAs => "save as",
+                EditPurpose::Duplicate => "duplicate as",
+                EditPurpose::Rename => "rename to",
+                EditPurpose::ImportFile => "import path",
+                EditPurpose::ExportFile => "export path",
+            }.to_string(), edit.value.clone())),
+            preview: self.console_preview(),
+        }
+    }
+
+    fn console_preview(&self) -> ConsolePreview {
+        if !self.console.active {
+            return if self.console.show_scale_types {
+                self.scale_type_preview()
+            } else {
+                ConsolePreview::play_modes(self.bow_mode)
+            };
+        }
+        let rows = self.rows();
+        let selected_row = rows.get(self.console.cursor).copied();
+        let (title, entries, selected) = match self.console.screen {
+            _ if selected_row == Some(Row::MappingSource) => (
+                "CONTROLLER MAPPING", ControlSource::ALL.iter().map(ToString::to_string).collect(),
+                self.console.mapping_source.index(),
+            ),
+            ConsoleScreen::Root => ("MENU", ROOT_ENTRIES.iter().map(|entry| (*entry).to_string()).collect(), self.console.cursor),
+            ConsoleScreen::PlayMode => ("PLAY MODE", BowModeView::ALL.iter().map(ToString::to_string).collect(),
+                BowModeView::ALL.iter().position(|mode| *mode == self.bow_mode).unwrap_or(0)),
+            ConsoleScreen::ResetConfirm => ("GENERAL RESET", vec![
+                "Cancel".into(), "Reset active settings".into(),
+            ], self.console.cursor),
+            ConsoleScreen::MidiOut if matches!(selected_row, Some(Row::Expression | Row::Modulation | Row::MultitouchDistance | Row::MultitouchArea)) => {
+                let Some(mapping) = self.console.pending else { return ConsolePreview::default() };
+                let destination = match selected_row {
+                    Some(Row::Expression) => mapping.expression,
+                    Some(Row::Modulation) => mapping.modulation,
+                    Some(Row::MultitouchDistance) => mapping.multitouch_distance,
+                    _ => mapping.multitouch_area,
+                };
+                ("MIDI DESTINATION", (0..OUTPUT_CHOICES)
+                    .map(|index| OutputDestination::from_choice_index(index).label()).collect(),
+                    destination.choice_index())
+            }
+            ConsoleScreen::Music if selected_row == Some(Row::ScaleType) => {
+                return self.scale_type_preview();
+            }
+            ConsoleScreen::Music if selected_row == Some(Row::ScaleRoot) => {
+                let mut roots = vec!["Off".to_string()];
+                roots.extend((0..AbsNotes::COUNT).map(|index| AbsNotes::from_index(index as u8).to_standard_string()));
+                let selected = self.scale.map_or(0, |scale| scale.root as usize + 1);
+                ("SCALE ROOT", roots, selected)
+            }
+            ConsoleScreen::Music if selected_row == Some(Row::Layout) => {
+                let mut layouts: Vec<_> = LayoutPreset::ALL.iter().map(|preset| preset.name().to_string()).collect();
+                let selected = LayoutPreset::ALL.iter().position(|preset| *preset == self.layout_preset())
+                    .unwrap_or(layouts.len());
+                if self.layout_preset() == LayoutPreset::Customized {
+                    layouts.push(LayoutPreset::Customized.name().to_string());
+                }
+                ("LAYOUT PRESET", layouts, selected)
+            }
+            ConsoleScreen::MidiIn if selected_row == Some(Row::Input) => {
+                let mut ports = vec!["Disconnected".to_string()];
+                ports.extend(self.console.ports.iter().cloned());
+                let selected = self.console.pending_port.unwrap_or(self.console.port_selected).map_or(0, |index| index + 1);
+                ("MIDI INPUT", ports, selected)
+            }
+            ConsoleScreen::Mappings if selected_row == Some(Row::MappingPick) => {
+                let entries = if self.console.mapping_names.is_empty() {
+                    vec!["(none saved)".to_string()]
+                } else {
+                    self.console.mapping_names.clone()
+                };
+                ("SAVED MAPPINGS", entries, self.console.mapping_selected)
+            }
+            ConsoleScreen::Keyboard if selected_row == Some(Row::KeyLabels) => {
+                ("KEY LABELS", vec!["Physical keys".into(), "Note names".into()],
+                    usize::from(self.keyboard_display.note_labels))
+            }
+            ConsoleScreen::Keyboard if selected_row == Some(Row::KeyColors) => {
+                let schemes = crate::view_model::KeyColorScheme::ALL;
+                ("KEY COLORS", schemes.iter().map(|scheme| scheme.name().into()).collect(),
+                    schemes.iter().position(|scheme| *scheme == self.keyboard_display.color_scheme).unwrap_or(0))
+            }
+            ConsoleScreen::Keyboard if selected_row == Some(Row::KeyAlignment) => {
+                ("LABEL ALIGNMENT", vec!["Top left".into(), "Centered".into()],
+                    usize::from(self.keyboard_display.centered))
+            }
+            ConsoleScreen::Keyboard if selected_row == Some(Row::KeyProfile) => {
+                ("KEYBOARD PROFILE", KeyboardProfile::ALL.iter()
+                    .map(|profile| profile.label().to_string()).collect(),
+                    KeyboardProfile::ALL.iter().position(|profile| *profile == self.keyboard_display.profile).unwrap_or(0))
+            }
+            ConsoleScreen::Keyboard if selected_row == Some(Row::KeyLegends) => {
+                ("KEY LEGENDS", KeyboardLegends::ALL.iter()
+                    .map(|layout| layout.label().to_string()).collect(),
+                    KeyboardLegends::ALL.iter().position(|layout| *layout == self.keyboard_display.legends).unwrap_or(0))
+            }
+            ConsoleScreen::Sound if selected_row == Some(Row::XOutput) => {
+                ("X OUTPUT", vec!["Off".into(), "On".into()], usize::from(self.pfp_vibrato()))
+            }
+            _ => {
+                let title = match self.console.screen {
+                    ConsoleScreen::Sound => "SOUND",
+                    ConsoleScreen::Surface => "SURFACE",
+                    ConsoleScreen::MidiOut => "MIDI OUT",
+                    ConsoleScreen::MidiIn => "MIDI IN",
+                    ConsoleScreen::Music => "MUSIC",
+                    ConsoleScreen::Mappings => "MAPPINGS",
+                    ConsoleScreen::Keyboard => "KEYBOARD",
+                    ConsoleScreen::ResetConfirm => "GENERAL RESET",
+                    ConsoleScreen::Root => "MENU",
+                    ConsoleScreen::PlayMode => "PLAY MODE",
+                };
+                (title, rows.iter().map(|row| row.preview_label().to_string()).collect(), self.console.cursor)
+            }
+        };
+        ConsolePreview { title: title.into(), entries, selected }
+    }
+
+    fn scale_type_preview(&self) -> ConsolePreview {
+        let active = self.scale_selection().1;
+        ConsolePreview {
+            title: "SCALE / MODE".into(),
+            entries: ScaleCodes::ALL.iter().map(|code| code.name().to_string()).collect(),
+            selected: ScaleCodes::ALL.iter().position(|code| *code == active).unwrap_or(0),
+        }
+    }
+}
+
+impl Row {
+    fn preview_label(self) -> &'static str {
+        match self {
+            Self::MappingSource => "Controller mapping",
+            Self::InvertX => "Invert X", Self::InvertY => "Invert Y",
+            Self::Expression => "Expression destination", Self::Modulation => "X / mod destination",
+            Self::MultitouchDistance => "Multitouch distance",
+            Self::MultitouchArea => "Multitouch area",
+            Self::Guard => "Guard", Self::Apply => "Apply", Self::Reset => "Reset",
+            Self::XOutput => "Pad/guitar X out",
+            Self::Sensitivity => "Bow sensitivity", Self::Smoothing => "Bow smoothing",
+            Self::Deadzone => "Border deadzone", Self::Input => "Input",
+            Self::Refresh => "Refresh ports", Self::Disconnect => "Disconnect",
+            Self::Channel => "Channel", Self::XCc => "X CC", Self::YCc => "Y CC",
+            Self::ApplyInput => "Apply", Self::ResetInput => "Reset input",
+            Self::LearnX => "Learn X", Self::LearnY => "Learn Y",
+            Self::ScaleRoot => "Scale root", Self::ScaleType => "Scale / mode",
+            Self::Layout => "Layout preset", Self::HRule => "H rule", Self::VRule => "V rule",
+            Self::MappingPick => "Mapping", Self::MappingLoad => "Load",
+            Self::MappingSaveAs => "Save as", Self::MappingDuplicate => "Duplicate",
+            Self::MappingRename => "Rename", Self::MappingDelete => "Delete",
+            Self::MappingImport => "Import file", Self::MappingExport => "Export file",
+            Self::KeyLabels => "Note keys", Self::KeyAlignment => "Alignment",
+            Self::KeyProfile => "Keyboard profile", Self::KeyLegends => "Key legends",
+            Self::KeySaturation => "Color intensity",
+            Self::KeyColors => "Color scheme",
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::midi::{MidiPort, OUTPUT_CHOICES};
+    use crate::music::AbsNotes;
+    use crate::Instrument;
+
+    struct SilentMidi;
+
+    impl MidiPort for SilentMidi {
+        fn note_on(&mut self, _: u8, _: u8) {}
+        fn note_off(&mut self, _: u8) {}
+        fn set_pressure(&mut self, _: u8) {}
+        fn set_modulation(&mut self, _: u8) {}
+        fn set_pitch_bend(&mut self, _: i16) {}
+        fn set_pitch_no_bend(&mut self) {}
+        fn send_message(&mut self, _: u8, _: u8, _: u8) {}
+        fn set_expression(&mut self, _: u8) {}
+        fn get_interfaces(&self) -> Vec<String> { Vec::new() }
+        fn refresh_interfaces(&mut self) -> Result<(), String> { Ok(()) }
+        fn get_current_device_name(&self) -> Option<String> { None }
+        fn set_output_device(&mut self, _: usize) -> bool { true }
+    }
+
+    #[test]
+    fn touchpad_multitouch_rows_use_the_shared_picker_validate_and_keep_modes_independent() {
+        use crate::output_guard::OutputGuard;
+        let mut instrument = Instrument::new(Box::new(OutputGuard::new(Box::new(SilentMidi))));
+        let mode = BowModeView::Bow;
+        instrument.set_bow_mode(mode);
+        instrument.toggle_console();
+        instrument.console_input(ConsoleKey::Digit(4));
+        let view = instrument.console_view();
+        assert_eq!(view.entries[5].label, "Multitouch distance");
+        assert_eq!(view.entries[6].label, "Multitouch area");
+        instrument.console_input(ConsoleKey::Digit(6));
+        instrument.console_input(ConsoleKey::Right);
+        instrument.console_input(ConsoleKey::Enter);
+        assert_eq!(instrument.output_mapping(mode).multitouch_distance, OutputDestination::PitchBend);
+        assert!(instrument.take_console_events().contains(&ConsoleEvent::OutputMappingChanged));
+        instrument.console_input(ConsoleKey::Digit(7));
+        instrument.console_input(ConsoleKey::Right);
+        instrument.console_input(ConsoleKey::Enter);
+        assert!(instrument.console_view().message.unwrap().contains("Multitouch area"));
+        instrument.console_input(ConsoleKey::Right);
+        instrument.console_input(ConsoleKey::Enter);
+        assert_eq!(instrument.output_mapping(mode).multitouch_area, OutputDestination::ChannelPressure);
+        let preview = instrument.console_view().preview;
+        assert_eq!(preview.entries.len(), OUTPUT_CHOICES);
+        assert_eq!(preview.entries[preview.selected], OutputDestination::ChannelPressure.label());
+        instrument.set_bow_mode(BowModeView::Pad);
+        assert_eq!(instrument.output_mapping(BowModeView::Pad), OutputMapping::default());
+        assert_eq!(instrument.output_mapping(mode).multitouch_distance, OutputDestination::PitchBend);
+        instrument.set_bow_mode(BowModeView::Pad);
+        instrument.toggle_console();
+        instrument.toggle_console();
+        instrument.console_input(ConsoleKey::Digit(4));
+        instrument.console_input(ConsoleKey::Digit(8));
+        assert!(instrument.console_view().entries.iter().all(|entry| !entry.label.starts_with("Multitouch")));
+        assert!(instrument.configure_output_mapping(BowModeView::Pad, OutputMapping {
+            multitouch_area: OutputDestination::Cc(74), ..Default::default()
+        }).unwrap_err().contains("touchpad"));
+    }
+
+    #[test]
+    fn destination_picker_order_round_trips_and_wraps() {
+        for index in 0..OUTPUT_CHOICES {
+            assert_eq!(OutputDestination::from_choice_index(index).choice_index(), index);
+        }
+        assert_eq!(OutputDestination::Disabled.stepped(-1), OutputDestination::Cc(127));
+        assert_eq!(OutputDestination::Cc(127).stepped(1), OutputDestination::Disabled);
+        assert_eq!(OutputDestination::Cc(1).stepped(10), OutputDestination::Cc(11));
+        assert_eq!(OutputDestination::Disabled.stepped(2), OutputDestination::ChannelPressure);
+        assert_eq!(OutputDestination::Cc(11).label(), "CC11 (Expression)");
+    }
+
+    #[test]
+    fn music_scale_adjustments_emit_a_persistence_event() {
+        let mut instrument = Instrument::new(Box::new(SilentMidi));
+        instrument.set_console_active(true);
+        instrument.console_input(ConsoleKey::Digit(6));
+        instrument.console_input(ConsoleKey::Right);
+
+        assert_eq!(instrument.scale_selection(), (Some(AbsNotes::C), ScaleCodes::Maj));
+        assert!(instrument.take_console_events().contains(&ConsoleEvent::SettingsChanged));
+    }
+
+    #[test]
+    fn numbered_shortcuts_activate_editable_rows_and_actions() {
+        let mut instrument = Instrument::new(Box::new(SilentMidi));
+        instrument.set_console_active(true);
+        instrument.console_input(ConsoleKey::Digit(8));
+        let original = instrument.keyboard_display();
+        instrument.console_input(ConsoleKey::Digit(3));
+        assert_ne!(instrument.keyboard_display().profile, original.profile);
+        assert!(instrument.take_console_events().contains(&ConsoleEvent::SettingsChanged));
+
+        instrument.console_input(ConsoleKey::Digit(0));
+        instrument.console_input(ConsoleKey::Digit(7));
+        instrument.console_input(ConsoleKey::Digit(3));
+        assert!(instrument.console_editing(), "Save as must open its prompt immediately");
+    }
+
+    #[test]
+    fn layout_presets_and_signed_rules_update_the_menu_and_skip_zero() {
+        let mut instrument = Instrument::new(Box::new(SilentMidi));
+        instrument.set_console_active(true);
+        instrument.console_input(ConsoleKey::Digit(6));
+        instrument.console_input(ConsoleKey::Digit(3));
+        assert_eq!(instrument.layout_preset(), LayoutPreset::AccordionC);
+        let preview = instrument.console_view().preview;
+        assert_eq!(preview.entries[preview.selected], "Accordion C");
+        assert!(instrument.take_console_events().contains(&ConsoleEvent::SettingsChanged));
+
+        instrument.console_input(ConsoleKey::Digit(4));
+        instrument.console_input(ConsoleKey::Right);
+        assert_eq!(instrument.layout_preset(), LayoutPreset::Customized);
+        instrument.console_input(ConsoleKey::Up);
+        let preview = instrument.console_view().preview;
+        assert_eq!(preview.entries[preview.selected], "Customized");
+        instrument.console_input(ConsoleKey::Right);
+        assert_eq!(instrument.layout_preset(), LayoutPreset::Computharp);
+        instrument.console_input(ConsoleKey::Down);
+        instrument.console_input(ConsoleKey::Left);
+        assert_eq!((instrument.h_rule, instrument.v_rule), (-1, 3));
+        instrument.console_input(ConsoleKey::Right);
+        assert_eq!(instrument.h_rule, 1);
+        instrument.set_rules(1, 1).unwrap();
+        instrument.console_input(ConsoleKey::Down);
+        instrument.console_input(ConsoleKey::Left);
+        assert_eq!(instrument.v_rule, -1);
+        instrument.console_input(ConsoleKey::Right);
+        assert_eq!(instrument.v_rule, 1);
+        assert!(instrument.take_console_events().contains(&ConsoleEvent::SettingsChanged));
+        for (h, v) in [(0, 1), (1, 0), (8, 1), (1, -13)] {
+            assert!(instrument.set_rules(h, v).is_err());
+            assert_eq!((instrument.h_rule, instrument.v_rule), (1, 1));
+        }
+    }
+
+    #[test]
+    fn general_reset_requires_confirmation_and_preserves_a_cancel_path() {
+        let mut instrument = Instrument::new(Box::new(SilentMidi));
+        instrument.set_console_active(true);
+        instrument.console_input(ConsoleKey::Digit(9));
+        let confirmation = instrument.console_view();
+        assert_eq!(confirmation.entries[0].label, "Cancel");
+        assert_eq!(confirmation.entries[1].label, "Reset active settings");
+        assert!(confirmation.message.as_deref().is_some_and(|message| message.contains("presets will be kept")));
+        assert!(!instrument.take_console_events().contains(&ConsoleEvent::ResetSettings));
+
+        instrument.console_input(ConsoleKey::Digit(1));
+        assert_eq!(instrument.console_view().breadcrumb, "computharp");
+        assert!(!instrument.take_console_events().contains(&ConsoleEvent::ResetSettings));
+        instrument.console_input(ConsoleKey::Digit(9));
+        instrument.console_input(ConsoleKey::Down);
+        assert!(!instrument.take_console_events().contains(&ConsoleEvent::ResetSettings));
+        instrument.console_input(ConsoleKey::Digit(2));
+        assert!(instrument.take_console_events().contains(&ConsoleEvent::ResetSettings));
+    }
+}
+
+/// One-line description of the latest incoming MIDI packet.
+pub fn midi_message_text(input: &PfpInputMonitor) -> String {
+    let Some(bytes) = input.last_message else {
+        return "Last: -".into();
+    };
+    let channel = (bytes[0] & 0x0F) + 1;
+    match (bytes[0] & 0xF0, input.last_message_len) {
+        (0xB0, 3) => format!("Last: ch {channel} CC{} = {}", bytes[1], bytes[2]),
+        (0x90, 3) if bytes[2] > 0 =>
+            format!("Last: ch {channel} Note On {} velocity {}", bytes[1], bytes[2]),
+        (0x80 | 0x90, 3) => format!("Last: ch {channel} Note Off {}", bytes[1]),
+        (_, 1) => format!("Last: {:02X}", bytes[0]),
+        (_, 2) => format!("Last: {:02X} {:02X}", bytes[0], bytes[1]),
+        _ => format!("Last: {:02X} {:02X} {:02X}{}", bytes[0], bytes[1], bytes[2],
+            if bytes[0] == 0xF0 { " ..." } else { "" }),
+    }
+}

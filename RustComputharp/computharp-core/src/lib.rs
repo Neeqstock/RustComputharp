@@ -1,4 +1,5 @@
 pub mod color;
+pub mod console;
 pub mod filter;
 pub mod input;
 pub mod keyboard;
@@ -11,10 +12,10 @@ pub mod view_model;
 
 use color::RgbaColor;
 use keyboard::{Keyboard, KeyboardId, KeyPressState, KKeyType};
-use layout::{AccordionLayoutFactory, LayoutType};
+use layout::{LayoutPreset, validate_rules};
 use midi::{MidiPort, OutputMapping};
 use music::{AbsNotes, MidiNotes, Scale, ScaleCodes};
-use view_model::{BowModeView, KeyboardView, KeyView, ScaleView, ViewModel};
+use view_model::{BowModeView, KeyboardDisplay, KeyboardView, KeyView, ScaleView, ViewModel};
 
 /// The core instrument — converted from Computharp.Modules.ComputharpDmiBox.
 ///
@@ -24,11 +25,11 @@ pub struct Instrument {
     pub primary_keyboard: Keyboard,
     pub secondary_keyboard: Keyboard,
     pub midi_port: Box<dyn MidiPort>,
-    pub current_layout: LayoutType,
     pub master_pitch: i32,
     pub h_rule: i32,
     pub v_rule: i32,
     pub scale: Option<Scale>,
+    pub last_note: Option<MidiNotes>,
     pub bow_mode: BowModeView,
     pub pressure: u8,
     pub notes_on: Vec<MidiNotes>,
@@ -37,11 +38,16 @@ pub struct Instrument {
     pub octave_pedal_rule: i32,
     pub alt_selector: bool,
     selector_keys: Vec<(KeyboardId, u16)>,
+    assignment_keys_down: Vec<(String, u16)>,
     pub alt_gr_pressed: bool,
     pub phone_touch_active: bool,
     pub phone_note_velocity: u8,
     pub current_port_index: usize,
     pub pfp: pfp::PfpState,
+    pub(crate) console: console::ConsoleState,
+    pub(crate) expression_hz: u16,
+    pub(crate) scale_memory: ScaleCodes,
+    pub(crate) keyboard_display: KeyboardDisplay,
     output_mappings: [OutputMapping; 6],
 }
 
@@ -60,11 +66,11 @@ impl Instrument {
             primary_keyboard: primary,
             secondary_keyboard: secondary,
             midi_port,
-            current_layout: LayoutType::Strings,
             master_pitch: 60,
             h_rule: 1,
             v_rule: 3,
             scale: None,
+            last_note: None,
             bow_mode: BowModeView::Off,
             pressure: 127,
             notes_on: Vec::new(),
@@ -73,15 +79,20 @@ impl Instrument {
             octave_pedal_rule: -12,
             alt_selector: false,
             selector_keys: Vec::new(),
+            assignment_keys_down: Vec::new(),
             alt_gr_pressed: false,
             phone_touch_active: false,
             phone_note_velocity: 127,
             current_port_index: 0,
             pfp: pfp::PfpState::default(),
+            console: console::ConsoleState::default(),
+            expression_hz: output_guard::DEFAULT_EXPRESSION_HZ,
+            scale_memory: ScaleCodes::Maj,
+            keyboard_display: KeyboardDisplay::default(),
             output_mappings: [OutputMapping::default(); 6],
         };
 
-        // Build both keyboards with the default Strings layout
+        // Build both keyboards with the Computharp intervals.
         inst.rebuild_primary_keyboard();
         inst.rebuild_secondary_keyboard();
 
@@ -89,27 +100,165 @@ impl Instrument {
         add_fun_keys(&mut inst.primary_keyboard);
         add_fun_keys(&mut inst.secondary_keyboard);
 
+        inst.midi_port.restore_keyboard_controls();
         inst
     }
 
     /// Set the raw device name for the primary keyboard.
     pub fn set_primary_device(&mut self, name: String) {
-        if self.primary_keyboard.raw_device_name.as_ref() != Some(&name) {
-            self.pfp_keyboard_changed(KeyboardId::Primary);
-        }
-        self.primary_keyboard.raw_device_name = Some(name);
+        self.assign_device(KeyboardId::Primary, Some(name));
     }
 
     /// Set the raw device name for the secondary keyboard.
     pub fn set_secondary_device(&mut self, name: String) {
-        if self.secondary_keyboard.raw_device_name.as_ref() != Some(&name) {
-            self.pfp_keyboard_changed(KeyboardId::Secondary);
+        self.assign_device(KeyboardId::Secondary, Some(name));
+    }
+
+    pub fn set_keyboard_devices(&mut self, primary: Option<String>, secondary: Option<String>) {
+        self.assign_device(KeyboardId::Primary, primary);
+        self.assign_device(KeyboardId::Secondary, secondary);
+    }
+
+    pub fn set_scale_selection(&mut self, root: Option<AbsNotes>, code: ScaleCodes) {
+        self.scale_memory = code;
+        self.scale = root.map(|root| Scale::new(root, code));
+    }
+
+    pub fn scale_selection(&self) -> (Option<AbsNotes>, ScaleCodes) {
+        (self.scale.map(|scale| scale.root), self.scale.map_or(self.scale_memory, |scale| scale.code))
+    }
+
+    fn clear_keyboard_assignment(&mut self, id: KeyboardId) {
+        self.pfp_keyboard_changed(id);
+        if !self.bow_mode.is_touch_gated() {
+            let (changed, other) = match id {
+                KeyboardId::Primary => (&self.primary_keyboard, &self.secondary_keyboard),
+                KeyboardId::Secondary => (&self.secondary_keyboard, &self.primary_keyboard),
+                KeyboardId::NaK => return,
+            };
+            let effective = |keyboard: &Keyboard, note: MidiNotes| {
+                keyboard.effective_note(note).and_then(|note| MidiNotes::from_pitch_value(
+                    note.pitch_value() + if self.octave_pedal { self.octave_pedal_rule } else { 0 }))
+            };
+            let held_notes = |keyboard: &Keyboard| keyboard.note_keys.iter().flatten()
+                .filter(|key| key.key_press_state == KeyPressState::Down)
+                .filter_map(|key| effective(keyboard, key.midi_note)).collect::<Vec<_>>();
+            let other_notes = held_notes(other);
+            for note in held_notes(changed) {
+                if !other_notes.contains(&note) && !self.drone_notes.contains(&note) && self.notes_on.contains(&note) {
+                    self.notes_on.retain(|playing| *playing != note);
+                    self.midi_port.note_off(note.pitch_value() as u8);
+                }
+            }
         }
-        self.secondary_keyboard.raw_device_name = Some(name);
+        self.selector_keys.retain(|(keyboard, _)| *keyboard != id);
+        let keyboard = match id {
+            KeyboardId::Primary => &mut self.primary_keyboard,
+            KeyboardId::Secondary => &mut self.secondary_keyboard,
+            KeyboardId::NaK => return,
+        };
+        for key in keyboard.note_keys.iter_mut().flatten().chain(&mut keyboard.fun_keys) {
+            key.key_press_state = KeyPressState::Up;
+        }
+        keyboard.raw_device_name = None;
+        self.alt_selector = [&self.primary_keyboard, &self.secondary_keyboard].iter()
+            .flat_map(|keyboard| &keyboard.fun_keys)
+            .any(|key| matches!(key.key_code, 0x0D | input::NUMPAD_ENTER) && key.key_press_state == KeyPressState::Down);
+        let pedal = [&self.primary_keyboard, &self.secondary_keyboard].iter()
+            .flat_map(|keyboard| &keyboard.fun_keys)
+            .any(|key| key.key_code == 0x20 && key.key_press_state == KeyPressState::Down);
+        if self.octave_pedal != pedal {
+            self.octave_pedal = pedal;
+            if !self.bow_mode.is_touch_gated() {
+                self.sync_held_notes();
+            }
+        }
+    }
+
+    fn sync_held_notes(&mut self) {
+        let keyboards = [(KeyboardId::Primary, &self.primary_keyboard), (KeyboardId::Secondary, &self.secondary_keyboard)];
+        let desired: Vec<_> = keyboards.iter().flat_map(|(id, keyboard)| {
+            keyboard.note_keys.iter().flatten()
+                .filter(|key| key.key_press_state == KeyPressState::Down && !self.selector_keys.contains(&(*id, key.key_code)))
+                .filter_map(|key| keyboard.effective_note(key.midi_note))
+                .filter_map(|note| MidiNotes::from_pitch_value(note.pitch_value()
+                    + if self.octave_pedal { self.octave_pedal_rule } else { 0 }))
+                .filter(|note| *note != MidiNotes::NAN)
+        }).collect();
+        for note in self.notes_on.clone() {
+            if !self.drone_notes.contains(&note) && !desired.contains(&note) {
+                self.midi_port.note_off(note.pitch_value() as u8);
+                self.notes_on.retain(|playing| *playing != note);
+            }
+        }
+        for note in desired {
+            if !self.notes_on.contains(&note) && !self.drone_notes.contains(&note) {
+                self.midi_port.note_on(note.pitch_value() as u8, self.pressure);
+                self.notes_on.push(note);
+            }
+        }
+    }
+
+    fn assign_device(&mut self, id: KeyboardId, name: Option<String>) {
+        let (current, other_id, other) = match id {
+            KeyboardId::Primary => (&self.primary_keyboard, KeyboardId::Secondary, &self.secondary_keyboard),
+            KeyboardId::Secondary => (&self.secondary_keyboard, KeyboardId::Primary, &self.primary_keyboard),
+            KeyboardId::NaK => return,
+        };
+        let clear_current = current.raw_device_name != name;
+        let clear_other = name.is_some() && other.raw_device_name == name;
+        if clear_current { self.clear_keyboard_assignment(id); }
+        if clear_other { self.clear_keyboard_assignment(other_id); }
+        match id {
+            KeyboardId::Primary => self.primary_keyboard.raw_device_name = name,
+            KeyboardId::Secondary => self.secondary_keyboard.raw_device_name = name,
+            KeyboardId::NaK => {}
+        }
     }
 
     /// Process a raw key event. Returns true if the event was handled.
     pub     fn process_key_event(&mut self, device_name: &str, key_code: u16, state: KeyPressState) -> bool {
+        if key_code == 0x6A {
+            let id = self.identify_keyboard(device_name);
+            let previous = self.find_key(id, key_code).map(|(_, _, state)| state);
+            self.set_key_state(id, key_code, state);
+            if state == KeyPressState::Down && previous != Some(KeyPressState::Down) {
+                self.midi_panic();
+            }
+            return true;
+        }
+        if matches!(key_code, 0x2D | 0x2E) && state == KeyPressState::Up {
+            self.assignment_keys_down.retain(|(device, code)| device != device_name || *code != key_code);
+            return true;
+        }
+        if self.console.active && key_code == 0x08 {
+            self.set_key_state(self.identify_keyboard(device_name), key_code, state);
+        }
+        if self.console_editing() {
+            // Typed text arrives through `console_edit_key`; raw keys must not play or navigate.
+            return true;
+        }
+        if self.console.active {
+            if let Some(console_key) = console::console_key(key_code) {
+                if let (KeyPressState::Down, Some(console_key)) = (state, console_key) {
+                    self.console_input(console_key);
+                }
+
+                return true;
+            }
+        }
+
+        if matches!(key_code, 0x2D | 0x2E) {
+            if !self.assignment_keys_down.iter().any(|(device, code)| device == device_name && *code == key_code) {
+                self.assignment_keys_down.push((device_name.to_string(), key_code));
+                let id = if key_code == 0x2D { KeyboardId::Primary } else { KeyboardId::Secondary };
+                let current = if id == KeyboardId::Primary { &self.primary_keyboard } else { &self.secondary_keyboard };
+                let name = (current.raw_device_name.as_deref() != Some(device_name)).then(|| device_name.to_string());
+                self.assign_device(id, name);
+            }
+            return true;
+        }
+
         // Identify which keyboard this event belongs to
         let kb_id = self.identify_keyboard(device_name);
 
@@ -135,10 +284,10 @@ impl Instrument {
                     if previous_state == KeyPressState::Up && !self.selector_keys.contains(&selector_key) {
                         self.selector_keys.push(selector_key);
                         if (0x31..=0x36).contains(&key_code) {
-                            self.process_function_key(kb_id, key_code, state, device_name);
+                            self.process_function_key(kb_id, key_code, state);
                         }
                         if let Some((_, note, _)) = self.find_key(kb_id, key_code) {
-                            self.fuzzy_select_scale(note.to_abs_note());
+                            self.select_scale_root(note.to_abs_note());
                         }
                         self.set_key_state(kb_id, key_code, state);
                     }
@@ -147,7 +296,11 @@ impl Instrument {
                 }
             }
             KKeyType::Functional => {
-                self.process_function_key(kb_id, key_code, state, device_name);
+                if !(key_code == 0x08 && state == KeyPressState::Down && previous_state == KeyPressState::Down)
+                    && (key_code != 0xA2 || state != KeyPressState::Up || previous_state == KeyPressState::Down)
+                {
+                    self.process_function_key(kb_id, key_code, state);
+                }
             }
         }
 
@@ -262,9 +415,6 @@ impl Instrument {
 
     fn process_note_key(&mut self, kb_id: KeyboardId, key_code: u16, base_note: MidiNotes, state: KeyPressState) {
         self.pfp_key(kb_id, key_code, state);
-        if self.bow_mode.is_touch_gated() {
-            return;
-        }
         let keyboard = match kb_id {
             KeyboardId::Primary => &self.primary_keyboard,
             KeyboardId::Secondary => &self.secondary_keyboard,
@@ -282,6 +432,16 @@ impl Instrument {
         } else {
             note
         };
+
+        if note == MidiNotes::NAN {
+            return;
+        }
+        if state == KeyPressState::Down {
+            self.last_note = Some(note);
+        }
+        if self.bow_mode.is_touch_gated() {
+            return;
+        }
 
         match state {
             KeyPressState::Up => {
@@ -322,7 +482,7 @@ impl Instrument {
         }
     }
 
-    fn process_function_key(&mut self, kb_id: KeyboardId, key_code: u16, state: KeyPressState, device_name: &str) {
+    fn process_function_key(&mut self, kb_id: KeyboardId, key_code: u16, state: KeyPressState) {
         // Function key handling — mirrors ComputharpDmiBox.ProcessFunctionKeyChange
         match state {
             KeyPressState::Down => {
@@ -333,13 +493,6 @@ impl Instrument {
                     }
                     0x22 => { // PageDown
                         self.cycle_midi_output(false);
-                    }
-                    // Keyboard assignment (Insert=Primary, Delete=Secondary)
-                    0x2D => { // Insert — assign this device as Primary
-                        self.set_primary_device(device_name.to_string());
-                    }
-                    0x2E => { // Delete — assign this device as Secondary
-                        self.set_secondary_device(device_name.to_string());
                     }
                     // Bow mode cycling
                     0xDC => { // Oem5 (backslash) — KEYBIND_BOW
@@ -375,11 +528,7 @@ impl Instrument {
                         }
                     }
                     // Modulator key (Back/Backspace)
-                    0x08 => { // Back
-                        if !self.bow_mode.is_touch_gated() {
-                            self.midi_port.set_modulation(50); // ModulationMax
-                        }
-                    }
+                    0x08 => self.set_virtual_touch(kb_id, true),
                     // Octave pedal down
                     0x20 => { // Space
                         self.octave_pedal = true;
@@ -391,29 +540,29 @@ impl Instrument {
                     }
                     // HRule/VRule selectors (Alt selector + D1-D6)
                     0x31 => { // D1
-                        if self.alt_selector { self.h_rule = 1; self.v_rule = 1; self.rebuild_primary_keyboard(); self.rebuild_secondary_keyboard(); }
+                        if self.alt_selector { self.apply_selector_rules(1); }
                     }
                     0x32 => { // D2
-                        if self.alt_selector { self.h_rule = 1; self.v_rule = 2; self.rebuild_primary_keyboard(); self.rebuild_secondary_keyboard(); }
+                        if self.alt_selector { self.apply_selector_rules(2); }
                     }
                     0x33 => { // D3
-                        if self.alt_selector { self.h_rule = 1; self.v_rule = 3; self.rebuild_primary_keyboard(); self.rebuild_secondary_keyboard(); }
+                        if self.alt_selector { self.apply_selector_rules(3); }
                     }
                     0x34 => { // D4
-                        if self.alt_selector { self.h_rule = 1; self.v_rule = 4; self.rebuild_primary_keyboard(); self.rebuild_secondary_keyboard(); }
+                        if self.alt_selector { self.apply_selector_rules(4); }
                     }
                     0x35 => { // D5
-                        if self.alt_selector { self.h_rule = 1; self.v_rule = 5; self.rebuild_primary_keyboard(); self.rebuild_secondary_keyboard(); }
+                        if self.alt_selector { self.apply_selector_rules(5); }
                     }
                     0x36 => { // D6
-                        if self.alt_selector { self.h_rule = 1; self.v_rule = 6; self.rebuild_primary_keyboard(); self.rebuild_secondary_keyboard(); }
+                        if self.alt_selector { self.apply_selector_rules(6); }
                     }
-                    // Scale selection via numpad (fuzzy select: toggle major/minor on same root)
+                    0x6B => self.cycle_scale_type(1),
+                    0x6D => self.cycle_scale_type(-1),
+                    // Numpad root selection preserves the chosen scale type.
                     k => {
                         if let Some(root) = numpad_key_to_root(k) {
-                            self.fuzzy_select_scale(root);
-                        } else if k == 0x6A {
-                            self.scale = None;
+                            self.select_scale_root(root);
                         }
                     }
                 }
@@ -438,11 +587,7 @@ impl Instrument {
                         self.process_drone_pedal();
                     }
                     // Modulator key release (Back/Backspace)
-                    0x08 => { // Back
-                        if !self.bow_mode.is_touch_gated() {
-                            self.midi_port.set_modulation(0); // ModulationMin
-                        }
-                    }
+                    0x08 => self.set_virtual_touch(kb_id, false),
                     _ => {}
                 }
             }
@@ -479,62 +624,67 @@ impl Instrument {
         }
         if self.midi_port.set_output_device(next) {
             self.current_port_index = next;
+            if self.bow_mode == BowModeView::Off {
+                self.midi_port.restore_keyboard_controls();
+            }
         }
     }
 
     fn cycle_bow_mode(&mut self) {
         let next = match self.bow_mode {
-            BowModeView::Off => BowModeView::PfpBow,
-            BowModeView::PfpBow => BowModeView::PfpPad,
-            BowModeView::PfpPad => BowModeView::PfpGuitar,
-            BowModeView::PfpGuitar => BowModeView::Touchpad,
-            BowModeView::Touchpad => BowModeView::TouchpadPad,
-            BowModeView::TouchpadPad => BowModeView::TouchpadGuitar,
-            BowModeView::TouchpadGuitar => BowModeView::Off,
+            BowModeView::Off => BowModeView::Bow,
+            BowModeView::Bow => BowModeView::Pad,
+            BowModeView::Pad => BowModeView::Guitar,
+            BowModeView::Guitar => BowModeView::Off,
         };
         self.set_bow_mode(next);
     }
 
     fn process_drone_pedal(&mut self) {
-        if self.bow_mode.is_touch_gated() {
-            return;
-        }
-        // Turn off previous drone notes
-        for note in self.drone_notes.iter() {
-            self.midi_port.note_off(note.pitch_value() as u8);
-        }
-        self.drone_notes.clear();
-
-        // Move all notes_on to drone_notes
-        for note in self.notes_on.iter() {
-            if !self.drone_notes.contains(note) {
-                self.drone_notes.push(*note);
+        let previous = std::mem::take(&mut self.drone_notes);
+        for note in previous {
+            if self.notes_on.contains(&note) {
+                self.midi_port.note_off(note.pitch_value() as u8);
+                self.notes_on.retain(|playing| *playing != note);
             }
         }
+        self.drone_notes.clone_from(&self.notes_on);
     }
 
-    /// Fuzzy scale selection: toggle between major/minor on same root.
-    /// Mirrors ComputharpDmiBox.CurrentScaleFuzzySelect.
-    fn fuzzy_select_scale(&mut self, root: AbsNotes) {
-        match &self.scale {
-            Some(scale) => {
-                if scale.root == root {
-                    // Same root: toggle between major and minor
-                    self.scale = Some(match scale.code {
-                        ScaleCodes::Maj => Scale::new(root, ScaleCodes::Min),
-                        ScaleCodes::Min => Scale::new(root, ScaleCodes::Maj),
-                        ScaleCodes::Chrom => Scale::new(root, ScaleCodes::Maj),
-                    });
-                } else {
-                    // Different root: set to major
-                    self.scale = Some(Scale::new(root, ScaleCodes::Maj));
-                }
-            }
-            None => {
-                self.scale = Some(Scale::new(root, ScaleCodes::Maj));
-            }
+    fn select_scale_root(&mut self, root: AbsNotes) {
+        self.set_scale_selection(Some(root), self.scale_selection().1);
+    }
+
+    fn cycle_scale_type(&mut self, delta: i32) {
+        let (root, code) = self.scale_selection();
+        let current = ScaleCodes::ALL.iter().position(|candidate| *candidate == code).unwrap_or(0) as i32;
+        let next = (current + delta).rem_euclid(ScaleCodes::ALL.len() as i32) as usize;
+        self.set_scale_selection(root, ScaleCodes::ALL[next]);
+        if !self.console.active {
+            self.console.show_scale_types = true;
         }
     }
+}
+
+fn rebuild_note_keys(keyboard: &mut Keyboard, master_pitch: i32, h: i32, v: i32) {
+    let row_key_codes: [&[u16]; 5] = [
+        &[0x5A, 0x58, 0x43, 0x56, 0x42, 0x4E, 0x4D, 0xBC, 0xBE, 0xBD],
+        &[0x41, 0x53, 0x44, 0x46, 0x47, 0x48, 0x4A, 0x4B, 0x4C, 0xC0, 0xDE, 0xBF],
+        &[0x51, 0x57, 0x45, 0x52, 0x54, 0x59, 0x55, 0x49, 0x4F, 0x50, 0xBA, 0xBB],
+        &[0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x30, 0xDB, 0xDD],
+        &[0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7A, 0x7B],
+    ];
+    keyboard.note_keys = row_key_codes.iter().enumerate().map(|(row, codes)| {
+        codes.iter().enumerate().filter_map(|(col, &key_code)| {
+            let note = MidiNotes::from_pitch_value(master_pitch + row as i32 * v + col as i32 * h)?;
+            let state = keyboard.note_keys.iter().flatten().find(|key| key.key_code == key_code)
+                .map_or(KeyPressState::Up, |key| key.key_press_state);
+            Some(keyboard::KKey {
+                text: key_text(key_code), key_code, key_press_state: state, midi_note: note,
+                key_type: KKeyType::Note, base_background: note.to_abs_note().get_standard_color(),
+            })
+        }).collect()
+    }).collect();
 }
 
 /// Map numpad virtual key codes to absolute notes.
@@ -553,105 +703,73 @@ fn numpad_key_to_root(vk: u16) -> Option<AbsNotes> {
         0x68 => Some(AbsNotes::A),      // NumPad8
         0x69 => Some(AbsNotes::SA),     // NumPad9
         0x6F => Some(AbsNotes::B),      // Divide
-        0x6A => None,                   // Multiply -> NaN
+        0x6A => None,                   // Reserved for MIDI panic
         _ => None,
     }
 }
 
 impl Instrument {
-    /// Cycle layout (Strings <-> Accordion).
-    pub fn cycle_layout(&mut self) {
-        self.current_layout = match self.current_layout {
-            LayoutType::Strings => LayoutType::Accordion,
-            LayoutType::Accordion => LayoutType::Strings,
-        };
-        self.rebuild_primary_keyboard();
-        if self.bow_mode.is_touch_gated() {
-            self.sync_pfp_notes();
+    pub fn layout_preset(&self) -> LayoutPreset {
+        LayoutPreset::from_rules(self.h_rule, self.v_rule)
+    }
+
+    pub fn set_layout_preset(&mut self, preset: LayoutPreset) -> Result<(), String> {
+        let (h, v) = preset.rules().ok_or("Edit H/V rules to customize the layout")?;
+        self.set_rules(h, v)
+    }
+
+    fn apply_selector_rules(&mut self, v: i32) {
+        if let Err(error) = self.set_rules(1, v) {
+            self.set_console_message(Some(error));
         }
     }
 
-    pub fn set_layout(&mut self, layout: LayoutType) {
-        if self.current_layout != layout {
-            self.current_layout = layout;
+    /// Sets the horizontal and vertical interval rules and retunes both keyboards.
+    pub fn set_rules(&mut self, h_rule: i32, v_rule: i32) -> Result<(), String> {
+        validate_rules(h_rule, v_rule)?;
+        if (self.h_rule, self.v_rule) != (h_rule, v_rule) {
+            self.h_rule = h_rule;
+            self.v_rule = v_rule;
             self.rebuild_primary_keyboard();
+            self.rebuild_secondary_keyboard();
             if self.bow_mode.is_touch_gated() {
                 self.sync_pfp_notes();
+            } else {
+                self.sync_held_notes();
             }
         }
+        Ok(())
     }
 
     fn rebuild_primary_keyboard(&mut self) {
-        // Rebuild note keys based on current layout
-        let layout = match self.current_layout {
-            LayoutType::Accordion => AccordionLayoutFactory::create_accordion(),
-            LayoutType::Strings => AccordionLayoutFactory::create_strings(),
-        };
-
-        // Windows VK codes matching the C# Computharp key layout
-        let row_key_codes: [&[u16]; 5] = [
-            &[0x5A, 0x58, 0x43, 0x56, 0x42, 0x4E, 0x4D, 0xBC, 0xBE, 0xBD], // Z X C V B N M , . -
-            &[0x41, 0x53, 0x44, 0x46, 0x47, 0x48, 0x4A, 0x4B, 0x4C, 0xC0, 0xDE, 0xBF], // A S D F G H J K L and OEM keys
-            &[0x51, 0x57, 0x45, 0x52, 0x54, 0x59, 0x55, 0x49, 0x4F, 0x50, 0xBA, 0xBB], // Q W E R T Y U I O P and OEM keys
-            &[0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x30, 0xDB, 0xDD], // 1 2 3 4 5 6 7 8 9 0 [ ]
-            &[0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7A, 0x7B], // F1-F12
-        ];
-
-        self.primary_keyboard.note_keys = vec![Vec::new(); 5];
-
-        for row in 0..5 {
-            for (col, &key_code) in row_key_codes[row].iter().enumerate() {
-                if let Some(note) = layout.get_note(row, col, self.master_pitch, self.h_rule, self.v_rule) {
-                    let base_color = note.to_abs_note().get_standard_color();
-                    self.primary_keyboard.note_keys[row].push(keyboard::KKey {
-                        text: key_text(key_code),
-                        key_code,
-                        key_press_state: KeyPressState::Up,
-                        midi_note: note,
-                        key_type: KKeyType::Note,
-                        base_background: base_color,
-                    });
-                }
-            }
-        }
+        rebuild_note_keys(&mut self.primary_keyboard, self.master_pitch, self.h_rule, self.v_rule);
     }
 
     fn rebuild_secondary_keyboard(&mut self) {
-        // Secondary keyboard uses the same Strings layout as primary
-        let row_key_codes: [&[u16]; 5] = [
-            &[0x5A, 0x58, 0x43, 0x56, 0x42, 0x4E, 0x4D, 0xBC, 0xBE, 0xBD],
-            &[0x41, 0x53, 0x44, 0x46, 0x47, 0x48, 0x4A, 0x4B, 0x4C, 0xC0, 0xDE, 0xBF],
-            &[0x51, 0x57, 0x45, 0x52, 0x54, 0x59, 0x55, 0x49, 0x4F, 0x50, 0xBA, 0xBB],
-            &[0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x30, 0xDB, 0xDD],
-            &[0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7A, 0x7B],
-        ];
-
-        self.secondary_keyboard.note_keys = vec![Vec::new(); 5];
-
-        for row in 0..5 {
-            let mut note = self.master_pitch + (row as i32 * self.v_rule);
-            for &key_code in row_key_codes[row] {
-                if let Some(midi_note) = MidiNotes::from_pitch_value(note) {
-                    let base_color = midi_note.to_abs_note().get_standard_color();
-                    self.secondary_keyboard.note_keys[row].push(keyboard::KKey {
-                        text: key_text(key_code),
-                        key_code,
-                        key_press_state: KeyPressState::Up,
-                        midi_note,
-                        key_type: KKeyType::Note,
-                        base_background: base_color,
-                    });
-                }
-                note += self.h_rule;
-            }
-        }
+        rebuild_note_keys(&mut self.secondary_keyboard, self.master_pitch, self.h_rule, self.v_rule);
     }
 
     /// Produce the ViewModel for GUI rendering.
     pub fn view_model(&self) -> ViewModel {
+        let effective = |keyboard: &Keyboard, note: MidiNotes| {
+            keyboard.effective_note(note)
+                .and_then(|note| MidiNotes::from_pitch_value(
+                    note.pitch_value() + if self.octave_pedal { self.octave_pedal_rule } else { 0 }))
+                .filter(|note| *note != MidiNotes::NAN)
+        };
+        let is_drone = |keyboard: &Keyboard, note: MidiNotes| {
+            keyboard.raw_device_name.is_some()
+                && effective(keyboard, note).is_some_and(|note| self.drone_notes.contains(&note))
+        };
         ViewModel {
+            keyboard_display: self.keyboard_display,
             guitar_voicing: self.guitar_voicing(),
-            output_mapping: self.output_mapping(self.bow_mode),
+            console: self.console_view(),
+            modulation: self.pfp_modulation(),
+            multitouch_distance: self.multitouch_distance(),
+            multitouch_area: self.multitouch_area(),
+            output_mapping: self.source_output_mapping(self.bow_mode, self.playing_source()),
+            touchpad_output_mapping: self.source_output_mapping(self.bow_mode, view_model::ControlSource::Touchpad),
             primary_keyboard: KeyboardView {
                 id: KeyboardId::Primary,
                 octave: self.primary_keyboard.octave,
@@ -664,9 +782,11 @@ impl Instrument {
                         key_code: k.key_code,
                         state: k.key_press_state,
                         midi_note: if k.midi_note == MidiNotes::NAN { None } else { Some(k.midi_note) },
+                        effective_note: effective(&self.primary_keyboard, k.midi_note),
                         key_type: k.key_type,
                         background: k.base_background,
                         is_active_key: false,
+                        is_drone: is_drone(&self.primary_keyboard, k.midi_note),
                     }).collect()
                 }).collect(),
                 fun_keys: self.primary_keyboard.fun_keys.iter().map(|k| KeyView {
@@ -674,9 +794,11 @@ impl Instrument {
                     key_code: k.key_code,
                     state: k.key_press_state,
                     midi_note: if k.midi_note == MidiNotes::NAN { None } else { Some(k.midi_note) },
+                    effective_note: None,
                     key_type: k.key_type,
                     background: k.base_background,
                     is_active_key: false,
+                    is_drone: false,
                 }).collect(),
             },
             secondary_keyboard: KeyboardView {
@@ -691,9 +813,11 @@ impl Instrument {
                         key_code: k.key_code,
                         state: k.key_press_state,
                         midi_note: if k.midi_note == MidiNotes::NAN { None } else { Some(k.midi_note) },
+                        effective_note: effective(&self.secondary_keyboard, k.midi_note),
                         key_type: k.key_type,
                         background: k.base_background,
                         is_active_key: false,
+                        is_drone: is_drone(&self.secondary_keyboard, k.midi_note),
                     }).collect()
                 }).collect(),
                 fun_keys: self.secondary_keyboard.fun_keys.iter().map(|k| KeyView {
@@ -701,23 +825,24 @@ impl Instrument {
                     key_code: k.key_code,
                     state: k.key_press_state,
                     midi_note: if k.midi_note == MidiNotes::NAN { None } else { Some(k.midi_note) },
+                    effective_note: None,
                     key_type: k.key_type,
                     background: k.base_background,
                     is_active_key: false,
+                    is_drone: false,
                 }).collect(),
             },
-            layout_type: self.current_layout,
-            layout_name: match self.current_layout {
-                LayoutType::Strings => "Strings".to_string(),
-                LayoutType::Accordion => "Accordion".to_string(),
-            },
+            layout_preset: self.layout_preset(),
+            layout_name: self.layout_preset().name().to_string(),
+            last_note: self.last_note,
             scale: self.scale.map(|s| ScaleView {
                 root: s.root,
                 code: s.code,
                 name: s.get_name(),
             }),
             bow_mode: self.bow_mode,
-            pressure: self.pressure,
+            pressure: self.output_pressure(),
+            output_source: self.playing_source(),
             pfp_input: self.pfp.input,
             midi_output: self.midi_port.get_current_device_name(),
             master_pitch: self.master_pitch,

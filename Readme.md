@@ -1,0 +1,130 @@
+# Computharp
+
+Computharp turns one or two physical computer keyboards into an isomorphic
+MIDI instrument. Play notes directly, or shape them with a touchpad or a PMP
+MIDI controller. A keyboard-driven terminal keeps settings out of the way.
+
+## Features
+
+- Independent keyboard assignments, octave and transpose; one device cannot
+  occupy both KB1 and KB2.
+- Four play modes: **Keyboard**, **Bow**, **Pad**, **Guitar**.
+- Keyboard: fixed velocity 127 and full Volume/Expression on entry.
+- Touchpad and **PMP (Poor Man's Pedal)** work simultaneously with separate
+  per-mode mappings. Shared MIDI destinations follow the last touch.
+- Guitar: one held note per physical keyboard row, without implicit sustain.
+- Touchpad distance (two fingers) and convex area (three or more), with
+  independent MIDI output bindings and white XY geometry.
+- 24 musical scales/modes, independent root selection and interval presets.
+- Per-play-mode MIDI output mapping to CC, channel pressure or pitch bend.
+- Saved MIDI mapping presets with import/export, duplication and renaming.
+- Physical keyboard profiles and national legends, optional note names,
+  adjustable color intensity and a neutral gray/black scheme.
+- Live levels, XY plots, contextual menu previews and the last note pressed.
+- Autosaved display preferences, keyboard assignments, scale and H/V rules;
+  a confirmed general reset keeps saved mapping presets.
+
+## Getting started
+
+Connect or start a MIDI destination before launching Computharp. It sends MIDI;
+it does not synthesize audio itself.
+
+**Linux:** run the application in a desktop session with ALSA installed. Your
+user needs access to the selected input devices under `/dev/input/event*`.
+Grant access through your distribution's recommended device-permission policy:
+membership in the `input` group exposes other devices' keystrokes too.
+Touchpad capture is released while the terminal is open or the window loses focus.
+
+**Windows:** physical keyboards use Raw Input; MIDI uses the system's available
+ports. Raw touchpad support is not implemented yet. PMP MIDI input is separate
+from that limitation. Windows hardware validation remains necessary.
+
+Press **Insert** on a keyboard to assign KB1 or **Delete/Canc** to assign KB2.
+Repeat the assignment key to unassign; use another keyboard to replace the slot.
+
+| Key | While playing |
+| --- | --- |
+| Esc | Open/close the terminal |
+| Left / Right | Transpose the originating keyboard |
+| Up / Down | Change its octave |
+| Enter + note | Select the scale root, retaining its type |
+| Numpad note selectors | Select the scale root |
+| Numpad + / - | Next / previous scale type, with contextual scale list |
+| Numpad * | MIDI panic/reset, including inside the terminal |
+| Enter + 1..6 | Set H=1 and V=1..6, and select that key's root |
+| Space | Octave pedal |
+| Backspace / TOUCH | Hold a virtual touch in Bow/Pad/Guitar; Note On/Off only, velocity 127 |
+| Release Left Ctrl (DRONE) | Replace the drone with the other currently sounding notes |
+| Page Up / Down | Cycle MIDI destinations when no notes are active |
+
+In the terminal, **numpad 1..9 selects and activates** a numbered entry.
+Arrows move/edit; Enter activates/confirms; numpad +/- gives larger steps where
+supported. Numpad 0 or Backspace goes back; Esc closes or cancels a text prompt.
+Panic stops notes/drone, clears sustain and resets controllers without changing
+the scale or mappings. Release held note keys and controller contacts to rearm.
+
+### Musical presets
+
+In **Music > Layout preset**, choose:
+
+| Preset | H | V |
+| --- | ---: | ---: |
+| Computharp | 1 | 3 |
+| Accordion C | 3 | 1 |
+| Accordion B | 3 | -1 |
+| Guitar/Bass | 1 | 5 |
+| Wicki-Hayden | 2 | 5 |
+| Violin/Mandolin | 1 | 7 |
+
+H moves right by semitones; V moves up one keyboard row. Other combinations
+show **Customized**. H supports -7..7 and V -12..12, never zero.
+These are interval adaptations, not replicas of staggered accordion or
+hexagonal button geometry. Guitar/Bass uses regular fourths.
+
+### Configuration
+
+Linux settings: `$XDG_CONFIG_HOME/computharp/touchpad.conf`, or
+`~/.config/computharp/touchpad.conf`. Windows: `%APPDATA%\computharp\touchpad.conf`.
+Named MIDI mappings live in the adjacent `mappings` directory.
+Display, physical assignments, scale and musical interval presets are not part
+of MIDI mapping JSON files.
+
+In **MIDI out > Controller mapping**, select Touchpad or PMP to edit its bank.
+In **Surface**, the same controller choice selects independent **Invert X/Y**
+options. Both inversions are saved, including in mapping presets. Existing
+settings and presets retain their original six source/mode output banks.
+
+For routing, PMP input semantics and capture details, see the
+[complete user guide](RustComputharp/release/README.md).
+
+## Building and testing
+
+The Rust workspace lives in [RustComputharp](RustComputharp).
+Use stable Rust with edition 2024 support. Linux builds need `pkg-config` and
+ALSA development headers; Windows builds use the Windows toolchain.
+
+```sh
+cargo build --manifest-path RustComputharp/Cargo.toml --locked -p computharp
+cargo test --manifest-path RustComputharp/Cargo.toml --locked --workspace
+```
+
+Hardware tests are ignored by default. Do not enable them on a shared machine:
+some open MIDI endpoints or exclusively capture a touchpad.
+
+**Checkout caveat:** the application directory is currently a nested Git
+repository/gitlink, with Rust sources local to that checkout. Its tracking must
+be normalized before publishing a clean-clone source release. NITH reference
+projects and the legacy application are not Rust build dependencies.
+
+## License and next work
+
+The repository's application license is [AGPL v3](LICENSE); original referenced
+projects retain their own licenses. The UI embeds original **Hack 3.003**, not
+Nerd Fonts, under its [MIT/Bitstream Vera notices](RustComputharp/computharp-gui-iced/assets/fonts/Hack-LICENSE.md).
+Redistributed packages must retain these notices and provide corresponding
+source as required by the application license.
+
+- [License audit and release checks](TODOs/Font%20License%20Audit.md)
+- [Windows touchpad plan](TODOs/Windows%20Touchpad%20Plan.md)
+- [Future ideas](TODOs/Future%20Ideas.md)
+- [Interface roadmap](TODOs/Interface%20and%20System%20Overhaul.md)

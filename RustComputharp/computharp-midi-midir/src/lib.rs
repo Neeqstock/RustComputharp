@@ -63,7 +63,7 @@ impl MidirInput {
         }
         let port = selected.ok_or_else(|| format!("MIDI input '{name}' was not found"))?;
         let (sender, receiver) = mpsc::channel();
-        let connection = input.connect(&port, "Computharp PFP input", move |_, message, _| {
+        let connection = input.connect(&port, "Computharp PMP input", move |_, message, _| {
             Self::forward_message(&sender, clock, message);
         }, ()).map_err(|error| error.to_string())?;
         Ok(Self { _connection: connection, receiver })
@@ -293,13 +293,13 @@ mod tests {
         assert!(output.set_output_device_by_name(&sink_name));
         let mut instrument = Instrument::new(Box::new(OutputGuard::new(Box::new(output))));
         instrument.set_primary_device("keyboard".into());
-        instrument.set_bow_mode(BowModeView::Touchpad);
+        instrument.set_bow_mode(BowModeView::Bow);
         instrument.process_key_event("keyboard", 0x5A, KeyPressState::Down);
         instrument.process_touchpad(TouchpadFrame {
-            position: Some((0.2, 0.5)), at: Duration::ZERO,
+            position: Some((0.2, 0.5)), contacts: Vec::new(), at: Duration::ZERO,
         }).unwrap();
         instrument.process_touchpad(TouchpadFrame {
-            position: Some((0.22, 0.5)), at: Duration::from_millis(20),
+            position: Some((0.22, 0.5)), contacts: Vec::new(), at: Duration::from_millis(20),
         }).unwrap();
         let deadline = Instant::now() + Duration::from_secs(3);
         let mut messages = Vec::new();
@@ -311,7 +311,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         instrument.process_touchpad(TouchpadFrame {
-            position: None, at: Duration::from_millis(21),
+            position: None, contacts: Vec::new(), at: Duration::from_millis(21),
         }).unwrap();
         loop {
             let message = receiver.recv_timeout(Duration::from_secs(3)).unwrap();
@@ -339,17 +339,18 @@ mod tests {
         let mut sink = MidirInput::create_virtual(Instant::now()).unwrap();
         let mut output = MidirPort::new().unwrap();
         let destination = output.get_interfaces().into_iter()
-            .find(|name| name.contains("Computharp:PFP input") && !known_ports.contains(name)).unwrap();
+            .find(|name| name.contains("Computharp:PMP input") && !known_ports.contains(name)).unwrap();
         assert!(output.set_output_device_by_name(&destination));
         let mut instrument = Instrument::new(Box::new(OutputGuard::new(Box::new(output))));
-        instrument.configure_output_mapping(BowModeView::TouchpadPad, OutputMapping {
+        instrument.configure_output_mapping(BowModeView::Pad, OutputMapping {
             expression: OutputDestination::ChannelPressure, modulation: OutputDestination::PitchBend,
+            ..Default::default()
         }).unwrap();
-        instrument.set_bow_mode(BowModeView::TouchpadPad);
+        instrument.set_bow_mode(BowModeView::Pad);
         instrument.set_primary_device("keyboard".into());
         instrument.process_key_event("keyboard", 0x5A, KeyPressState::Down);
         instrument.process_touchpad(TouchpadFrame {
-            position: Some((1.0, 0.25)), at: Duration::ZERO,
+            position: Some((1.0, 0.25)), contacts: Vec::new(), at: Duration::ZERO,
         }).unwrap();
         let mut messages = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -360,7 +361,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         instrument.process_touchpad(TouchpadFrame {
-            position: Some((0.0, 0.25)), at: Duration::from_millis(20),
+            position: Some((0.0, 0.25)), contacts: Vec::new(), at: Duration::from_millis(20),
         }).unwrap();
         let deadline = Instant::now() + Duration::from_secs(3);
         while !messages.contains(&vec![0xE0, 0, 0]) {
@@ -370,7 +371,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         let before_release = messages.len();
-        instrument.process_touchpad(TouchpadFrame { position: None, at: Duration::from_millis(21) }).unwrap();
+        instrument.process_touchpad(TouchpadFrame { position: None, contacts: Vec::new(), at: Duration::from_millis(21) }).unwrap();
         let deadline = Instant::now() + Duration::from_secs(3);
         while !messages[before_release..].contains(&vec![0xD0, 0])
             || !messages[before_release..].contains(&vec![0xE0, 0, 64])
@@ -405,7 +406,7 @@ mod tests {
         assert!(output.set_output_device_by_name(&sink_name));
         let mut instrument = Instrument::new(Box::new(output));
         instrument.set_primary_device("keyboard".into());
-        instrument.set_bow_mode(BowModeView::PfpPad);
+        instrument.set_bow_mode(BowModeView::Pad);
         instrument.process_key_event("keyboard", 0x5A, KeyPressState::Down);
 
         source.send(&[0x90, 36, 100]).unwrap();
@@ -413,7 +414,7 @@ mod tests {
         source.send(&[0xB0, 41, 95]).unwrap();
         let deadline = Instant::now() + Duration::from_secs(3);
         while instrument.notes_on.is_empty() {
-            assert!(Instant::now() < deadline, "PFP MIDI onset was not delivered");
+            assert!(Instant::now() < deadline, "PMP MIDI onset was not delivered");
             for event in input.poll_events().unwrap() {
                 assert!(event.at <= clock.elapsed());
                 instrument.process_pfp_midi(event.message(), event.at);
@@ -431,7 +432,7 @@ mod tests {
         source.send(&[0x90, 36, 0]).unwrap();
         let deadline = Instant::now() + Duration::from_secs(3);
         while !instrument.notes_on.is_empty() {
-            assert!(Instant::now() < deadline, "PFP MIDI release was not delivered");
+            assert!(Instant::now() < deadline, "PMP MIDI release was not delivered");
             for event in input.poll_events().unwrap() {
                 instrument.process_pfp_midi(event.message(), event.at);
             }

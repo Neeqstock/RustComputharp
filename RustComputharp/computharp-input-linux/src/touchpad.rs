@@ -64,11 +64,28 @@ impl Frames {
             }
             EventSummary::Key(_, KeyCode::BTN_TOUCH, value) => self.touching = value != 0,
             EventSummary::Synchronization(_, Syn::SYN_REPORT, _) => {
-                return Ok(Some(TouchpadFrame { position: self.position(), at }));
+                let contacts = self.contacts();
+                return Ok(Some(TouchpadFrame { position: self.position(), contacts, at }));
             }
             _ => {}
         }
         Ok(None)
+    }
+
+    fn contacts(&self) -> Vec<(f64, f64)> {
+        if !self.touching {
+            return Vec::new();
+        }
+        let normalize = |value: i32, info: AbsInfo| {
+            ((f64::from(value) - f64::from(info.minimum()))
+                / (f64::from(info.maximum()) - f64::from(info.minimum()))).clamp(0.0, 1.0)
+        };
+        self.slots.iter().filter(|slot| slot.id.is_some() && !slot.palm)
+            .filter_map(|slot| Some((
+                normalize(slot.x?, self.x),
+                normalize(slot.y?, self.y),
+            )))
+            .collect()
     }
 
     fn position(&mut self) -> Option<(f64, f64)> {
@@ -251,6 +268,11 @@ mod tests {
             Duration::ZERO).unwrap().unwrap().position
     }
 
+    fn report_contacts(frames: &mut Frames) -> Vec<(f64, f64)> {
+        frames.event(InputEvent::new(evdev::EventType::SYNCHRONIZATION.0, Syn::SYN_REPORT.0, 0),
+            Duration::ZERO).unwrap().unwrap().contacts
+    }
+
     #[test]
     fn coherent_frames_keep_primary_and_do_not_jump_to_another_finger() {
         let mut f = frames();
@@ -304,6 +326,25 @@ mod tests {
         abs(&mut f, Abs::ABS_MT_TRACKING_ID, 4);
         abs(&mut f, Abs::ABS_MT_POSITION_X, 300);
         assert_eq!(report(&mut f), Some((0.3, 0.5)));
+    }
+
+    #[test]
+    fn visual_contacts_include_every_finger_and_exclude_palms_independently_of_primary() {
+        let mut f = frames();
+        f.touching = true;
+        f.slots[0] = Slot { id: Some(10), x: Some(200), y: Some(250), palm: false };
+        f.slots[1] = Slot { id: Some(11), x: Some(900), y: Some(500), palm: false };
+        let frame = f.event(
+            InputEvent::new(evdev::EventType::SYNCHRONIZATION.0, Syn::SYN_REPORT.0, 0),
+            Duration::ZERO,
+        ).unwrap().unwrap();
+        assert_eq!(frame.position, Some((0.2, 0.5)), "Musical control stays on the primary finger");
+        assert_eq!(frame.contacts, [(0.2, 0.5), (0.9, 1.0)]);
+
+        f.slots[1].palm = true;
+        assert_eq!(report_contacts(&mut f), [(0.2, 0.5)]);
+        f.touching = false;
+        assert!(report_contacts(&mut f).is_empty());
     }
 
     #[test]

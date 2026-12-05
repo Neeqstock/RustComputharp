@@ -1,0 +1,280 @@
+//! Console look shared by every "little screen": Hack, near-black
+//! panels, off-white text, wood-yellow accents and solid-block progress bars.
+
+use computharp_core::input::{multitouch_hull, multitouch_pair};
+use iced::widget::{canvas, column, container, row, stack, text, Space};
+use iced::{Border, Color, Element, Font, Length};
+
+pub const FONT_REGULAR_BYTES: &[u8] = include_bytes!("../assets/fonts/Hack-Regular.ttf");
+pub const FONT_BOLD_BYTES: &[u8] = include_bytes!("../assets/fonts/Hack-Bold.ttf");
+/// Text size shared by every part of the interface, legends included.
+pub const TEXT_PX: f32 = 14.0;
+pub const MONO: Font = Font::with_name("Hack");
+
+pub const SCREEN: Color = Color::BLACK;
+pub const TEXT: Color = Color::from_rgb(0.88, 0.87, 0.84);
+pub const DIM: Color = Color::from_rgb(0.45, 0.44, 0.42);
+/// Average of the brightest light-wood texture pixels, so accents match the frame.
+pub const ACCENT: Color = Color::from_rgb(0.70, 0.53, 0.29);
+pub const WARN: Color = Color::from_rgb(1.0, 0.72, 0.25);
+pub const ERROR: Color = Color::from_rgb(1.0, 0.38, 0.35);
+
+/// Cells of a progress bar: opaque blocks, at most one translucent block,
+/// then empty ones. `partial` is that block's opacity (0.0 < alpha < 1.0).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BarCells {
+    pub full: usize,
+    pub partial: Option<f32>,
+    pub empty: usize,
+}
+
+pub fn bar_cells(value: f32, width: usize) -> BarCells {
+    let fraction = if value.is_finite() { value.clamp(0.0, 1.0) } else { 0.0 };
+    let scaled = f64::from(fraction) * width as f64;
+    let full = (scaled.floor() as usize).min(width);
+    let remainder = (scaled - full as f64) as f32;
+    let partial = (full < width && remainder > 0.0).then_some(remainder);
+    BarCells { full, partial, empty: width - full - usize::from(partial.is_some()) }
+}
+
+/// Width and height of one bar block.
+const BAR_CELL: (f32, f32) = (8.0, 17.0);
+
+fn with_alpha(color: Color, alpha: f32) -> Color {
+    Color { a: alpha, ..color }
+}
+
+/// Solid bar whose last filled block fades in with the value.
+pub fn bar<'a, M: 'a>(value: f32, width: usize, color: Color) -> Element<'a, M> {
+    let cells = bar_cells(value, width);
+    let mut cells_row = row![].spacing(3);
+    for _ in 0..cells.full {
+        cells_row = cells_row.push(container(Space::new(BAR_CELL.0, BAR_CELL.1))
+            .style(move |_| container::Style::default().background(color)));
+    }
+    if let Some(alpha) = cells.partial {
+        cells_row = cells_row.push(container(Space::new(BAR_CELL.0, BAR_CELL.1))
+            .style(move |_| container::Style::default().background(with_alpha(color, alpha))));
+    }
+    for _ in 0..cells.empty {
+        cells_row = cells_row.push(Space::new(BAR_CELL.0, BAR_CELL.1));
+    }
+    container(cells_row)
+        .padding(4)
+        .style(|_| container::Style {
+            background: Some(SCREEN.into()),
+            ..Default::default()
+        })
+        .into()
+}
+
+/// Level 0..=127 with its label and numeric value, as one console line.
+pub fn level<'a, M: 'a>(label: &str, value: Option<u8>, width: usize) -> Element<'a, M> {
+    let label: String = label.chars().take(LEVEL_LABEL).collect();
+    row![
+        text(format!("{label:<LEVEL_LABEL$} ")).font(MONO).size(TEXT_PX).color(DIM),
+        bar(value.map_or(0.0, |value| f32::from(value) / 127.0), width, TEXT),
+        text(value.map_or_else(|| "   -".into(), |value| format!(" {value:>3}")))
+            .font(MONO).size(TEXT_PX).color(TEXT),
+    ].align_y(iced::Alignment::Center).into()
+}
+
+/// Characters reserved for a level's name.
+pub const LEVEL_LABEL: usize = 26;
+
+pub fn line<'a, M: 'a>(label: &'a str, value: impl Into<String>) -> Element<'a, M> {
+    row![
+        text(format!("{label:<10}")).font(MONO).size(TEXT_PX).color(DIM),
+        text(value.into()).font(MONO).size(TEXT_PX).color(TEXT),
+    ].into()
+}
+
+/// Black rectangular screen.
+pub fn screen<'a, M: 'a>(body: Element<'a, M>) -> Element<'a, M> {
+    screen_sized(body, Length::Fill, Length::Shrink)
+}
+
+pub fn screen_sized<'a, M: 'a>(body: Element<'a, M>, width: Length, height: Length) -> Element<'a, M> {
+    container(body)
+        .padding(10)
+        .width(width)
+        .height(height)
+        .style(|_| container::Style {
+            background: Some(SCREEN.into()),
+            ..Default::default()
+        })
+        .into()
+}
+
+/// One logical pixel of border, with one clear pixel before the inner panel.
+pub fn frame<'a, M: 'a>(body: Element<'a, M>) -> container::Container<'a, M> {
+    container(body).padding(2).style(|_| container::Style::default().border(Border {
+        color: Color::from_rgb(0.85, 0.85, 0.85),
+        width: 1.0,
+        radius: 0.0.into(),
+    }))
+}
+
+/// A screen with a dim title line above its content.
+pub fn titled<'a, M: 'a>(title: &'a str, body: Element<'a, M>) -> Element<'a, M> {
+    screen_sized(column![text(title).font(MONO).size(TEXT_PX).color(ACCENT), body].spacing(4).into(),
+        Length::Fill, Length::Fill)
+}
+
+const DOT: f32 = 12.0;
+
+/// Top-left offset of the dot inside a square pad of `size`, from a point in 0..=1
+/// (y grows downward). `None` when there is no finite touch.
+pub fn xy_dot_offset(point: Option<(f64, f64)>, size: f32) -> Option<(f32, f32)> {
+    let (x, y) = point.filter(|(x, y)| x.is_finite() && y.is_finite())?;
+    let travel = size - DOT;
+    Some((x.clamp(0.0, 1.0) as f32 * travel, y.clamp(0.0, 1.0) as f32 * travel))
+}
+
+pub fn xy_dot_offsets(points: &[(f64, f64)], size: f32) -> Vec<(f32, f32)> {
+    points.iter().filter_map(|&(x, y)| xy_dot_offset(Some((x, y)), size)).collect()
+}
+
+fn xy_touch_shape(points: &[(f64, f64)], size: f32) -> Option<TouchShape> {
+    if points.iter().any(|point| !point.0.is_finite() || !point.1.is_finite()) {
+        return None;
+    }
+    let (vertices, closed) = if let Some(pair) = multitouch_pair(points) {
+        (pair.to_vec(), false)
+    } else if points.len() >= 3 {
+        (multitouch_hull(points), true)
+    } else {
+        return None;
+    };
+    let center = |point| xy_dot_offset(Some(point), size)
+        .map(|(left, top)| iced::Point::new(left + DOT / 2.0, top + DOT / 2.0));
+    Some(TouchShape { vertices: vertices.into_iter().map(center).collect::<Option<Vec<_>>>()?, closed })
+}
+
+struct TouchShape {
+    vertices: Vec<iced::Point>,
+    closed: bool,
+}
+
+impl<Message> canvas::Program<Message> for TouchShape {
+    type State = ();
+
+    fn draw(
+        &self, _state: &(), renderer: &iced::Renderer, _theme: &iced::Theme,
+        bounds: iced::Rectangle, _cursor: iced::mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        let path = canvas::Path::new(|builder| {
+            if let Some(first) = self.vertices.first() {
+                builder.move_to(*first);
+                for point in self.vertices.iter().skip(1) { builder.line_to(*point); }
+                if self.closed { builder.close(); }
+            }
+        });
+        if self.closed {
+            frame.fill(&path, with_alpha(Color::WHITE, 0.12));
+        }
+        frame.stroke(&path, canvas::Stroke::default().with_color(Color::WHITE).with_width(1.5));
+        vec![frame.into_geometry()]
+    }
+}
+
+/// Black XY pad with a continuous centre cross and a dot for the touch.
+pub fn xy_pad<'a, M: 'a>(label: &'a str, point: Option<(f64, f64)>, size: f32) -> Element<'a, M> {
+    let points: Vec<_> = point.into_iter().collect();
+    xy_pad_contacts(label, &points, size)
+}
+
+pub fn xy_pad_contacts<'a, M: 'a>(
+    label: &'a str, points: &[(f64, f64)], size: f32,
+) -> Element<'a, M> {
+    let line = |width: Length, height: Length| container(Space::new(width, height))
+        .style(|_| container::Style::default().background(DIM));
+    let mut layers = stack![
+        container(line(Length::Fill, Length::Fixed(1.0))).width(Length::Fill).height(Length::Fill)
+            .align_y(iced::Alignment::Center),
+        container(line(Length::Fixed(1.0), Length::Fill)).width(Length::Fill).height(Length::Fill)
+            .align_x(iced::Alignment::Center),
+    ];
+    if let Some(shape) = xy_touch_shape(points, size) {
+        layers = layers.push(canvas::Canvas::new(shape).width(size).height(size));
+    }
+    const DOT_COLORS: [Color; 5] = [
+        Color::WHITE,
+        Color::from_rgb(0.35, 0.78, 0.88),
+        Color::from_rgb(0.78, 0.48, 0.78),
+        Color::from_rgb(0.55, 0.78, 0.40),
+        Color::from_rgb(0.90, 0.48, 0.36),
+    ];
+    for (index, (left, top)) in xy_dot_offsets(points, size).into_iter().enumerate() {
+        let color = DOT_COLORS[index % DOT_COLORS.len()];
+        layers = layers.push(container(container(Space::new(DOT, DOT)).style(move |_| container::Style {
+            background: Some(color.into()),
+            border: Border { radius: (DOT / 2.0).into(), ..Default::default() },
+            ..Default::default()
+        })).padding(iced::Padding { top, left, right: 0.0, bottom: 0.0 })
+            .width(Length::Fill).height(Length::Fill));
+    }
+    let pad = container(layers).width(size).height(size).style(|_| container::Style {
+        background: Some(SCREEN.into()),
+        ..Default::default()
+    });
+    screen_sized(column![text(label).font(MONO).size(TEXT_PX).color(DIM), pad].spacing(4).into(),
+        Length::Shrink, Length::Shrink)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multitouch_shape_joins_dot_centers_and_uses_a_convex_polygon_above_two_contacts() {
+        assert!(xy_touch_shape(&[(0.0, 0.0)], 120.0).is_none());
+        let line = xy_touch_shape(&[(0.0, 0.0), (1.0, 1.0)], 120.0).unwrap();
+        assert!(!line.closed);
+        assert_eq!(line.vertices, [iced::Point::new(6.0, 6.0), iced::Point::new(114.0, 114.0)]);
+        let polygon = xy_touch_shape(&[(0.0, 0.0), (1.0, 1.0), (1.0, 0.0), (0.0, 1.0), (0.5, 0.5)], 120.0).unwrap();
+        assert!(polygon.closed);
+        assert_eq!(polygon.vertices, [
+            iced::Point::new(6.0, 6.0), iced::Point::new(114.0, 6.0),
+            iced::Point::new(114.0, 114.0), iced::Point::new(6.0, 114.0),
+        ]);
+        assert!(xy_touch_shape(&[(f64::NAN, 0.0), (1.0, 1.0)], 120.0).is_none());
+    }
+
+    #[test]
+    fn bars_are_solid_with_one_translucent_block_at_the_end_of_the_fill() {
+        assert_eq!(bar_cells(0.0, 10), BarCells { full: 0, partial: None, empty: 10 });
+        assert_eq!(bar_cells(1.0, 10), BarCells { full: 10, partial: None, empty: 0 });
+        let half = bar_cells(0.55, 10);
+        assert_eq!((half.full, half.empty), (5, 4));
+        assert!(half.partial.is_some_and(|alpha| alpha > 0.2 && alpha < 1.0));
+        for width in [1, 7, 20] {
+            for step in 0..=127 {
+                let cells = bar_cells(step as f32 / 127.0, width);
+                assert_eq!(cells.full + usize::from(cells.partial.is_some()) + cells.empty, width);
+            }
+        }
+        assert_eq!(bar_cells(f32::NAN, 4), bar_cells(0.0, 4));
+        assert_eq!(bar_cells(2.0, 4), bar_cells(1.0, 4));
+    }
+
+    #[test]
+    fn partial_opacity_grows_with_the_remainder() {
+        let low = bar_cells(0.51, 10).partial.unwrap();
+        let high = bar_cells(0.59, 10).partial.unwrap();
+        assert!(high > low);
+    }
+
+    #[test]
+    fn xy_dot_stays_inside_the_pad_and_ignores_missing_or_invalid_touches() {
+        assert_eq!(xy_dot_offset(None, 100.0), None);
+        assert_eq!(xy_dot_offset(Some((f64::NAN, 0.5)), 100.0), None);
+        assert_eq!(xy_dot_offset(Some((0.0, 0.0)), 100.0), Some((0.0, 0.0)));
+        assert_eq!(xy_dot_offset(Some((1.0, 1.0)), 100.0), Some((88.0, 88.0)));
+        assert_eq!(xy_dot_offset(Some((0.5, 0.5)), 100.0), Some((44.0, 44.0)));
+        assert_eq!(xy_dot_offset(Some((2.0, -1.0)), 100.0), Some((88.0, 0.0)));
+        assert_eq!(xy_dot_offsets(&[(0.0, 0.0), (0.5, 0.5), (f64::NAN, 1.0)], 100.0),
+            [(0.0, 0.0), (44.0, 44.0)]);
+    }
+}

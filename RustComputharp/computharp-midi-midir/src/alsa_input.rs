@@ -38,9 +38,9 @@ impl AlsaInput {
         let seq = Seq::open(None, Some(Direction::Capture), true)
             .map_err(|error| error.to_string())?;
         let (client_name, port_name): (&CStr, &CStr) = if source_name.is_some() {
-            (c"Computharp input", c"Computharp PFP input")
+            (c"Computharp input", c"Computharp PMP input")
         } else {
-            (c"Computharp", c"PFP input")
+            (c"Computharp", c"PMP input")
         };
         seq.set_client_name(client_name).map_err(|error| error.to_string())?;
         let port = seq.create_simple_port(

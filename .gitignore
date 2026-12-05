@@ -403,6 +403,7 @@ FodyWeavers.xsd
 # Legacy NITH projects and the original Computharp app.
 NITH*/
 /Computharp/
+/OLD_Computharp/
 
 # RustComputharp release packages are published assets.
 !RustComputharp/release/

@@ -12,6 +12,7 @@ mod imp {
     use computharp_core::input::{KeyboardSource, RawKeyEvent, NUMPAD_ENTER};
     use computharp_core::keyboard::KeyPressState;
     use evdev::{Device, EventSummary, KeyCode};
+    use std::path::Path;
     use std::sync::mpsc;
     use std::thread;
 
@@ -33,7 +34,11 @@ mod imp {
                 }
                 found += 1;
                 let sender = sender.clone();
-                thread::spawn(move || read_loop(device, path.display().to_string(), sender));
+                let name = stable_device_name(&path, &[
+                    Path::new("/dev/input/by-id"),
+                    Path::new("/dev/input/by-path"),
+                ]);
+                thread::spawn(move || read_loop(device, name, sender));
             }
             if found == 0 {
                 return Err(std::io::Error::new(
@@ -43,6 +48,23 @@ mod imp {
             }
             Ok(Self { receiver })
         }
+    }
+
+    fn stable_device_name(path: &Path, alias_dirs: &[&Path]) -> String {
+        let canonical = std::fs::canonicalize(path).ok();
+        if let Some(canonical) = canonical {
+            for directory in alias_dirs {
+                let Ok(entries) = std::fs::read_dir(directory) else { continue };
+                let mut aliases = entries.filter_map(Result::ok).map(|entry| entry.path()).collect::<Vec<_>>();
+                aliases.sort();
+                for alias in aliases {
+                    if std::fs::canonicalize(&alias).ok().as_deref() == Some(canonical.as_path()) {
+                        return alias.display().to_string();
+                    }
+                }
+            }
+        }
+        path.display().to_string()
     }
 
     fn read_loop(mut device: Device, name: String, sender: mpsc::Sender<RawKeyEvent>) {
@@ -128,6 +150,41 @@ mod imp {
             assert_eq!(evdev_to_vk(KeyCode::KEY_ENTER), Some(0x0D));
             assert_eq!(evdev_to_vk(KeyCode::KEY_KPENTER), Some(NUMPAD_ENTER));
             assert_eq!(evdev_to_vk(KeyCode::KEY_RIGHTMETA), Some(0x5C));
+        }
+
+        #[test]
+        fn keyboard_alias_is_used_as_a_stable_device_identifier() {
+            let directory = std::env::temp_dir().join(format!("computharp-device-id-{}", std::process::id()));
+            let by_id = directory.join("by-id");
+            let by_path = directory.join("by-path");
+            std::fs::create_dir_all(&by_id).unwrap();
+            std::fs::create_dir(&by_path).unwrap();
+            let device = directory.join("event4");
+            std::fs::write(&device, b"").unwrap();
+            let id_alias = by_id.join("usb-keyboard-event-kbd");
+            let path_alias = by_path.join("pci-usb-1-event-kbd");
+            std::os::unix::fs::symlink(&device, &id_alias).unwrap();
+            std::os::unix::fs::symlink(&device, &path_alias).unwrap();
+
+            assert_eq!(
+                stable_device_name(&device, &[by_id.as_path(), by_path.as_path()]),
+                id_alias.display().to_string(),
+            );
+            std::fs::remove_file(&id_alias).unwrap();
+            assert_eq!(
+                stable_device_name(&device, &[by_id.as_path(), by_path.as_path()]),
+                path_alias.display().to_string(),
+            );
+            assert_eq!(
+                stable_device_name(&device, &[std::path::Path::new("/missing")]),
+                device.display().to_string(),
+            );
+
+            std::fs::remove_file(&path_alias).unwrap();
+            std::fs::remove_file(&device).unwrap();
+            std::fs::remove_dir(&by_id).unwrap();
+            std::fs::remove_dir(&by_path).unwrap();
+            std::fs::remove_dir(directory).unwrap();
         }
     }
 }

@@ -53,6 +53,15 @@ impl AbsNotes {
         MidiNotes::from_pitch_value(note_number)
     }
 
+    /// Note for a 0..=11 index, wrapping larger values.
+    pub fn from_index(index: u8) -> AbsNotes {
+        const NOTES: [AbsNotes; 12] = [
+            AbsNotes::C, AbsNotes::SC, AbsNotes::D, AbsNotes::SD, AbsNotes::E, AbsNotes::F,
+            AbsNotes::SF, AbsNotes::G, AbsNotes::SG, AbsNotes::A, AbsNotes::SA, AbsNotes::B,
+        ];
+        NOTES[usize::from(index % 12)]
+    }
+
     pub fn next(self) -> AbsNotes {
         if self == AbsNotes::NaN {
             return AbsNotes::C;
@@ -177,13 +186,195 @@ impl fmt::Display for MidiNotes {
     }
 }
 
-/// Scale type codes.
+/// Scale type codes: the original major/minor/chromatic plus modes and other scales.
 /// Converted from NITHdmis.Music.ScaleCodes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScaleCodes {
     Min,
     Maj,
     Chrom,
+    Dorian,
+    Phrygian,
+    Lydian,
+    Mixolydian,
+    Locrian,
+    HarmonicMinor,
+    MelodicMinor,
+    PentatonicMajor,
+    PentatonicMinor,
+    Blues,
+    WholeTone,
+    DiminishedWholeHalf,
+    DiminishedHalfWhole,
+    Hirajoshi,
+    Iwato,
+    InSen,
+    PhrygianDominant,
+    HungarianMinor,
+    DoubleHarmonic,
+    Persian,
+    NeapolitanMinor,
+}
+
+impl ScaleCodes {
+    /// Menu order: the seven diatonic modes first, then other scales.
+    pub const ALL: [Self; 24] = [
+        Self::Maj, Self::Dorian, Self::Phrygian, Self::Lydian, Self::Mixolydian, Self::Min,
+        Self::Locrian, Self::HarmonicMinor, Self::MelodicMinor, Self::PentatonicMajor,
+        Self::PentatonicMinor, Self::Blues, Self::WholeTone, Self::DiminishedWholeHalf,
+        Self::DiminishedHalfWhole, Self::Hirajoshi, Self::Iwato, Self::InSen,
+        Self::PhrygianDominant, Self::HungarianMinor, Self::DoubleHarmonic, Self::Persian,
+        Self::NeapolitanMinor, Self::Chrom,
+    ];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Min => "minor",
+            Self::Maj => "major",
+            Self::Chrom => "chromatic",
+            Self::Dorian => "dorian",
+            Self::Phrygian => "phrygian",
+            Self::Lydian => "lydian",
+            Self::Mixolydian => "mixolydian",
+            Self::Locrian => "locrian",
+            Self::HarmonicMinor => "harmonic_minor",
+            Self::MelodicMinor => "melodic_minor",
+            Self::PentatonicMajor => "pentatonic_major",
+            Self::PentatonicMinor => "pentatonic_minor",
+            Self::Blues => "blues",
+            Self::WholeTone => "whole_tone",
+            Self::DiminishedWholeHalf => "diminished_whole_half",
+            Self::DiminishedHalfWhole => "diminished_half_whole",
+            Self::Hirajoshi => "hirajoshi",
+            Self::Iwato => "iwato",
+            Self::InSen => "in_sen",
+            Self::PhrygianDominant => "phrygian_dominant",
+            Self::HungarianMinor => "hungarian_minor",
+            Self::DoubleHarmonic => "double_harmonic",
+            Self::Persian => "persian",
+            Self::NeapolitanMinor => "neapolitan_minor",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        Some(match key {
+            "minor" => Self::Min,
+            "major" => Self::Maj,
+            "chromatic" => Self::Chrom,
+            "dorian" => Self::Dorian,
+            "phrygian" => Self::Phrygian,
+            "lydian" => Self::Lydian,
+            "mixolydian" => Self::Mixolydian,
+            "locrian" => Self::Locrian,
+            "harmonic_minor" => Self::HarmonicMinor,
+            "melodic_minor" => Self::MelodicMinor,
+            "pentatonic_major" => Self::PentatonicMajor,
+            "pentatonic_minor" => Self::PentatonicMinor,
+            "blues" => Self::Blues,
+            "whole_tone" => Self::WholeTone,
+            "diminished_whole_half" => Self::DiminishedWholeHalf,
+            "diminished_half_whole" => Self::DiminishedHalfWhole,
+            "hirajoshi" => Self::Hirajoshi,
+            "iwato" => Self::Iwato,
+            "in_sen" => Self::InSen,
+            "phrygian_dominant" => Self::PhrygianDominant,
+            "hungarian_minor" => Self::HungarianMinor,
+            "double_harmonic" => Self::DoubleHarmonic,
+            "persian" => Self::Persian,
+            "neapolitan_minor" => Self::NeapolitanMinor,
+            _ => return None,
+        })
+    }
+
+    /// Semitone offsets from the root, ascending.
+    pub fn steps(self) -> &'static [u8] {
+        match self {
+            Self::Maj => &[0, 2, 4, 5, 7, 9, 11],
+            Self::Min => &[0, 2, 3, 5, 7, 8, 10],
+            Self::Chrom => &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+            Self::Dorian => &[0, 2, 3, 5, 7, 9, 10],
+            Self::Phrygian => &[0, 1, 3, 5, 7, 8, 10],
+            Self::Lydian => &[0, 2, 4, 6, 7, 9, 11],
+            Self::Mixolydian => &[0, 2, 4, 5, 7, 9, 10],
+            Self::Locrian => &[0, 1, 3, 5, 6, 8, 10],
+            Self::HarmonicMinor => &[0, 2, 3, 5, 7, 8, 11],
+            Self::MelodicMinor => &[0, 2, 3, 5, 7, 9, 11],
+            Self::PentatonicMajor => &[0, 2, 4, 7, 9],
+            Self::PentatonicMinor => &[0, 3, 5, 7, 10],
+            Self::Blues => &[0, 3, 5, 6, 7, 10],
+            Self::WholeTone => &[0, 2, 4, 6, 8, 10],
+            Self::DiminishedWholeHalf => &[0, 2, 3, 5, 6, 8, 9, 11],
+            Self::DiminishedHalfWhole => &[0, 1, 3, 4, 6, 7, 9, 10],
+            Self::Hirajoshi => &[0, 2, 3, 7, 8],
+            Self::Iwato => &[0, 1, 5, 6, 10],
+            Self::InSen => &[0, 1, 5, 7, 10],
+            Self::PhrygianDominant => &[0, 1, 4, 5, 7, 8, 10],
+            Self::HungarianMinor => &[0, 2, 3, 6, 7, 8, 11],
+            Self::DoubleHarmonic => &[0, 1, 4, 5, 7, 8, 11],
+            Self::Persian => &[0, 1, 4, 5, 6, 8, 11],
+            Self::NeapolitanMinor => &[0, 1, 3, 5, 7, 8, 11],
+        }
+    }
+
+    /// Name shown in menus.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Maj => "Major (Ionian)",
+            Self::Min => "Minor (Aeolian)",
+            Self::Chrom => "Chromatic",
+            Self::Dorian => "Dorian",
+            Self::Phrygian => "Phrygian",
+            Self::Lydian => "Lydian",
+            Self::Mixolydian => "Mixolydian",
+            Self::Locrian => "Locrian",
+            Self::HarmonicMinor => "Harmonic minor",
+            Self::MelodicMinor => "Melodic minor",
+            Self::PentatonicMajor => "Pentatonic major",
+            Self::PentatonicMinor => "Pentatonic minor",
+            Self::Blues => "Blues",
+            Self::WholeTone => "Whole tone",
+            Self::DiminishedWholeHalf => "Diminished (whole-half)",
+            Self::DiminishedHalfWhole => "Diminished (half-whole)",
+            Self::Hirajoshi => "Hirajoshi (Japan)",
+            Self::Iwato => "Iwato (Japan)",
+            Self::InSen => "In Sen (Japan)",
+            Self::PhrygianDominant => "Phrygian dominant (Spanish/Arabic)",
+            Self::HungarianMinor => "Hungarian minor",
+            Self::DoubleHarmonic => "Double harmonic (Byzantine)",
+            Self::Persian => "Persian",
+            Self::NeapolitanMinor => "Neapolitan minor",
+        }
+    }
+
+    /// Compact name used next to the root, such as "C dorian".
+    pub fn short_name(self) -> &'static str {
+        match self {
+            Self::Maj => "maj",
+            Self::Min => "min",
+            Self::Chrom => "chrom",
+            Self::Dorian => "dorian",
+            Self::Phrygian => "phrygian",
+            Self::Lydian => "lydian",
+            Self::Mixolydian => "mixolydian",
+            Self::Locrian => "locrian",
+            Self::HarmonicMinor => "harm min",
+            Self::MelodicMinor => "mel min",
+            Self::PentatonicMajor => "pent maj",
+            Self::PentatonicMinor => "pent min",
+            Self::Blues => "blues",
+            Self::WholeTone => "whole tone",
+            Self::DiminishedWholeHalf => "dim w-h",
+            Self::DiminishedHalfWhole => "dim h-w",
+            Self::Hirajoshi => "hirajoshi",
+            Self::Iwato => "iwato",
+            Self::InSen => "in sen",
+            Self::PhrygianDominant => "phryg dom",
+            Self::HungarianMinor => "hung min",
+            Self::DoubleHarmonic => "dbl harm",
+            Self::Persian => "persian",
+            Self::NeapolitanMinor => "neap min",
+        }
+    }
 }
 
 /// A musical scale with root note and type.
@@ -200,11 +391,7 @@ impl Scale {
     }
 
     pub fn get_name(self) -> String {
-        format!("{} {}", self.root, match self.code {
-            ScaleCodes::Min => "min",
-            ScaleCodes::Maj => "maj",
-            ScaleCodes::Chrom => "chrom",
-        })
+        format!("{} {}", self.root, self.code.short_name())
     }
 }
 
@@ -223,5 +410,31 @@ impl ScalesFactory {
 
     pub fn chromatic(root: AbsNotes) -> Scale {
         Scale::new(root, ScaleCodes::Chrom)
+    }
+}
+
+#[cfg(test)]
+mod scale_tests {
+    use super::*;
+
+    #[test]
+    fn every_scale_has_distinct_sorted_steps_inside_one_octave() {
+        for (index, code) in ScaleCodes::ALL.iter().enumerate() {
+            let steps = code.steps();
+            assert_eq!(steps[0], 0, "{code:?}");
+            assert!(steps.windows(2).all(|pair| pair[0] < pair[1]) && *steps.last().unwrap() < 12, "{code:?}");
+            assert_eq!(ScaleCodes::ALL.iter().filter(|other| *other == code).count(), 1);
+            assert_eq!(ScaleCodes::ALL.iter().position(|other| other == code), Some(index));
+            assert!(!code.name().is_empty() && !code.short_name().is_empty());
+        }
+        // The diatonic modes are rotations of the major scale.
+        let major = ScaleCodes::Maj.steps();
+        for (rotation, code) in [(0, ScaleCodes::Maj), (1, ScaleCodes::Dorian), (2, ScaleCodes::Phrygian),
+            (3, ScaleCodes::Lydian), (4, ScaleCodes::Mixolydian), (5, ScaleCodes::Min), (6, ScaleCodes::Locrian)] {
+            let mut rotated: Vec<u8> = major.iter().map(|step| (step + 12 - major[rotation]) % 12).collect();
+            rotated.sort_unstable();
+            assert_eq!(rotated, code.steps(), "{code:?}");
+        }
+        assert_eq!(Scale::new(AbsNotes::D, ScaleCodes::Dorian).get_name(), "D dorian");
     }
 }

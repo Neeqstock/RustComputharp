@@ -1,73 +1,65 @@
-use crate::music::MidiNotes;
+pub const MAX_H_RULE: i32 = 7;
+pub const MAX_V_RULE: i32 = 12;
 
-/// Available accordion/string layouts.
-/// Converted from Computharp.Modules.AccordionLayouts.
+/// Interval presets adapted to computer-keyboard rows, from Z upwards.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LayoutType {
-    Strings,
-    Accordion,
+pub enum LayoutPreset {
+    Computharp,
+    AccordionC,
+    AccordionB,
+    GuitarBass,
+    WickiHayden,
+    ViolinMandolin,
+    Customized,
 }
 
-/// An accordion layout with per-row note offsets.
-/// Converted from Computharp.Modules.AccordionLayout.
-pub struct AccordionLayout {
-    pub layout_type: LayoutType,
-    pub display_name: String,
-    /// Row index -> column index -> MIDI note offset from base
-    pub row_note_offsets: Vec<Vec<i32>>,
-}
+impl LayoutPreset {
+    pub const ALL: [Self; 6] = [
+        Self::Computharp, Self::AccordionC, Self::AccordionB,
+        Self::GuitarBass, Self::WickiHayden, Self::ViolinMandolin,
+    ];
 
-impl AccordionLayout {
-    pub fn new(layout_type: LayoutType, display_name: &str) -> Self {
-        Self {
-            layout_type,
-            display_name: display_name.to_string(),
-            row_note_offsets: Vec::new(),
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Computharp => "Computharp",
+            Self::AccordionC => "Accordion C",
+            Self::AccordionB => "Accordion B",
+            Self::GuitarBass => "Guitar/Bass",
+            Self::WickiHayden => "Wicki-Hayden",
+            Self::ViolinMandolin => "Violin/Mandolin",
+            Self::Customized => "Customized",
         }
     }
 
-    /// Get the MIDI note for a row/column given master pitch and rules.
-    pub fn get_note(&self, row: usize, col: usize, master_pitch: i32, h_rule: i32, v_rule: i32) -> Option<MidiNotes> {
-        if self.layout_type == LayoutType::Accordion {
-            // Accordion layout: row_note_offsets are absolute MIDI values (from C# factory)
-            let row_offsets = self.row_note_offsets.get(row)?;
-            let base = row_offsets.get(col).copied().unwrap_or(0);
-            MidiNotes::from_pitch_value(base)
-        } else {
-            // Strings layout: master_pitch + v_rule * row + h_rule * col
-            let note = master_pitch + (row as i32 * v_rule) + (col as i32 * h_rule);
-            MidiNotes::from_pitch_value(note)
+    pub fn rules(self) -> Option<(i32, i32)> {
+        match self {
+            Self::Computharp => Some((1, 3)),
+            Self::AccordionC => Some((3, 1)),
+            Self::AccordionB => Some((3, -1)),
+            Self::GuitarBass => Some((1, 5)),
+            Self::WickiHayden => Some((2, 5)),
+            Self::ViolinMandolin => Some((1, 7)),
+            Self::Customized => None,
         }
+    }
+
+    pub fn from_rules(h: i32, v: i32) -> Self {
+        Self::ALL.into_iter().find(|preset| preset.rules() == Some((h, v)))
+            .unwrap_or(Self::Customized)
     }
 }
 
-/// Factory for creating predefined layouts.
-/// Converted from Computharp.Modules.AccordionLayoutFactory.
-pub struct AccordionLayoutFactory;
-
-impl AccordionLayoutFactory {
-    /// C-System Chromatic Button Accordion layout.
-    /// HRule = 3 semitones per column, VRule = 2 semitones per row.
-    pub fn create_accordion() -> AccordionLayout {
-        let mut layout = AccordionLayout::new(LayoutType::Accordion, "Accordion");
-        // Row bases relative to A1 (MIDI 21): row0=A(21), row1=G(19), row2=G#(20), row3=A(21), row4=G(19)
-        let row_bases = [21, 19, 20, 21, 19];
-        const H_RULE: i32 = 3;
-
-        for row in 0..5 {
-            let mut offsets = Vec::new();
-            for col in 0..12 {
-                offsets.push(row_bases[row] + col * H_RULE);
-            }
-            layout.row_note_offsets.push(offsets);
-        }
-
-        layout
+pub fn validate_rules(h: i32, v: i32) -> Result<(), String> {
+    if h == 0 || !(-MAX_H_RULE..=MAX_H_RULE).contains(&h) {
+        return Err(format!("H rule must be between -{MAX_H_RULE} and {MAX_H_RULE}, excluding zero"));
     }
-
-    /// Strings layout: standard chromatic progression, no fixed offsets.
-    /// The keyboard builder uses master_pitch + v_rule * row + h_rule * col.
-    pub fn create_strings() -> AccordionLayout {
-        AccordionLayout::new(LayoutType::Strings, "Strings")
+    if v == 0 || !(-MAX_V_RULE..=MAX_V_RULE).contains(&v) {
+        return Err(format!("V rule must be between -{MAX_V_RULE} and {MAX_V_RULE}, excluding zero"));
     }
+    Ok(())
+}
+
+pub(crate) fn step_rule(value: i32, direction: i32, limit: i32) -> i32 {
+    let next = (value + direction).clamp(-limit, limit);
+    if next == 0 { direction } else { next }
 }
