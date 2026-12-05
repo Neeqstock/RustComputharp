@@ -408,3 +408,14 @@ NITH*/
 # RustComputharp release packages are published assets.
 !RustComputharp/release/
 !RustComputharp/release/**
+
+# Track the Rust app and required assets, not its legacy C# reference files.
+/RustComputharp/computharp/*
+!/RustComputharp/computharp/Cargo.toml
+!/RustComputharp/computharp/src/
+!/RustComputharp/computharp/LICENSE
+!/RustComputharp/computharp/ComputharpLogo.png
+!/RustComputharp/computharp/ComputharpIcon.ico
+!/RustComputharp/computharp/Backgrounds/
+/RustComputharp/computharp/Backgrounds/*
+!/RustComputharp/computharp/Backgrounds/LightWood.jpg

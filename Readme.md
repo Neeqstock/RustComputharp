@@ -29,6 +29,14 @@ MIDI controller. A keyboard-driven terminal keeps settings out of the way.
 Connect or start a MIDI destination before launching Computharp. It sends MIDI;
 it does not synthesize audio itself.
 
+Portable x86_64 packages need no Rust installation. Extract the Linux `.tar.gz`
+or Windows `.zip` and use the included launcher. Optional installers create a
+desktop launcher pointing to that extracted folder; reinstall the shortcut if
+you move it. See the [release guide](RustComputharp/release/README.md).
+Packages are available from GitHub Releases after pushing a `v*` tag, or from
+the **Build and publish release** Actions workflow using **Run workflow**.
+Manual runs build both platforms without publishing a release.
+
 **Linux:** run the application in a desktop session with ALSA installed. Your
 user needs access to the selected input devices under `/dev/input/event*`.
 Grant access through your distribution's recommended device-permission policy:
@@ -111,10 +119,10 @@ cargo test --manifest-path RustComputharp/Cargo.toml --locked --workspace
 Hardware tests are ignored by default. Do not enable them on a shared machine:
 some open MIDI endpoints or exclusively capture a touchpad.
 
-**Checkout caveat:** the application directory is currently a nested Git
-repository/gitlink, with Rust sources local to that checkout. Its tracking must
-be normalized before publishing a clean-clone source release. NITH reference
-projects and the legacy application are not Rust build dependencies.
+The application crate is a normal tracked directory, not a nested Git
+repository. Local legacy C# files are ignored; the Rust sources and required
+logo, icon, light-wood texture and original asset license are tracked.
+NITH reference projects and the legacy application are not Rust build dependencies.
 
 ## License and next work
 

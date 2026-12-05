@@ -1,0 +1,505 @@
+use computharp_core::pfp::{AxisInversion, PfpConfig, TouchpadSettings};
+use computharp_core::view_model::ControlSource;
+use computharp_core::midi::OutputMapping;
+use computharp_core::view_model::{GuitarVoicing, KeyboardDisplay, KeyboardLegends, KeyboardProfile, KeyColorScheme};
+use computharp_core::output_guard::{DEFAULT_EXPRESSION_HZ, validate_rate};
+use computharp_core::music::{AbsNotes, ScaleCodes};
+use computharp_core::layout::validate_rules;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+pub(crate) const MAPPING_KEYS: [&str; 3] = ["pfp_bow", "pfp_pad", "pfp_guitar"];
+pub(crate) const OUTPUT_KEYS: [&str; 6] = [
+    "output_pfp_bow", "output_pfp_pad", "output_pfp_guitar",
+    "output_touchpad_bow", "output_touchpad_pad", "output_touchpad_guitar",
+];
+const INVERSION_KEYS: [&str; 4] = [
+    "touchpad_invert_x", "touchpad_invert_y", "pmp_invert_x", "pmp_invert_y",
+];
+
+#[derive(Debug, Clone)]
+pub struct Settings {
+    pub touchpad: TouchpadSettings,
+    pub expression_hz: u16,
+    pub pfp_mappings: [PfpConfig; 3],
+    pub output_mappings: [OutputMapping; 6],
+    pub axis_inversions: [AxisInversion; 2],
+    pub guitar_voicing: GuitarVoicing,
+    pub keyboard_display: KeyboardDisplay,
+    pub scale_root: Option<AbsNotes>,
+    pub scale_mode: ScaleCodes,
+    pub h_rule: i32,
+    pub v_rule: i32,
+    pub primary_keyboard_device: Option<String>,
+    pub secondary_keyboard_device: Option<String>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            touchpad: TouchpadSettings::default(),
+            expression_hz: DEFAULT_EXPRESSION_HZ,
+            pfp_mappings: [PfpConfig::default(); 3],
+            output_mappings: [OutputMapping::default(); 6],
+            axis_inversions: [AxisInversion::default(); 2],
+            guitar_voicing: GuitarVoicing::default(),
+            keyboard_display: KeyboardDisplay::default(),
+            scale_root: None,
+            scale_mode: ScaleCodes::Maj,
+            h_rule: 1,
+            v_rule: 3,
+            primary_keyboard_device: None,
+            secondary_keyboard_device: None,
+        }
+    }
+}
+
+pub fn path() -> Result<PathBuf, String> {
+    #[cfg(target_os = "linux")]
+    let base = std::env::var_os("XDG_CONFIG_HOME").filter(|value| !value.is_empty())
+        .map(PathBuf::from).filter(|path| path.is_absolute())
+        .or_else(|| std::env::var_os("HOME").filter(|value| !value.is_empty())
+            .map(|home| PathBuf::from(home).join(".config")));
+    #[cfg(target_os = "windows")]
+    let base = std::env::var_os("APPDATA").filter(|value| !value.is_empty()).map(PathBuf::from);
+    base.map(|path| path.join("computharp").join("touchpad.conf"))
+        .ok_or_else(|| "Cannot locate the user configuration directory for Computharp settings".into())
+}
+
+pub fn load(path: &Path) -> Result<Option<Settings>, String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("Could not read {}: {error}", path.display())),
+    };
+    let parse = || -> Result<Settings, String> {
+        let mut sensitivity = None;
+        let mut smoothing_ms = None;
+        let mut border_deadzone_percent = None;
+        let mut expression_hz = None;
+        let mut mappings = [None; 3];
+        let mut output_mappings = [None; 6];
+        let mut axis_inversions = [AxisInversion::default(); 2];
+        let mut inversion_seen = [false; 4];
+        let mut guitar_voicing = None;
+        let mut note_labels = None;
+        let mut centered = None;
+        let mut color_saturation = None;
+        let mut color_scheme = None;
+        let mut keyboard_profile = None;
+        let mut keyboard_legends = None;
+        let mut scale_root = None;
+        let mut scale_mode = None;
+        let mut h_rule = None;
+        let mut v_rule = None;
+        let mut primary_keyboard_device = None;
+        let mut secondary_keyboard_device = None;
+        let mut primary_keyboard_device_seen = false;
+        let mut secondary_keyboard_device_seen = false;
+        for line in text.lines().filter(|line| !line.trim().is_empty()) {
+            let (key, value) = line.split_once('=').ok_or("Expected key=value")?;
+            match key.trim() {
+                "sensitivity" if sensitivity.is_none() => {
+                    sensitivity = Some(value.trim().parse().map_err(|_| "Invalid sensitivity")?);
+                }
+                "smoothing_ms" if smoothing_ms.is_none() => {
+                    smoothing_ms = Some(value.trim().parse().map_err(|_| "Invalid smoothing")?);
+                }
+                "border_deadzone_percent" if border_deadzone_percent.is_none() => {
+                    border_deadzone_percent = Some(value.trim().parse().map_err(|_| "Invalid border deadzone")?);
+                }
+                "expression_hz" if expression_hz.is_none() => {
+                    expression_hz = Some(value.trim().parse().map_err(|_| "Invalid expression rate")?);
+                }
+                "guitar_voicing" if guitar_voicing.is_none() => {
+                    guitar_voicing = Some(match value.trim() {
+                        "polyphonic" => GuitarVoicing::FullPolyphony,
+                        "per_row" => GuitarVoicing::RowMonophony,
+                        value => return Err(format!("Invalid guitar voicing: {value}")),
+                    });
+                }
+                "keyboard_note_labels" if note_labels.is_none() => {
+                    note_labels = Some(value.trim().parse::<bool>().map_err(|_| "Invalid keyboard note labels")?);
+                }
+                "keyboard_centered" if centered.is_none() => {
+                    centered = Some(value.trim().parse::<bool>().map_err(|_| "Invalid keyboard alignment")?);
+                }
+                "keyboard_color_saturation" if color_saturation.is_none() => {
+                    let saturation = value.trim().parse::<u8>().map_err(|_| "Invalid keyboard color saturation")?;
+                    if saturation > 100 {
+                        return Err("Invalid keyboard color saturation".into());
+                    }
+                    color_saturation = Some(saturation);
+                }
+                "keyboard_profile" if keyboard_profile.is_none() => {
+                    keyboard_profile = Some(KeyboardProfile::from_key(value.trim())
+                        .ok_or("Invalid keyboard profile")?);
+                }
+                "keyboard_color_scheme" if color_scheme.is_none() => {
+                    color_scheme = Some(KeyColorScheme::from_key(value.trim()).ok_or("Invalid keyboard color scheme")?);
+                }
+                "keyboard_legends" if keyboard_legends.is_none() => {
+                    keyboard_legends = Some(KeyboardLegends::from_key(value.trim())
+                        .ok_or("Invalid keyboard legends")?);
+                }
+                "scale_root" if scale_root.is_none() => {
+                    let value = value.trim();
+                    scale_root = Some(if value == "off" {
+                        None
+                    } else {
+                        let index = value.parse::<u8>().map_err(|_| "Invalid scale root")?;
+                        if index >= AbsNotes::COUNT as u8 {
+                            return Err("Invalid scale root".into());
+                        }
+                        Some(AbsNotes::from_index(index))
+                    });
+                }
+                "scale_mode" if scale_mode.is_none() => {
+                    scale_mode = Some(ScaleCodes::from_key(value.trim()).ok_or("Invalid scale mode")?);
+                }
+                "h_rule" if h_rule.is_none() => {
+                    h_rule = Some(value.trim().parse().map_err(|_| "Invalid H rule")?);
+                }
+                "v_rule" if v_rule.is_none() => {
+                    v_rule = Some(value.trim().parse().map_err(|_| "Invalid V rule")?);
+                }
+                "keyboard_primary_device" if !primary_keyboard_device_seen => {
+                    primary_keyboard_device_seen = true;
+                    primary_keyboard_device = (!value.trim().is_empty()).then(|| value.trim().to_string());
+                }
+                "keyboard_secondary_device" if !secondary_keyboard_device_seen => {
+                    secondary_keyboard_device_seen = true;
+                    secondary_keyboard_device = (!value.trim().is_empty()).then(|| value.trim().to_string());
+                }
+                key => {
+                    if let Some(slot) = INVERSION_KEYS.iter().position(|name| *name == key) {
+                        if inversion_seen[slot] { return Err(format!("Duplicate setting: {key}")); }
+                        inversion_seen[slot] = true;
+                        let enabled = value.trim().parse::<bool>()
+                            .map_err(|_| format!("Invalid axis inversion: {key}"))?;
+                        let inversion = &mut axis_inversions[slot / 2];
+                        if slot % 2 == 0 { inversion.invert_x = enabled; }
+                        else { inversion.invert_y = enabled; }
+                        continue;
+                    }
+                    if let Some(slot) = OUTPUT_KEYS.iter().position(|name| *name == key) {
+                        if output_mappings[slot].is_some() {
+                            return Err(format!("Duplicate setting: {key}"));
+                        }
+                        let fields = value.split(',').map(str::trim).collect::<Vec<_>>();
+                        let (expression, modulation, distance, area) = match fields.as_slice() {
+                            [expression, modulation] => (*expression, *modulation, "off", "off"),
+                            [expression, modulation, distance] => (*expression, *modulation, *distance, "off"),
+                            [expression, modulation, distance, area] => (*expression, *modulation, *distance, *area),
+                            _ => return Err(format!("{key} must contain expression,modulation[,multitouch_distance,multitouch_area]")),
+                        };
+                        let mapping = OutputMapping {
+                            expression: expression.parse()?,
+                            modulation: modulation.parse()?,
+                            multitouch_distance: distance.parse()?,
+                            multitouch_area: area.parse()?,
+                        };
+                        mapping.validate_for_source(if slot < 3 { ControlSource::Pmp } else { ControlSource::Touchpad })?;
+                        output_mappings[slot] = Some(mapping);
+                        continue;
+                    }
+                    let slot = MAPPING_KEYS.iter().position(|name| *name == key)
+                        .ok_or_else(|| format!("Unknown or duplicate setting: {key}"))?;
+                    if mappings[slot].is_some() {
+                        return Err(format!("Duplicate setting: {key}"));
+                    }
+                    let values = value.trim().split(',').map(str::trim).collect::<Vec<_>>();
+                    let [channel, x_cc, y_cc] = values.as_slice() else {
+                        return Err(format!("{key} must contain channel,X CC,Y CC"));
+                    };
+                    let parse = |value: &str| value.parse::<u8>()
+                        .map_err(|_| format!("Invalid MIDI mapping in {key}"));
+                    let config = PfpConfig {
+                        channel: parse(channel)?, x_cc: parse(x_cc)?, y_cc: parse(y_cc)?,
+                    };
+                    config.validate()?;
+                    mappings[slot] = Some(config);
+                }
+            }
+        }
+        let settings = TouchpadSettings {
+            sensitivity: sensitivity.ok_or("Missing sensitivity")?,
+            smoothing_ms: smoothing_ms.ok_or("Missing smoothing_ms")?,
+            border_deadzone_percent: border_deadzone_percent.unwrap_or_default(),
+        };
+        settings.validate()?;
+        if primary_keyboard_device.is_some() && primary_keyboard_device == secondary_keyboard_device {
+            return Err("Primary and secondary keyboards cannot use the same device".into());
+        }
+        let hz = expression_hz.unwrap_or(DEFAULT_EXPRESSION_HZ);
+        validate_rate(hz)?;
+        let (h_rule, v_rule) = (h_rule.unwrap_or(1), v_rule.unwrap_or(3));
+        validate_rules(h_rule, v_rule)?;
+        Ok(Settings {
+            touchpad: settings, expression_hz: hz,
+            pfp_mappings: mappings.map(|mapping| mapping.unwrap_or_default()),
+            output_mappings: output_mappings.map(|mapping| mapping.unwrap_or_default()),
+            axis_inversions,
+            guitar_voicing: guitar_voicing.unwrap_or_default(),
+            keyboard_display: KeyboardDisplay {
+                note_labels: note_labels.unwrap_or_default(),
+                centered: centered.unwrap_or_default(),
+                color_saturation: color_saturation.unwrap_or(KeyboardDisplay::default().color_saturation),
+                color_scheme: color_scheme.unwrap_or_default(),
+                profile: keyboard_profile.unwrap_or_default(),
+                legends: keyboard_legends.unwrap_or_default(),
+            },
+            scale_root: scale_root.unwrap_or(None),
+            scale_mode: scale_mode.unwrap_or(ScaleCodes::Maj),
+            h_rule,
+            v_rule,
+            primary_keyboard_device,
+            secondary_keyboard_device,
+        })
+    };
+    parse().map(Some).map_err(|error| format!("Invalid settings in {}: {error}", path.display()))
+}
+
+pub fn save(path: &Path, settings: Settings) -> Result<(), String> {
+    settings.touchpad.validate()?;
+    validate_rate(settings.expression_hz)?;
+    validate_rules(settings.h_rule, settings.v_rule)?;
+    if settings.keyboard_display.color_saturation > 100 {
+        return Err("Keyboard color saturation must be between 0 and 100".into());
+    }
+    if settings.scale_root == Some(AbsNotes::NaN) {
+        return Err("Scale root must be a musical note".into());
+    }
+    if settings.primary_keyboard_device.is_some()
+        && settings.primary_keyboard_device == settings.secondary_keyboard_device
+    {
+        return Err("Primary and secondary keyboards cannot use the same device".into());
+    }
+    for name in [settings.primary_keyboard_device.as_deref(), settings.secondary_keyboard_device.as_deref()]
+        .into_iter().flatten()
+    {
+        if name.chars().any(|character| matches!(character, '\n' | '\r')) {
+            return Err("Keyboard device identifiers cannot contain line breaks".into());
+        }
+    }
+    for config in settings.pfp_mappings {
+        config.validate()?;
+    }
+    for (mapping, (_, source)) in settings.output_mappings.into_iter()
+        .zip(computharp_core::view_model::BowModeView::MAPPING_SLOTS)
+    {
+        mapping.validate_for_source(source)?;
+    }
+    let parent = path.parent().ok_or("Settings path has no parent directory")?;
+    let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
+    let write = || -> io::Result<()> {
+        std::fs::create_dir_all(parent)?;
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temporary)?;
+        let result = (|| {
+            writeln!(file, "sensitivity={}\nsmoothing_ms={}\nexpression_hz={}",
+                settings.touchpad.sensitivity, settings.touchpad.smoothing_ms, settings.expression_hz)?;
+            writeln!(file, "border_deadzone_percent={}", settings.touchpad.border_deadzone_percent)?;
+            for (key, config) in MAPPING_KEYS.iter().zip(settings.pfp_mappings) {
+                writeln!(file, "{key}={},{},{}", config.channel, config.x_cc, config.y_cc)?;
+            }
+            for (key, mapping) in OUTPUT_KEYS.iter().zip(settings.output_mappings) {
+                writeln!(file, "{key}={},{},{},{}", mapping.expression, mapping.modulation, mapping.multitouch_distance, mapping.multitouch_area)?;
+            }
+            for (index, inversion) in settings.axis_inversions.iter().enumerate() {
+                writeln!(file, "{}={}\n{}={}", INVERSION_KEYS[index * 2], inversion.invert_x,
+                    INVERSION_KEYS[index * 2 + 1], inversion.invert_y)?;
+            }
+            writeln!(file, "guitar_voicing={}", match settings.guitar_voicing {
+                GuitarVoicing::FullPolyphony => "polyphonic",
+                GuitarVoicing::RowMonophony => "per_row",
+            })?;
+            writeln!(file, "keyboard_note_labels={}\nkeyboard_centered={}\nkeyboard_color_saturation={}\nkeyboard_profile={}\nkeyboard_legends={}",
+                settings.keyboard_display.note_labels, settings.keyboard_display.centered,
+                settings.keyboard_display.color_saturation, settings.keyboard_display.profile.key(),
+                settings.keyboard_display.legends.key())?;
+            writeln!(file, "keyboard_color_scheme={}", settings.keyboard_display.color_scheme.key())?;
+            writeln!(file, "scale_root={}\nscale_mode={}",
+                settings.scale_root.map_or_else(|| "off".into(), |root| (root as u8).to_string()),
+                settings.scale_mode.key())?;
+            writeln!(file, "h_rule={}\nv_rule={}", settings.h_rule, settings.v_rule)?;
+            writeln!(file, "keyboard_primary_device={}\nkeyboard_secondary_device={}",
+                settings.primary_keyboard_device.as_deref().unwrap_or(""),
+                settings.secondary_keyboard_device.as_deref().unwrap_or(""))?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&temporary, path)
+        })();
+        if result.is_err() {
+            if let Err(error) = std::fs::remove_file(&temporary) {
+                eprintln!("Could not clean up {}: {error}", temporary.display());
+            }
+        }
+        result
+    };
+    write().map_err(|error| format!("Could not save {}: {error}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use computharp_core::midi::OutputDestination;
+
+    #[test]
+    fn settings_survive_reopening_and_invalid_files_are_reported() {
+        let directory = std::env::temp_dir().join(format!("computharp-settings-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("touchpad.conf");
+        assert!(load(&path).unwrap().is_none());
+        let settings = Settings {
+            guitar_voicing: GuitarVoicing::FullPolyphony,
+            keyboard_display: KeyboardDisplay {
+                note_labels: true,
+                centered: true,
+                color_saturation: 35,
+                color_scheme: KeyColorScheme::Neutral,
+                profile: KeyboardProfile::LaptopIntegratedIso,
+                legends: KeyboardLegends::German,
+            },
+            touchpad: TouchpadSettings { sensitivity: 2.4, smoothing_ms: 300, border_deadzone_percent: 10 },
+            expression_hz: 20,
+            axis_inversions: [
+                AxisInversion { invert_x: true, invert_y: false },
+                AxisInversion { invert_x: false, invert_y: true },
+            ],
+            pfp_mappings: [
+                PfpConfig { channel: 2, x_cc: 20, y_cc: 21 },
+                PfpConfig { channel: 3, x_cc: 30, y_cc: 31 },
+                PfpConfig { channel: 4, x_cc: 70, y_cc: 71 },
+            ],
+            output_mappings: [
+                OutputMapping { expression: OutputDestination::PitchBend, modulation: OutputDestination::ChannelPressure, ..Default::default() },
+                OutputMapping { expression: OutputDestination::Cc(74), modulation: OutputDestination::Disabled, ..Default::default() },
+                OutputMapping::default(), OutputMapping::default(), OutputMapping::default(),
+                OutputMapping { multitouch_distance: OutputDestination::Cc(74),
+                    multitouch_area: OutputDestination::ChannelPressure, ..Default::default() },
+            ],
+            scale_root: Some(AbsNotes::D),
+            scale_mode: ScaleCodes::Dorian,
+            h_rule: -2,
+            v_rule: -5,
+            primary_keyboard_device: Some("/dev/input/by-id/keyboard-primary".into()),
+            secondary_keyboard_device: Some("/dev/input/by-id/keyboard-secondary".into()),
+            ..Settings::default()
+        };
+        let invalid = Settings {
+            keyboard_display: KeyboardDisplay { color_saturation: 101, ..settings.keyboard_display },
+            ..settings.clone()
+        };
+        assert!(save(&path, invalid).unwrap_err().contains("color saturation"));
+        assert!(!path.exists());
+        save(&path, settings.clone()).unwrap();
+        let loaded = load(&path).unwrap().unwrap();
+        assert_eq!(loaded.touchpad, settings.touchpad);
+        assert_eq!(loaded.expression_hz, 20);
+        assert_eq!(loaded.guitar_voicing, GuitarVoicing::FullPolyphony);
+        assert_eq!(loaded.keyboard_display, settings.keyboard_display);
+        assert_eq!(loaded.output_mappings, settings.output_mappings);
+        assert_eq!(loaded.axis_inversions, settings.axis_inversions);
+        assert_eq!(loaded.pfp_mappings.map(|c| (c.channel, c.x_cc, c.y_cc)),
+            [(2, 20, 21), (3, 30, 31), (4, 70, 71)]);
+        assert_eq!(loaded.scale_root, settings.scale_root);
+        assert_eq!(loaded.scale_mode, settings.scale_mode);
+        assert_eq!((loaded.h_rule, loaded.v_rule), (-2, -5));
+        assert_eq!(loaded.primary_keyboard_device, settings.primary_keyboard_device);
+        assert_eq!(loaded.secondary_keyboard_device, settings.secondary_keyboard_device);
+        for mode in ScaleCodes::ALL {
+            assert_eq!(ScaleCodes::from_key(mode.key()), Some(mode));
+        }
+        let updated = TouchpadSettings { sensitivity: 1.7, smoothing_ms: 200, border_deadzone_percent: 0 };
+        save(&path, Settings { touchpad: updated, expression_hz: 50, ..settings.clone() }).unwrap();
+        let loaded = load(&path).unwrap().unwrap();
+        assert_eq!(loaded.touchpad, updated);
+        assert_eq!(loaded.expression_hz, 50);
+        assert_eq!(loaded.guitar_voicing, GuitarVoicing::FullPolyphony);
+        assert_eq!(loaded.output_mappings, settings.output_mappings);
+        std::fs::write(&path, "sensitivity=1.7\nsmoothing_ms=200").unwrap();
+        let loaded = load(&path).unwrap().unwrap();
+        assert_eq!(loaded.touchpad, updated);
+        assert_eq!(loaded.expression_hz, DEFAULT_EXPRESSION_HZ);
+        assert_eq!(loaded.guitar_voicing, GuitarVoicing::RowMonophony);
+        assert_eq!(loaded.keyboard_display, KeyboardDisplay::default());
+        assert_eq!(loaded.output_mappings, [OutputMapping::default(); 6]);
+        assert_eq!(loaded.axis_inversions, [AxisInversion::default(); 2]);
+        assert_eq!(loaded.scale_root, None);
+        assert_eq!(loaded.scale_mode, ScaleCodes::Maj);
+        assert_eq!((loaded.h_rule, loaded.v_rule), (1, 3));
+        assert_eq!(loaded.primary_keyboard_device, None);
+        assert_eq!(loaded.secondary_keyboard_device, None);
+        assert_eq!(loaded.pfp_mappings.map(|c| (c.channel, c.x_cc, c.y_cc)),
+            [(1, 40, 41); 3]);
+        std::fs::write(&path, "sensitivity=1.7\nsmoothing_ms=200\npfp_pad=3,30,31").unwrap();
+        assert_eq!(load(&path).unwrap().unwrap().pfp_mappings.map(|c| (c.channel, c.x_cc, c.y_cc)),
+            [(1, 40, 41), (3, 30, 31), (1, 40, 41)]);
+        std::fs::write(&path, "sensitivity=1.7\nsmoothing_ms=200\noutput_touchpad_pad=cc:74,pressure").unwrap();
+        let legacy = load(&path).unwrap().unwrap().output_mappings[4];
+        assert_eq!(legacy.expression, OutputDestination::Cc(74));
+        assert_eq!(legacy.modulation, OutputDestination::ChannelPressure);
+        assert_eq!((legacy.multitouch_distance, legacy.multitouch_area),
+            (OutputDestination::Disabled, OutputDestination::Disabled));
+        for contents in [
+            "sensitivity=2\nsmoothing_ms=80\npmp_invert_x=invalid",
+            "sensitivity=2\nsmoothing_ms=80\ntouchpad_invert_y=true\ntouchpad_invert_y=false",
+            "sensitivity=NaN\nsmoothing_ms=80",
+            "sensitivity=2\nsmoothing_ms=501",
+            "sensitivity=2",
+            "sensitivity=2\nsensitivity=3\nsmoothing_ms=80",
+            "broken",
+            "sensitivity=2\nsmoothing_ms=80\nexpression_hz=0",
+            "sensitivity=2\nsmoothing_ms=80\npfp_bow=0,20,21",
+            "sensitivity=2\nsmoothing_ms=80\npfp_pad=1,128,21",
+            "sensitivity=2\nsmoothing_ms=80\npfp_guitar=1,20,20",
+            "sensitivity=2\nsmoothing_ms=80\npfp_bow=1,20",
+            "sensitivity=2\nsmoothing_ms=80\npfp_pad=1,20,21,22",
+            "sensitivity=2\nsmoothing_ms=80\npfp_pad=1,20,21\npfp_pad=2,30,31",
+            "sensitivity=2\nsmoothing_ms=80\noutput_pfp_bow=bend,bend",
+            "sensitivity=2\nsmoothing_ms=80\noutput_touchpad_pad=cc:128,pressure",
+            "sensitivity=2\nsmoothing_ms=80\noutput_pfp_pad=unknown,off",
+            "sensitivity=2\nsmoothing_ms=80\noutput_pfp_pad=bend,off\noutput_pfp_pad=pressure,off",
+            "sensitivity=2\nsmoothing_ms=80\noutput_touchpad_pad=off,off,cc:128,off",
+            "sensitivity=2\nsmoothing_ms=80\noutput_touchpad_pad=off,off,cc:74,cc:74",
+            "sensitivity=2\nsmoothing_ms=80\noutput_touchpad_pad=off,off,off,unknown",
+            "sensitivity=2\nsmoothing_ms=80\noutput_touchpad_pad=off,off,off,off,off",
+            "sensitivity=2\nsmoothing_ms=80\noutput_pfp_pad=off,off,cc:74,off",
+            "sensitivity=2\nsmoothing_ms=80\nguitar_voicing=unknown",
+            "sensitivity=2\nsmoothing_ms=80\nguitar_voicing=per_row\nguitar_voicing=polyphonic",
+            "sensitivity=2\nsmoothing_ms=80\nborder_deadzone_percent=26",
+            "sensitivity=2\nsmoothing_ms=80\nborder_deadzone_percent=-1",
+            "sensitivity=2\nsmoothing_ms=80\nborder_deadzone_percent=NaN",
+            "sensitivity=2\nsmoothing_ms=80\nborder_deadzone_percent=10\nborder_deadzone_percent=20",
+            "sensitivity=2\nsmoothing_ms=80\nkeyboard_centered=maybe",
+            "sensitivity=2\nsmoothing_ms=80\nkeyboard_note_labels=true\nkeyboard_note_labels=false",
+            "sensitivity=2\nsmoothing_ms=80\nkeyboard_color_saturation=101",
+            "sensitivity=2\nsmoothing_ms=80\nkeyboard_profile=unknown",
+            "sensitivity=2\nsmoothing_ms=80\nkeyboard_color_scheme=unknown",
+            "sensitivity=2\nsmoothing_ms=80\nkeyboard_color_scheme=colored\nkeyboard_color_scheme=neutral",
+            "sensitivity=2\nsmoothing_ms=80\nkeyboard_legends=unknown",
+            "sensitivity=2\nsmoothing_ms=80\nscale_root=12",
+            "sensitivity=2\nsmoothing_ms=80\nscale_mode=unknown",
+            "sensitivity=2\nsmoothing_ms=80\nh_rule=0",
+            "sensitivity=2\nsmoothing_ms=80\nv_rule=0",
+            "sensitivity=2\nsmoothing_ms=80\nh_rule=-8",
+            "sensitivity=2\nsmoothing_ms=80\nv_rule=13",
+            "sensitivity=2\nsmoothing_ms=80\nh_rule=1\nh_rule=2",
+            "sensitivity=2\nsmoothing_ms=80\nscale_root=0\nscale_root=1",
+            "sensitivity=2\nsmoothing_ms=80\nkeyboard_primary_device=keyboard\nkeyboard_secondary_device=keyboard",
+        ] {
+            std::fs::write(&path, contents).unwrap();
+            assert!(load(&path).is_err(), "{contents}");
+        }
+        assert!(save(&path, Settings {
+            touchpad: TouchpadSettings { sensitivity: 0.0, smoothing_ms: 80, ..Default::default() }, ..settings.clone()
+        }).is_err());
+        assert!(save(&path, Settings { h_rule: 0, ..settings.clone() }).is_err());
+        assert!(save(&path, Settings { v_rule: 0, ..settings.clone() }).is_err());
+        let mut invalid = settings;
+        invalid.pfp_mappings[0].channel = 17;
+        assert!(save(&path, invalid).is_err());
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+    }
+}

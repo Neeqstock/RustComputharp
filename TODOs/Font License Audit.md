@@ -60,9 +60,9 @@ were checked; they must also be included in the release-level notice review.
 
 ## Remaining release gates
 
-- Resolve application source tracking: `RustComputharp/computharp` is currently a
-  nested gitlink with local Rust sources; verify a clean clone contains the
-  required source and assets before publishing.
+- Application source tracking is normalized: `RustComputharp/computharp` is a
+  normal directory containing the tracked Rust source, required assets and
+  original asset license. Verify release builds from a clean checkout.
 - Complete asset attribution and dependency notices for both targets.
 - Publish corresponding source under the applicable copyleft requirements.
 - Rebuild packages from the reviewed sources. Previously generated archives

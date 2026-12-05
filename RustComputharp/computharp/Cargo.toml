@@ -1,0 +1,22 @@
+[package]
+name = "computharp"
+description = "Computharp — software MIDI controller for PC keyboards"
+edition = "2024"
+
+[[bin]]
+name = "computharp"
+path = "src/main.rs"
+
+[dependencies]
+computharp-core = { path = "../computharp-core" }
+computharp-midi-midir = { path = "../computharp-midi-midir" }
+computharp-gui-iced = { path = "../computharp-gui-iced" }
+iced = { version = "0.13", features = ["tokio", "image"] }
+serde_json = "1.0.154"
+serde = { version = "1.0.229", features = ["derive"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+computharp-input-linux = { path = "../computharp-input-linux" }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+computharp-input-windows = { path = "../computharp-input-windows" }

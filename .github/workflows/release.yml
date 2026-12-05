@@ -1,6 +1,7 @@
 name: Build and publish release
 
 on:
+  workflow_dispatch:
   push:
     tags:
       - "v*"
@@ -27,10 +28,72 @@ jobs:
 
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config desktop-file-utils libglib2.0-bin
 
-      - name: Build Computharp
+      - name: Build Linux Computharp
+        if: runner.os == 'Linux'
         run: cargo build --manifest-path RustComputharp/Cargo.toml --locked --release -p computharp
+
+      - name: Build standalone Windows Computharp
+        if: runner.os == 'Windows'
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build --manifest-path RustComputharp/Cargo.toml --locked --release --target x86_64-pc-windows-msvc -p computharp
+
+      - name: Test Linux launchers without hardware
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          test_dir="$(mktemp -d)"
+          package="$test_dir/"'package with spaces "quotes" $cash %percent \slash `ticks`'
+          mkdir -p "$package"
+          cp RustComputharp/release/launch-computharp.sh RustComputharp/release/install-desktop.sh "$package/"
+          cp RustComputharp/computharp/ComputharpLogo.png "$package/"
+          cat > "$package/computharp" <<'EOF'
+          #!/bin/sh
+          [ "$PWD" = "$(dirname -- "$0")" ] || exit 11
+          if [ "$#" -eq 0 ]; then
+              printf 'desktop' > "$(dirname -- "$0")/desktop-launched"
+              exit 0
+          fi
+          [ "$#" -eq 2 ] && [ "$1" = "two words" ] && [ "$2" = "symbol&" ] || exit 12
+          exit 23
+          EOF
+          chmod +x "$package/computharp" "$package/launch-computharp.sh" "$package/install-desktop.sh"
+          result=0
+          "$package/launch-computharp.sh" "two words" "symbol&" || result=$?
+          test "$result" -eq 23
+          XDG_DATA_HOME="$test_dir/data" "$package/install-desktop.sh"
+          desktop-file-validate "$test_dir/data/applications/computharp.desktop"
+          gio launch "$test_dir/data/applications/computharp.desktop"
+          for attempt in 1 2 3 4 5 6 7 8 9 10; do
+              test -f "$package/desktop-launched" && break
+              sleep 0.1
+          done
+          test -f "$package/desktop-launched"
+          rm -- "$package/computharp"
+          result=0
+          "$package/launch-computharp.sh" > "$test_dir/missing.log" 2>&1 || result=$?
+          test "$result" -eq 127
+          grep -q "Computharp executable missing" "$test_dir/missing.log"
+          result=0
+          XDG_DATA_HOME="$test_dir/data" "$package/install-desktop.sh" > "$test_dir/incomplete.log" 2>&1 || result=$?
+          test "$result" -eq 1
+          grep -q "Extract the complete" "$test_dir/incomplete.log"
+
+      - name: Test Windows launcher without hardware
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $testDir = Join-Path $env:RUNNER_TEMP 'computharp launcher with spaces'
+          New-Item -ItemType Directory -Force -Path $testDir | Out-Null
+          Copy-Item $env:ComSpec (Join-Path $testDir 'computharp.exe')
+          $launcher = Join-Path $testDir 'Launch-Computharp.cmd'
+          Copy-Item RustComputharp/release/Launch-Computharp.cmd $launcher
+          '' | & $launcher /d /c 'if not exist Launch-Computharp.cmd exit 11 & exit 23'
+          if ($LASTEXITCODE -ne 23) { throw "Launcher did not preserve cwd, arguments and exit code: $LASTEXITCODE" }
+          '' | & $launcher /d /c 'exit 0'
+          if ($LASTEXITCODE -ne 0) { throw "Launcher failed the successful-exit case: $LASTEXITCODE" }
 
       - name: Package Linux release
         if: runner.os == 'Linux'
@@ -40,8 +103,12 @@ jobs:
           install -m 755 RustComputharp/target/release/computharp staging/computharp
           cp RustComputharp/release/README.md staging/README.md
           cp LICENSE staging/LICENSE
+          install -m 755 RustComputharp/release/launch-computharp.sh staging/launch-computharp.sh
+          install -m 755 RustComputharp/release/install-desktop.sh staging/install-desktop.sh
+          cp RustComputharp/computharp/ComputharpLogo.png staging/ComputharpLogo.png
           mkdir -p staging/licenses
           cp RustComputharp/computharp-gui-iced/assets/fonts/Hack-LICENSE.md staging/licenses/Hack-LICENSE.md
+          cp RustComputharp/computharp/LICENSE staging/licenses/Original-Computharp-LICENSE
           tar -czf dist/computharp-linux-x86_64.tar.gz -C staging .
 
       - name: Package Windows release
@@ -49,11 +116,15 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path staging, dist | Out-Null
-          Copy-Item RustComputharp/target/release/computharp.exe staging/computharp.exe
+          Copy-Item RustComputharp/target/x86_64-pc-windows-msvc/release/computharp.exe staging/computharp.exe
           Copy-Item RustComputharp/release/README.md staging/README.md
           Copy-Item LICENSE staging/LICENSE
+          Copy-Item RustComputharp/release/Launch-Computharp.cmd staging/Launch-Computharp.cmd
+          Copy-Item RustComputharp/release/Install-Desktop-Shortcut.cmd staging/Install-Desktop-Shortcut.cmd
+          Copy-Item RustComputharp/computharp/ComputharpIcon.ico staging/ComputharpIcon.ico
           New-Item -ItemType Directory -Force -Path staging/licenses | Out-Null
           Copy-Item RustComputharp/computharp-gui-iced/assets/fonts/Hack-LICENSE.md staging/licenses/Hack-LICENSE.md
+          Copy-Item RustComputharp/computharp/LICENSE staging/licenses/Original-Computharp-LICENSE
           Compress-Archive -Path staging/* -DestinationPath dist/computharp-windows-x86_64.zip -Force
 
       - uses: actions/upload-artifact@v4
@@ -64,6 +135,7 @@ jobs:
 
   publish:
     name: Publish GitHub release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: build
     runs-on: ubuntu-latest
     permissions:

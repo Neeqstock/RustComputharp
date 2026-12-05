@@ -8,10 +8,10 @@ Do not edit, stage, commit or reset their local changes. The parent repository
 ignores `NITH*/`, `Computharp/` and `OLD_Computharp/`; reference gitlinks have been
 removed from its index without deleting local directories.
 
-The Rust application's `computharp/` directory is currently a nested Git
-repository/gitlink with local Rust sources. Check both repository states and
-resolve source tracking before publishing; do not change it implicitly while
-working on the reference projects.
+The Rust application's `computharp/` directory is tracked normally. Its local
+legacy C# files are ignored, while Cargo.toml, src, the required logo/icon/wood
+assets and their original license are included. Do not recreate a nested Git
+repository or stage the ignored reference files.
 
 ## Architecture
 

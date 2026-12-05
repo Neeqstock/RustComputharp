@@ -1,0 +1,2380 @@
+//! Connects raw keyboard input, the instrument and MIDI output to the iced GUI.
+
+mod mappings;
+mod settings;
+
+use computharp_core::input::KeyboardSource;
+use computharp_core::console::{ConsoleEvent, EditKey, LearnAxis as ConsoleLearnAxis};
+use computharp_core::midi::MidiPort;
+use computharp_core::output_guard::OutputGuard;
+use computharp_core::pfp::PfpConfig;
+use computharp_core::view_model::{BowModeView as Mode, ControlSource};
+use computharp_core::Instrument;
+use computharp_gui_iced::{IcedAdapter, Message as GuiMessage, MidiInputSelection, LearnTarget, OutputControls, PfpControls, TouchpadControls};
+#[cfg(test)]
+use computharp_core::view_model::BowModeView;
+use computharp_midi_midir::{MidirInput, MidirPort};
+use iced::widget::text;
+use iced::{Element, Subscription, Task};
+use std::time::{Duration, Instant};
+
+const DESIGN_WIDTH: f64 = 1500.0;
+const DESIGN_HEIGHT: f64 = 725.0;
+const INITIAL_WIDTH: f32 = 1500.0;
+const INITIAL_HEIGHT: f32 = 725.0;
+
+fn initial_window_width() -> f32 {
+    (f64::from(INITIAL_WIDTH) / fit_scale(f64::from(INITIAL_WIDTH), f64::from(INITIAL_HEIGHT))) as f32
+}
+
+fn fit_scale(width: f64, height: f64) -> f64 {
+    (width / DESIGN_WIDTH).min(height / DESIGN_HEIGHT)
+}
+
+#[cfg(target_os = "linux")]
+use computharp_input_linux::EvdevInput as PlatformInput;
+#[cfg(target_os = "windows")]
+use computharp_input_windows::WindowsRawInput as PlatformInput;
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+compile_error!("Computharp currently supports keyboard input only on Linux and Windows");
+
+struct ComputharpApp {
+    instrument: Option<Instrument>,
+    input: Option<PlatformInput>,
+    error: Option<String>,
+    gui: IcedAdapter,
+    midi_input: Option<MidirInput>,
+    pfp: PfpControls,
+    pfp_mappings: [PfpConfig; 3],
+    clock: Instant,
+    last_input_check: Duration,
+    input_since: Duration,
+    focused: bool,
+    escape_down: bool,
+    ui_scale: f64,
+    window_width: f32,
+    touchpad_attempted: bool,
+    touchpad_controls: TouchpadControls,
+    settings_path: Option<std::path::PathBuf>,
+    mappings_dir: Option<std::path::PathBuf>,
+    #[cfg(target_os = "linux")]
+    touchpad: Option<computharp_input_linux::TouchpadInput>,
+}
+
+#[derive(Debug, Clone)]
+enum Message {
+    Gui(GuiMessage),
+    PollInput,
+    Focused(bool),
+    EscapePressed,
+    EscapeReleased,
+    ConsoleText(EditKey),
+    WindowResizeRequested(iced::window::Id),
+    WindowResized(iced::Size),
+}
+
+fn console_text_character(text: &str, location: iced::keyboard::Location) -> Option<char> {
+    if location == iced::keyboard::Location::Numpad && text == "*" { return None; }
+    text.chars().next().filter(|character| !character.is_control())
+}
+
+impl ComputharpApp {
+    fn new() -> Self {
+        let clock = Instant::now();
+        let result = (|| -> Result<_, String> {
+            let mut midi = MidirPort::new().map_err(|error| format!("MIDI: {error}"))?;
+            if midi.port_count() == 0 {
+                return Err("No MIDI output found. Connect a MIDI output and restart Computharp.".into());
+            }
+            if !midi.set_output_device(0) {
+                return Err("Could not connect to the first MIDI output; see the terminal for details.".into());
+            }
+            let input = PlatformInput::new().map_err(|error| format!("Keyboard input: {error}"))?;
+            Ok((Instrument::new(Box::new(OutputGuard::new(Box::new(midi)))), input))
+        })();
+
+        let mut app = match result {
+            Ok((instrument, input)) => Self {
+                instrument: Some(instrument),
+                input: Some(input),
+                error: None,
+                gui: IcedAdapter::new(),
+                midi_input: None,
+                pfp: PfpControls::default(), pfp_mappings: [PfpConfig::default(); 3],
+                clock,
+                last_input_check: Duration::ZERO,
+                input_since: Duration::ZERO,
+                focused: false,
+                escape_down: false,
+                ui_scale: fit_scale(f64::from(INITIAL_WIDTH), f64::from(INITIAL_HEIGHT)),
+                window_width: initial_window_width(),
+                touchpad_attempted: false,
+                touchpad_controls: TouchpadControls::default(),
+                settings_path: None,
+                mappings_dir: None,
+                #[cfg(target_os = "linux")]
+                touchpad: None,
+            },
+            Err(error) => {
+                eprintln!("{error}");
+                Self {
+                    instrument: None,
+                    input: None,
+                    error: Some(error),
+                    gui: IcedAdapter::new(),
+                    midi_input: None,
+                    pfp: PfpControls::default(), pfp_mappings: [PfpConfig::default(); 3],
+                    clock,
+                    last_input_check: Duration::ZERO,
+                    input_since: Duration::ZERO,
+                    focused: false,
+                    escape_down: false,
+                    ui_scale: fit_scale(f64::from(INITIAL_WIDTH), f64::from(INITIAL_HEIGHT)),
+                    window_width: initial_window_width(),
+                    touchpad_attempted: false,
+                    touchpad_controls: TouchpadControls::default(),
+                    settings_path: None,
+                    mappings_dir: None,
+                    #[cfg(target_os = "linux")]
+                    touchpad: None,
+                }
+            }
+        };
+        app.load_settings();
+        if app.instrument.is_some() {
+            app.refresh_inputs();
+            #[cfg(target_os = "linux")]
+            app.connect_input(MidiInputSelection::Virtual);
+        }
+        app
+    }
+
+    fn settings_error(&mut self, error: String) {
+        eprintln!("{error}");
+        self.touchpad_controls.settings_error = Some(error);
+    }
+
+    fn load_settings(&mut self) {
+        let path = match settings::path() {
+            Ok(path) => path,
+            Err(error) => {
+                self.settings_error(error);
+                return;
+            }
+        };
+        self.restore_settings(path);
+    }
+
+    fn restore_settings(&mut self, path: std::path::PathBuf) {
+        let loaded = settings::load(&path);
+        self.mappings_dir = mappings::directory(&path);
+        self.settings_path = Some(path);
+        match loaded {
+            Ok(Some(settings)) => {
+                if let Err(error) = self.apply_settings(settings) {
+                    self.settings_error(error);
+                }
+            }
+            Ok(None) => {}
+            Err(error) => self.settings_error(error),
+        }
+    }
+
+    /// Applies a complete settings snapshot to the instrument and the controls.
+    fn apply_settings(&mut self, settings: settings::Settings) -> Result<(), String> {
+        if let Some(instrument) = &mut self.instrument {
+            instrument.set_guitar_voicing(settings.guitar_voicing);
+            instrument.set_keyboard_display(settings.keyboard_display);
+            instrument.set_keyboard_devices(
+                settings.primary_keyboard_device.clone(),
+                settings.secondary_keyboard_device.clone(),
+            );
+            instrument.set_scale_selection(settings.scale_root, settings.scale_mode);
+            instrument.set_rules(settings.h_rule, settings.v_rule)?;
+            instrument.configure_touchpad(settings.touchpad)?;
+            instrument.set_expression_rate(settings.expression_hz)?;
+            for ((mode, source), mapping) in Mode::MAPPING_SLOTS.into_iter().zip(settings.output_mappings) {
+                instrument.configure_source_output_mapping(mode, source, mapping)?;
+            }
+            for source in ControlSource::ALL {
+                instrument.set_axis_inversion(source, settings.axis_inversions[source.index()]);
+            }
+        }
+        self.touchpad_controls.sensitivity = settings.touchpad.sensitivity as f32;
+        self.touchpad_controls.smoothing_ms = settings.touchpad.smoothing_ms;
+        self.touchpad_controls.border_deadzone_percent = settings.touchpad.border_deadzone_percent;
+        self.touchpad_controls.expression_hz = settings.expression_hz;
+        self.pfp_mappings = settings.pfp_mappings;
+        self.load_mode_mapping();
+        Ok(())
+    }
+
+    fn current_settings(&self) -> Option<settings::Settings> {
+        let instrument = self.instrument.as_ref()?;
+        let (scale_root, scale_mode) = instrument.scale_selection();
+        Some(settings::Settings {
+            guitar_voicing: instrument.guitar_voicing(),
+            keyboard_display: instrument.keyboard_display(),
+            scale_root,
+            scale_mode,
+            h_rule: instrument.h_rule,
+            v_rule: instrument.v_rule,
+            primary_keyboard_device: instrument.primary_keyboard.raw_device_name.clone(),
+            secondary_keyboard_device: instrument.secondary_keyboard.raw_device_name.clone(),
+            touchpad: instrument.touchpad_settings(),
+            expression_hz: self.touchpad_controls.expression_hz,
+            pfp_mappings: self.pfp_mappings,
+            output_mappings: instrument.output_mappings(),
+            axis_inversions: ControlSource::ALL.map(|source| instrument.axis_inversion(source)),
+        })
+    }
+
+    /// Runs one Mappings-screen action and reports the outcome in the terminal.
+    fn mapping_event(&mut self, event: ConsoleEvent) {
+        let Some(directory) = self.mappings_dir.clone() else {
+            if let Some(instrument) = &mut self.instrument {
+                instrument.set_console_message(Some("The mappings folder is unavailable".into()));
+            }
+            return;
+        };
+        let outcome: Result<(Option<String>, Option<String>), String> = match event {
+            ConsoleEvent::MappingSave(name) => self.current_settings()
+                .ok_or_else(|| "No instrument".to_string())
+                .and_then(|settings| mappings::save(&directory, &name, &settings))
+                .map(|()| (Some(format!("Saved '{}'", name.trim())), Some(name.trim().to_string()))),
+            ConsoleEvent::MappingLoad(name) => mappings::load(&directory, &name)
+                .and_then(|mut settings| {
+                    let current = self.current_settings().ok_or_else(|| "No instrument".to_string())?;
+                    settings.keyboard_display = current.keyboard_display;
+                    settings.scale_root = current.scale_root;
+                    settings.scale_mode = current.scale_mode;
+                    settings.h_rule = current.h_rule;
+                    settings.v_rule = current.v_rule;
+                    settings.primary_keyboard_device = current.primary_keyboard_device;
+                    settings.secondary_keyboard_device = current.secondary_keyboard_device;
+                    self.apply_settings(settings)
+                })
+                .map(|()| {
+                    self.save_settings();
+                    (Some(format!("Loaded '{name}'")), Some(name))
+                }),
+            ConsoleEvent::MappingDelete(name) => mappings::delete(&directory, &name)
+                .map(|()| (Some(format!("Deleted '{name}'")), None)),
+            ConsoleEvent::MappingRename { from, to } => mappings::rename(&directory, &from, &to)
+                .map(|name| (Some(format!("Renamed to '{name}'")), Some(name))),
+            ConsoleEvent::MappingDuplicate { from, to } => mappings::duplicate(&directory, &from, &to)
+                .map(|name| (Some(format!("Created '{name}'")), Some(name))),
+            ConsoleEvent::MappingImportFile(path) => mappings::import_file(&directory, std::path::Path::new(&path))
+                .map(|name| (Some(format!("Imported '{name}'")), Some(name))),
+            ConsoleEvent::MappingExportFile { name, path } => {
+                mappings::export_file(&directory, &name, std::path::Path::new(&path))
+                    .map(|()| (Some(format!("Exported '{name}' to {path}")), Some(name)))
+            }
+            _ => Ok((None, None)),
+        };
+        let (message, selected) = match outcome {
+            Ok(result) => result,
+            Err(error) => (Some(error), None),
+        };
+        let names = mappings::list(&directory);
+        let Some(instrument) = &mut self.instrument else { return };
+        match names {
+            Ok(names) => instrument.set_console_mappings(names, selected.as_deref()),
+            Err(error) => instrument.set_console_message(Some(error)),
+        }
+        if message.is_some() {
+            instrument.set_console_message(message);
+        }
+    }
+
+    fn save_settings(&mut self) {
+        let Some(path) = &self.settings_path else {
+            self.settings_error("Cannot save Computharp settings: configuration path is unavailable".into());
+            return;
+        };
+        let Some(settings) = self.current_settings() else { return };
+        match settings::save(path, settings) {
+            Ok(()) => self.touchpad_controls.settings_error = None,
+            Err(error) => self.settings_error(error),
+        }
+    }
+
+    fn input_error(&mut self, error: String) {
+        eprintln!("{error}");
+        self.pfp.error = Some(error);
+    }
+
+    fn touchpad_error(&mut self, error: String) {
+        eprintln!("{error}");
+        self.touchpad_controls.status = error;
+        self.touchpad_controls.position = None;
+        self.touchpad_controls.contacts.clear();
+        #[cfg(target_os = "linux")]
+        { self.touchpad = None; }
+        if let Some(instrument) = &mut self.instrument {
+            if instrument.bow_mode.is_touch_gated() {
+                instrument.reset_touchpad_touch();
+            }
+        }
+    }
+
+    fn sync_touchpad(&mut self) {
+        let selected = self.instrument.as_ref()
+            .is_some_and(|instrument| instrument.bow_mode.is_touch_gated());
+        if !selected {
+            self.touchpad_controls.paused = false;
+        }
+        let terminal = self.instrument.as_ref().is_some_and(|instrument| instrument.console_active());
+        if !selected || !self.focused || self.touchpad_controls.paused || terminal {
+            #[cfg(target_os = "linux")]
+            { self.touchpad = None; }
+            if selected && self.touchpad_attempted {
+                if let Some(instrument) = &mut self.instrument {
+                    instrument.reset_touchpad_touch();
+                }
+            }
+            self.touchpad_attempted = false;
+            self.touchpad_controls.position = None;
+            self.touchpad_controls.contacts.clear();
+            self.touchpad_controls.status = if !selected {
+                "Inactive"
+            } else if terminal {
+                "Terminal - capture released"
+            } else if self.touchpad_controls.paused {
+                "Paused - adjust sliders, then Resume capture"
+            } else {
+                "Paused (window unfocused)"
+            }.into();
+            return;
+        }
+        if self.touchpad_attempted {
+            return;
+        }
+        self.touchpad_attempted = true;
+        #[cfg(target_os = "linux")]
+        match computharp_input_linux::TouchpadInput::capture(self.clock) {
+            Ok(input) => {
+                self.touchpad_controls.status = format!("Captured {}", input.name);
+                self.touchpad = Some(input);
+            }
+            Err(error) => self.touchpad_error(error),
+        }
+        #[cfg(not(target_os = "linux"))]
+        self.touchpad_error("Raw touchpad modes are currently available only on Linux".into());
+    }
+
+    fn pause_touchpad(&mut self) {
+        if let Some(instrument) = &mut self.instrument {
+            if instrument.bow_mode.is_touch_gated() {
+                self.touchpad_controls.paused = true;
+                instrument.reset_touchpad_touch();
+            }
+        }
+    }
+
+    fn resume_touchpad(&mut self) {
+        if self.touchpad_controls.paused {
+            self.touchpad_controls.paused = false;
+            self.touchpad_attempted = false;
+        }
+    }
+
+    fn escape_pressed(&mut self) {
+        if !self.focused || self.escape_down {
+            return;
+        }
+        self.escape_down = true;
+        if let Some(instrument) = &mut self.instrument {
+            if instrument.console_editing() {
+                instrument.console_edit_key(EditKey::Cancel);
+            } else {
+                instrument.toggle_console();
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn poll_touchpad(&mut self) {
+        let Some(input) = &mut self.touchpad else { return };
+        match input.poll() {
+            Ok(frames) => {
+                for frame in frames {
+                    self.touchpad_controls.position = frame.position;
+                    self.touchpad_controls.contacts = frame.contacts.clone();
+                    if let Some(instrument) = &mut self.instrument {
+                        if let Err(error) = instrument.process_touchpad(frame) {
+                            self.touchpad_error(error);
+                            break;
+                        }
+                    }
+                }
+            }
+            Err(error) => self.touchpad_error(error),
+        }
+    }
+
+    fn disconnect_input(&mut self) {
+        self.midi_input = None;
+        self.pfp.selected_port = None;
+        if let Some(instrument) = &mut self.instrument {
+            instrument.reset_pfp_input();
+        }
+    }
+
+    fn refresh_inputs(&mut self) {
+        match MidirInput::port_names() {
+            Ok(names) => {
+                let mut ports = Vec::new();
+                #[cfg(target_os = "linux")]
+                ports.push(MidiInputSelection::Virtual);
+                ports.extend(names.into_iter().map(MidiInputSelection::Port));
+                if self.pfp.selected_port.as_ref().is_some_and(|name| !ports.contains(name)) {
+                    self.disconnect_input();
+                    self.input_error("PMP MIDI input disappeared; reconnect it and select it again".into());
+                }
+                self.pfp.ports = ports;
+            }
+            Err(error) => {
+                self.disconnect_input();
+                self.input_error(format!("Could not list MIDI inputs: {error}"));
+            }
+        }
+    }
+
+    fn mapping_slot(mode: Mode) -> Option<usize> {
+        match mode {
+            Mode::Bow => Some(0),
+            Mode::Pad => Some(1),
+            Mode::Guitar => Some(2),
+            _ => None,
+        }
+    }
+
+    /// Loads the mapping stored for the current play mode into the instrument and the editor fields.
+    fn load_mode_mapping(&mut self) {
+        self.pfp.learning = None;
+        let Some(instrument) = &mut self.instrument else { return };
+        self.touchpad_controls.output = OutputControls::from_mapping(instrument.output_mapping(instrument.bow_mode));
+        let Some(slot) = Self::mapping_slot(instrument.bow_mode) else { return };
+        let config = self.pfp_mappings[slot];
+        match instrument.configure_pfp(config) {
+            Ok(()) => {
+                self.pfp.channel = config.channel.to_string();
+                self.pfp.x_cc = config.x_cc.to_string();
+                self.pfp.y_cc = config.y_cc.to_string();
+                self.input_since = self.clock.elapsed();
+                self.pfp.error = None;
+            }
+            Err(error) => self.input_error(error),
+        }
+    }
+
+    fn sync_console_ports(&mut self) {
+        if !self.instrument.as_ref().is_some_and(|instrument| instrument.console_active()) {
+            return;
+        }
+        let names = self.pfp.ports.iter().map(ToString::to_string).collect();
+        let selected = self.pfp.selected_port.as_ref()
+            .and_then(|port| self.pfp.ports.iter().position(|candidate| candidate == port));
+        if let Some(instrument) = &mut self.instrument {
+            instrument.set_console_ports(names, selected);
+        }
+    }
+
+    fn apply_console_events(&mut self) -> bool {
+        let Some(instrument) = &mut self.instrument else { return false };
+        let events = instrument.take_console_events();
+        if events.is_empty() {
+            return false;
+        }
+        let mut save = false;
+        let mut reset = false;
+        for event in events {
+            match event {
+                ConsoleEvent::OutputMappingChanged => {
+                    if let Some(instrument) = &self.instrument {
+                        self.touchpad_controls.output =
+                            OutputControls::from_mapping(instrument.output_mapping(instrument.bow_mode));
+                    }
+                    save = true;
+                }
+                ConsoleEvent::OutputSourceChanged => {
+                    if let Some(instrument) = &self.instrument {
+                        self.touchpad_controls.output =
+                            OutputControls::from_mapping(instrument.output_mapping(instrument.bow_mode));
+                    }
+                }
+                ConsoleEvent::ExpressionRateChanged(hz) => {
+                    self.touchpad_controls.expression_hz = hz;
+                    save = true;
+                }
+                ConsoleEvent::SettingsChanged => {
+                    if let Some(instrument) = &self.instrument {
+                        let settings = instrument.touchpad_settings();
+                        self.touchpad_controls.sensitivity = settings.sensitivity as f32;
+                        self.touchpad_controls.smoothing_ms = settings.smoothing_ms;
+                        self.touchpad_controls.border_deadzone_percent = settings.border_deadzone_percent;
+                        self.pfp.vibrato = instrument.pfp_vibrato();
+                    }
+                    save = true;
+                }
+                ConsoleEvent::InputRequested(Some(index)) => {
+                    if let Some(port) = self.pfp.ports.get(index).cloned() {
+                        self.connect_input(port);
+                    }
+                }
+                ConsoleEvent::InputRequested(None) => self.disconnect_input(),
+                ConsoleEvent::RefreshInputs => self.refresh_inputs(),
+                ConsoleEvent::InputConfigRequested(config) => {
+                    self.pfp.channel = config.channel.to_string();
+                    self.pfp.x_cc = config.x_cc.to_string();
+                    self.pfp.y_cc = config.y_cc.to_string();
+                    self.apply_mapping();
+                }
+                event @ (ConsoleEvent::MappingsOpened | ConsoleEvent::MappingLoad(_)
+                    | ConsoleEvent::MappingSave(_) | ConsoleEvent::MappingDelete(_)
+                    | ConsoleEvent::MappingRename { .. } | ConsoleEvent::MappingDuplicate { .. }
+                    | ConsoleEvent::MappingImportFile(_) | ConsoleEvent::MappingExportFile { .. }) => {
+                    self.mapping_event(event);
+                }
+                ConsoleEvent::LearnRequested(axis) => {
+                    let target = match axis {
+                        ConsoleLearnAxis::X => LearnTarget::X,
+                        ConsoleLearnAxis::Y => LearnTarget::Y,
+                    };
+                    let allowed = self.instrument.as_ref()
+                        .is_some_and(|instrument| Self::mapping_slot(instrument.bow_mode).is_some());
+                    self.pfp.learning = (allowed && self.pfp.learning != Some(target)).then_some(target);
+                }
+                ConsoleEvent::ResetSettings => reset = true,
+            }
+        }
+        if reset {
+            if let Err(error) = self.apply_settings(settings::Settings::default()) {
+                self.settings_error(error);
+            } else {
+                let pfp_error = self.instrument.as_mut()
+                    .and_then(|instrument| instrument.configure_pfp(PfpConfig::default()).err());
+                if let Some(error) = pfp_error {
+                    self.settings_error(error);
+                    return false;
+                }
+                if let Some(instrument) = &mut self.instrument {
+                    instrument.set_bow_mode(Mode::Off);
+                    instrument.set_console_message(Some("Settings reset; saved mapping presets were kept.".into()));
+                    self.pfp.vibrato = instrument.pfp_vibrato();
+                }
+                self.load_mode_mapping();
+                let config = PfpConfig::default();
+                self.pfp.channel = config.channel.to_string();
+                self.pfp.x_cc = config.x_cc.to_string();
+                self.pfp.y_cc = config.y_cc.to_string();
+                self.pfp.learning = None;
+                self.pfp.error = None;
+                self.touchpad_controls.paused = false;
+                self.touchpad_attempted = false;
+                #[cfg(target_os = "linux")]
+                { self.touchpad = None; }
+                save = true;
+            }
+        }
+        if save {
+            self.save_settings();
+        }
+        self.sync_console_ports();
+        save
+    }
+
+    fn reset_mapping(&mut self) {
+        let Some(slot) = self.instrument.as_ref().and_then(|i| Self::mapping_slot(i.bow_mode)) else {
+            return;
+        };
+        self.pfp_mappings[slot] = PfpConfig::default();
+        self.load_mode_mapping();
+        self.save_settings();
+    }
+
+    fn apply_output_mapping(&mut self, reset: bool) {
+        let mapping = if reset { Ok(Default::default()) } else { self.touchpad_controls.output.mapping() };
+        match mapping {
+            Ok(mapping) => {
+                let Some(instrument) = &mut self.instrument else { return };
+                if let Err(error) = instrument.configure_output_mapping(instrument.bow_mode, mapping) {
+                    self.settings_error(error);
+                    return;
+                }
+                self.touchpad_controls.output = OutputControls::from_mapping(mapping);
+                self.save_settings();
+            }
+            Err(error) => self.settings_error(error),
+        }
+    }
+
+    /// Returns true when the message was consumed by MIDI learn.
+    fn learn_message(&mut self, message: &[u8]) -> bool {
+        let Some(target) = self.pfp.learning else { return false };
+        let &[status, cc, value] = message else { return false };
+        if status & 0xF0 != 0xB0 || cc > 127 || value > 127 {
+            return false;
+        }
+        let Some(slot) = self.instrument.as_ref().and_then(|i| Self::mapping_slot(i.bow_mode)) else {
+            return false;
+        };
+        let mut config = self.pfp_mappings[slot];
+        config.channel = (status & 0x0F) + 1;
+        match target {
+            LearnTarget::X => config.x_cc = cc,
+            LearnTarget::Y => config.y_cc = cc,
+        }
+        self.pfp.learning = None;
+        if config.x_cc == config.y_cc {
+            self.input_error("X and Y must use different CCs; move another control".into());
+            return true;
+        }
+        self.pfp_mappings[slot] = config;
+        self.load_mode_mapping();
+        self.save_settings();
+        true
+    }
+
+    fn apply_mapping(&mut self) {
+        let config = (|| {
+            let parse = |text: &str, name: &str| text.parse::<u8>()
+                .map_err(|_| format!("PMP {name} must be a whole number in range"));
+            let config = computharp_core::pfp::PfpConfig {
+                channel: parse(&self.pfp.channel, "channel (1-16)")?,
+                x_cc: parse(&self.pfp.x_cc, "X CC (0-127)")?,
+                y_cc: parse(&self.pfp.y_cc, "Y CC (0-127)")?,
+            };
+            config.validate()?;
+            Ok::<_, String>(config)
+        })();
+        match config {
+            Ok(config) => {
+                if let Some(instrument) = &mut self.instrument {
+                    if let Err(error) = instrument.configure_pfp(config) {
+                        self.input_error(error);
+                        return;
+                    }
+                }
+                if let Some(slot) = self.instrument.as_ref().and_then(|i| Self::mapping_slot(i.bow_mode)) {
+                    self.pfp_mappings[slot] = config;
+                }
+                // Ignore older queued events without destroying the routed virtual port.
+                self.input_since = self.clock.elapsed();
+                self.pfp.error = None;
+                self.pfp.learning = None;
+                self.save_settings();
+            }
+            Err(error) => self.input_error(error),
+        }
+    }
+
+    fn connect_input(&mut self, selection: MidiInputSelection) {
+        if self.midi_input.is_some() && self.pfp.selected_port.as_ref() == Some(&selection) {
+            return;
+        }
+        self.disconnect_input();
+        let connection = match &selection {
+            #[cfg(target_os = "linux")]
+            MidiInputSelection::Virtual => MidirInput::create_virtual(self.clock),
+            MidiInputSelection::Port(name) => MidirInput::connect(name, self.clock),
+        };
+        match connection {
+            Ok(input) => {
+                self.midi_input = Some(input);
+                self.pfp.selected_port = Some(selection);
+                self.input_since = self.clock.elapsed();
+                self.pfp.error = None;
+                if let Some(instrument) = &mut self.instrument {
+                    instrument.pfp.error = None;
+                }
+            }
+            Err(error) => self.input_error(format!("Could not connect PMP input: {error}")),
+        }
+    }
+}
+
+fn process_input(instrument: &mut Instrument, input: &mut impl KeyboardSource) -> bool {
+    let before = (
+        instrument.primary_keyboard.raw_device_name.clone(),
+        instrument.secondary_keyboard.raw_device_name.clone(),
+        instrument.scale_selection(),
+        (instrument.h_rule, instrument.v_rule),
+    );
+    for event in input.poll_events() {
+        instrument.process_key_event(&event.device_name, event.key_code, event.state);
+    }
+    before != (
+        instrument.primary_keyboard.raw_device_name.clone(),
+        instrument.secondary_keyboard.raw_device_name.clone(),
+        instrument.scale_selection(),
+        (instrument.h_rule, instrument.v_rule),
+    )
+}
+
+fn stop_notes(instrument: &mut Instrument) {
+    for note in &instrument.notes_on {
+        instrument.midi_port.note_off(note.pitch_value() as u8);
+    }
+    for note in &instrument.drone_notes {
+        if !instrument.notes_on.contains(note) {
+            instrument.midi_port.note_off(note.pitch_value() as u8);
+        }
+    }
+}
+
+impl Drop for ComputharpApp {
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        { self.touchpad = None; }
+        if let Some(instrument) = &mut self.instrument {
+            instrument.reset_pfp_touch();
+            stop_notes(instrument);
+        }
+    }
+}
+
+fn update(state: &mut ComputharpApp, message: Message) -> Task<Message> {
+    match message {
+        Message::WindowResizeRequested(id) => {
+            return iced::window::get_size(id).map(Message::WindowResized);
+        }
+        Message::WindowResized(size) => {
+            if size.width.is_finite() && size.height.is_finite() && size.width > 0.0 && size.height > 0.0 {
+                state.ui_scale = fit_scale(f64::from(size.width), f64::from(size.height));
+                state.window_width = (f64::from(size.width) / state.ui_scale) as f32;
+            }
+        }
+        Message::Gui(GuiMessage::GuitarVoicingSelected(voicing)) => {
+            if let Some(instrument) = &mut state.instrument {
+                instrument.set_guitar_voicing(voicing);
+                state.save_settings();
+            }
+        }
+        Message::Focused(focused) => {
+            state.focused = focused;
+            if !focused {
+                state.escape_down = false;
+            }
+        }
+        Message::EscapePressed => state.escape_pressed(),
+        Message::ConsoleText(key) => {
+            if let Some(instrument) = &mut state.instrument {
+                instrument.console_edit_key(key);
+            }
+            state.apply_console_events();
+        }
+        Message::EscapeReleased => state.escape_down = false,
+        Message::Gui(GuiMessage::PauseTouchpad) => state.pause_touchpad(),
+        Message::Gui(GuiMessage::ResumeTouchpad) => state.resume_touchpad(),
+        Message::Gui(GuiMessage::LayoutSelected(layout)) => {
+            if let Some(instrument) = &mut state.instrument {
+                if let Err(error) = instrument.set_layout_preset(layout) {
+                    instrument.set_console_message(Some(error));
+                } else {
+                    state.save_settings();
+                }
+            }
+        }
+        Message::Gui(GuiMessage::ModeSelected(mode)) => {
+            if mode.is_touch_gated() {
+                #[cfg(target_os = "linux")]
+                { state.touchpad = None; }
+                state.touchpad_attempted = false;
+                if let Some(instrument) = &mut state.instrument {
+                    if instrument.bow_mode.is_touch_gated() {
+                        instrument.reset_pfp_touch();
+                    }
+                }
+            }
+            if let Some(instrument) = &mut state.instrument {
+                instrument.set_bow_mode(mode);
+            }
+            state.load_mode_mapping();
+        }
+        Message::Gui(GuiMessage::LearnStart(target)) => state.pfp.learning = Some(target),
+        Message::Gui(GuiMessage::LearnCancel) => state.pfp.learning = None,
+        Message::Gui(GuiMessage::RefreshInputs) => state.refresh_inputs(),
+        Message::Gui(GuiMessage::InputSelected(name)) => state.connect_input(name),
+        Message::Gui(GuiMessage::DisconnectInput) => state.disconnect_input(),
+        Message::Gui(GuiMessage::ChannelChanged(value)) => state.pfp.channel = value,
+        Message::Gui(GuiMessage::XccChanged(value)) => state.pfp.x_cc = value,
+        Message::Gui(GuiMessage::YccChanged(value)) => state.pfp.y_cc = value,
+        Message::Gui(GuiMessage::ApplyMapping) => state.apply_mapping(),
+        Message::Gui(GuiMessage::ResetMapping) => state.reset_mapping(),
+        Message::Gui(GuiMessage::ExpressionOutputSelected(kind)) => state.touchpad_controls.output.expression_kind = kind,
+        Message::Gui(GuiMessage::ModulationOutputSelected(kind)) => state.touchpad_controls.output.modulation_kind = kind,
+        Message::Gui(GuiMessage::MultitouchDistanceOutputSelected(kind)) => state.touchpad_controls.output.multitouch_distance_kind = kind,
+        Message::Gui(GuiMessage::MultitouchAreaOutputSelected(kind)) => state.touchpad_controls.output.multitouch_area_kind = kind,
+        Message::Gui(GuiMessage::ApplyOutputMapping) => state.apply_output_mapping(false),
+        Message::Gui(GuiMessage::ResetOutputMapping) => state.apply_output_mapping(true),
+        Message::Gui(GuiMessage::VibratoChanged(enabled)) => {
+            state.pfp.vibrato = enabled;
+            if let Some(instrument) = &mut state.instrument {
+                instrument.set_pfp_vibrato(enabled);
+            }
+        }
+        Message::Gui(GuiMessage::TouchpadSensitivityChanged(sensitivity)) => {
+            if let Some(instrument) = &mut state.instrument {
+                match instrument.set_touchpad_sensitivity(f64::from(sensitivity)) {
+                    Ok(()) => state.touchpad_controls.sensitivity = sensitivity,
+                    Err(error) => {
+                        state.settings_error(error);
+                        return Task::none();
+                    }
+                }
+                state.save_settings();
+            }
+        }
+        Message::Gui(GuiMessage::TouchpadSmoothingChanged(milliseconds)) => {
+            if let Some(instrument) = &mut state.instrument {
+                match instrument.set_touchpad_smoothing(milliseconds) {
+                    Ok(()) => state.touchpad_controls.smoothing_ms = milliseconds,
+                    Err(error) => {
+                        state.settings_error(error);
+                        return Task::none();
+                    }
+                }
+                state.save_settings();
+            }
+        }
+        Message::Gui(GuiMessage::TouchpadBorderDeadzoneChanged(percent)) => {
+            if let Some(instrument) = &mut state.instrument {
+                match instrument.set_touchpad_border_deadzone(percent) {
+                    Ok(()) => state.touchpad_controls.border_deadzone_percent = percent,
+                    Err(error) => {
+                        state.settings_error(error);
+                        return Task::none();
+                    }
+                }
+                state.save_settings();
+            }
+        }
+        Message::Gui(GuiMessage::ExpressionRateChanged(hz)) => {
+            if let Some(instrument) = &mut state.instrument {
+                match instrument.set_expression_rate(hz) {
+                    Ok(()) => {
+                        state.touchpad_controls.expression_hz = hz;
+                        state.save_settings();
+                    }
+                    Err(error) => state.settings_error(error),
+                }
+            }
+        }
+        Message::PollInput => {
+            if let Some(input) = &mut state.midi_input {
+                match input.poll_events() {
+                    Ok(events) => {
+                        for event in events {
+                            if event.at < state.input_since {
+                                continue;
+                            }
+                            if let Some(instrument) = &mut state.instrument {
+                                instrument.process_pfp_midi(event.message(), event.at);
+                            }
+                            state.learn_message(event.message());
+                        }
+                    }
+                    Err(error) => {
+                        state.disconnect_input();
+                        state.input_error(error);
+                    }
+                }
+            }
+            let mut persisted_state_changed = false;
+            let mut console_saved_settings = false;
+            if let (Some(instrument), Some(input)) = (&mut state.instrument, &mut state.input) {
+                let previous_mode = instrument.bow_mode;
+                persisted_state_changed = process_input(instrument, input);
+                let mode_changed = previous_mode != instrument.bow_mode;
+                if mode_changed && instrument.bow_mode.is_touch_gated() {
+                    #[cfg(target_os = "linux")]
+                    { state.touchpad = None; }
+                    state.touchpad_attempted = false;
+                }
+                if mode_changed {
+                    state.load_mode_mapping();
+                }
+                console_saved_settings = state.apply_console_events();
+                state.sync_console_ports();
+            }
+            if persisted_state_changed && !console_saved_settings {
+                state.save_settings();
+            }
+            state.sync_touchpad();
+            #[cfg(target_os = "linux")]
+            state.poll_touchpad();
+            if let Some(instrument) = &mut state.instrument {
+                instrument.tick_pfp(state.clock.elapsed());
+                instrument.midi_port.flush_expression();
+            }
+            let now = state.clock.elapsed();
+            if now.saturating_sub(state.last_input_check) >= Duration::from_secs(1) {
+                state.last_input_check = now;
+                if state.midi_input.is_some() {
+                    state.refresh_inputs();
+                }
+            }
+        }
+    }
+    state.sync_touchpad();
+    Task::none()
+}
+
+fn view(state: &ComputharpApp) -> Element<'_, Message> {
+    if let Some(instrument) = &state.instrument {
+        let vm = instrument.view_model();
+        let controls = PfpControls {
+            error: state.pfp.error.clone().or_else(|| instrument.pfp.error.clone()),
+            receiving: vm.pfp_input.is_receiving(state.clock.elapsed()),
+            ..state.pfp.clone()
+        };
+        state.gui.render(&vm, &controls, &state.touchpad_controls, state.window_width).map(Message::Gui)
+    } else {
+        text(state.error.as_deref().unwrap_or("Initializing...")).into()
+    }
+}
+
+fn subscription(state: &ComputharpApp) -> Subscription<Message> {
+    let poll = if state.input.is_some() {
+        iced::time::every(Duration::from_millis(10)).map(|_| Message::PollInput)
+    } else {
+        Subscription::none()
+    };
+    Subscription::batch([poll, iced::window::resize_events()
+        .map(|(id, _)| Message::WindowResizeRequested(id)),
+        iced::event::listen_with(|event, _, _| match event {
+        iced::Event::Window(iced::window::Event::Focused) => Some(Message::Focused(true)),
+        iced::Event::Window(iced::window::Event::Unfocused) => Some(Message::Focused(false)),
+        iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+            key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape), ..
+        }) => Some(Message::EscapePressed),
+        iced::Event::Keyboard(iced::keyboard::Event::KeyReleased {
+            key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape), ..
+        }) => Some(Message::EscapeReleased),
+        iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+            key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Backspace), ..
+        }) => Some(Message::ConsoleText(EditKey::Backspace)),
+        iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+            key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Enter), ..
+        }) => Some(Message::ConsoleText(EditKey::Enter)),
+        iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { text: Some(text), location, .. }) =>
+            console_text_character(&text, location).map(|c| Message::ConsoleText(EditKey::Char(c))),
+        _ => None,
+    })])
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let icon = iced::window::icon::from_file_data(
+        include_bytes!("../ComputharpLogo.png"), None,
+    )?;
+    iced::application("Computharp", update, view)
+        .subscription(subscription)
+        .font(computharp_gui_iced::terminal::FONT_REGULAR_BYTES)
+        .font(computharp_gui_iced::terminal::FONT_BOLD_BYTES)
+        .default_font(computharp_gui_iced::terminal::MONO)
+        .scale_factor(|state: &ComputharpApp| state.ui_scale)
+        .window(iced::window::Settings {
+            size: iced::Size::new(INITIAL_WIDTH, INITIAL_HEIGHT),
+            icon: Some(icon),
+            #[cfg(target_os = "linux")]
+            platform_specific: iced::window::settings::PlatformSpecific {
+                application_id: "computharp".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .run_with(|| (ComputharpApp::new(), Task::none()))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn panic_key_does_not_insert_an_asterisk_into_a_text_prompt() {
+        use iced::keyboard::Location;
+        assert_eq!(console_text_character("*", Location::Numpad), None);
+        assert_eq!(console_text_character("*", Location::Standard), Some('*'));
+        assert_eq!(console_text_character("1", Location::Numpad), Some('1'));
+    }
+
+    use computharp_core::input::RawKeyEvent;
+    use computharp_core::keyboard::KeyPressState;
+    use std::sync::{Arc, Mutex};
+
+    struct FakeInput(Vec<RawKeyEvent>);
+
+    impl KeyboardSource for FakeInput {
+        fn poll_events(&mut self) -> Vec<RawKeyEvent> {
+            std::mem::take(&mut self.0)
+        }
+    }
+
+    struct FakeMidi {
+        messages: Arc<Mutex<Vec<(u8, u8)>>>,
+        switches: Arc<Mutex<Vec<usize>>>,
+    }
+
+    impl MidiPort for FakeMidi {
+        fn note_on(&mut self, note: u8, velocity: u8) {
+            self.messages.lock().unwrap().push((note, velocity));
+        }
+        fn note_off(&mut self, note: u8) {
+            self.messages.lock().unwrap().push((note, 0));
+        }
+        fn set_pressure(&mut self, _: u8) {}
+        fn set_modulation(&mut self, _: u8) {}
+        fn set_pitch_bend(&mut self, _: i16) {}
+        fn set_pitch_no_bend(&mut self) {}
+        fn send_message(&mut self, _: u8, _: u8, _: u8) {}
+        fn set_expression(&mut self, _: u8) {}
+        fn get_interfaces(&self) -> Vec<String> { vec!["first".into(), "second".into()] }
+        fn refresh_interfaces(&mut self) -> Result<(), String> { Ok(()) }
+        fn get_current_device_name(&self) -> Option<String> { Some("first".into()) }
+        fn set_output_device(&mut self, index: usize) -> bool {
+            self.switches.lock().unwrap().push(index);
+            false
+        }
+    }
+
+    fn event(device: &str, key_code: u16, state: KeyPressState) -> RawKeyEvent {
+        RawKeyEvent { device_name: device.into(), key_code, state }
+    }
+
+    fn test_app(instrument: Instrument) -> ComputharpApp {
+        ComputharpApp {
+            instrument: Some(instrument), input: None, error: None,
+            gui: IcedAdapter::new(), midi_input: None, pfp: PfpControls::default(), pfp_mappings: [PfpConfig::default(); 3],
+            clock: Instant::now(), last_input_check: Duration::ZERO, input_since: Duration::ZERO,
+            focused: false, escape_down: false,
+            ui_scale: fit_scale(f64::from(INITIAL_WIDTH), f64::from(INITIAL_HEIGHT)), window_width: initial_window_width(),
+            touchpad_attempted: false,
+            touchpad_controls: TouchpadControls::default(),
+            settings_path: None,
+            mappings_dir: None,
+            #[cfg(target_os = "linux")]
+            touchpad: None,
+        }
+    }
+
+    #[test]
+    fn window_resize_scales_the_entire_interface_without_compounding() {
+        let mut app = test_app(sounding_touchpad(Arc::default()));
+        for (width, height) in [(1500.0, 1100.0), (750.0, 550.0), (1800.0, 800.0), (1500.0, 1100.0)] {
+            let size = iced::Size::new(width as f32, height as f32);
+            let _ = update(&mut app, Message::WindowResized(size));
+            assert!((app.ui_scale - fit_scale(width, height)).abs() < 0.000001);
+            let _ = update(&mut app, Message::WindowResized(size));
+            assert!((app.ui_scale - fit_scale(width, height)).abs() < 0.000001);
+        }
+        let previous = app.ui_scale;
+        let _ = update(&mut app, Message::WindowResized(iced::Size::new(0.0, 0.0)));
+        assert_eq!(app.ui_scale, previous);
+    }
+
+    fn sounding_touchpad(messages: Arc<Mutex<Vec<(u8, u8)>>>) -> Instrument {
+        sounding_touchpad_mode(messages, BowModeView::Bow)
+    }
+
+    fn sounding_touchpad_mode(messages: Arc<Mutex<Vec<(u8, u8)>>>, mode: BowModeView) -> Instrument {
+        let mut instrument = Instrument::new(Box::new(OutputGuard::new(Box::new(FakeMidi {
+            messages, switches: Arc::default(),
+        }))));
+        instrument.set_primary_device("keyboard".into());
+        instrument.set_bow_mode(mode);
+        instrument.process_key_event("keyboard", 0x5A, KeyPressState::Down);
+        instrument.process_touchpad(computharp_core::input::TouchpadFrame {
+            position: Some((0.2, 0.5)), contacts: Vec::new(), at: Duration::ZERO,
+        }).unwrap();
+        instrument
+    }
+
+    #[test]
+    fn smoothing_control_updates_live_without_stopping_touch() {
+        let messages = Arc::new(Mutex::new(Vec::new()));
+        let mut app = test_app(sounding_touchpad(messages.clone()));
+        app.focused = true;
+        app.touchpad_attempted = true;
+        let _ = update(&mut app, Message::Gui(GuiMessage::TouchpadSmoothingChanged(500)));
+        assert_eq!(app.touchpad_controls.smoothing_ms, 500);
+        assert_eq!(*messages.lock().unwrap(), vec![(60, 64)]);
+        let instrument = app.instrument.as_mut().unwrap();
+        instrument.process_touchpad(computharp_core::input::TouchpadFrame {
+            position: Some((0.201, 0.5)), contacts: Vec::new(), at: Duration::from_millis(20),
+        }).unwrap();
+        instrument.process_touchpad(computharp_core::input::TouchpadFrame {
+            position: Some((0.211, 0.5)), contacts: Vec::new(), at: Duration::from_millis(40),
+        }).unwrap();
+        instrument.tick_pfp(Duration::from_millis(40));
+        assert!((8..=10).contains(&instrument.pressure));
+    }
+
+    #[test]
+    fn slider_changes_persist_and_restore_to_controls_and_instrument() {
+        let directory = std::env::temp_dir().join(format!("computharp-app-settings-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("touchpad.conf");
+        let make_app = || test_app(sounding_touchpad(Arc::default()));
+        let mut app = make_app();
+        app.restore_settings(path.clone());
+        app.pause_touchpad();
+        let _ = update(&mut app, Message::Gui(GuiMessage::TouchpadSensitivityChanged(2.5)));
+        let _ = update(&mut app, Message::Gui(GuiMessage::TouchpadSmoothingChanged(300)));
+        let _ = update(&mut app, Message::Gui(GuiMessage::TouchpadBorderDeadzoneChanged(10)));
+        let _ = update(&mut app, Message::Gui(GuiMessage::ExpressionRateChanged(20)));
+        assert!(app.touchpad_controls.settings_error.is_none());
+        drop(app);
+        let mut reopened = make_app();
+        reopened.restore_settings(path.clone());
+        assert_eq!(reopened.touchpad_controls.sensitivity, 2.5);
+        assert_eq!(reopened.touchpad_controls.smoothing_ms, 300);
+        assert_eq!(reopened.touchpad_controls.border_deadzone_percent, 10);
+        assert_eq!(reopened.touchpad_controls.expression_hz, 20);
+        assert_eq!(reopened.instrument.as_ref().unwrap().touchpad_settings(),
+            computharp_core::pfp::TouchpadSettings { sensitivity: 2.5, smoothing_ms: 300, border_deadzone_percent: 10 });
+        let saved = std::fs::read(&path).unwrap();
+        let _ = update(&mut reopened, Message::Gui(GuiMessage::TouchpadBorderDeadzoneChanged(26)));
+        assert!(reopened.touchpad_controls.settings_error.is_some());
+        assert_eq!(reopened.touchpad_controls.border_deadzone_percent, 10);
+        assert_eq!(reopened.instrument.as_ref().unwrap().touchpad_settings().border_deadzone_percent, 10);
+        assert_eq!(std::fs::read(&path).unwrap(), saved, "Invalid amounts must not overwrite settings");
+        let _ = update(&mut reopened, Message::Gui(GuiMessage::ModeSelected(BowModeView::Pad)));
+        for message in [GuiMessage::TouchpadSensitivityChanged(f32::NAN), GuiMessage::TouchpadSmoothingChanged(0)] {
+            let _ = update(&mut reopened, Message::Gui(message));
+            assert!(reopened.touchpad_controls.settings_error.as_deref().unwrap().contains("Surface"));
+            assert_eq!(std::fs::read(&path).unwrap(), saved);
+        }
+        let _ = update(&mut reopened, Message::Gui(GuiMessage::TouchpadSensitivityChanged(1.5)));
+        let _ = update(&mut reopened, Message::Gui(GuiMessage::TouchpadSmoothingChanged(200)));
+        let mut touchpad = make_app();
+        touchpad.restore_settings(path.clone());
+        assert_eq!(touchpad.instrument.as_ref().unwrap().touchpad_settings(),
+            computharp_core::pfp::TouchpadSettings { sensitivity: 1.5, smoothing_ms: 200, border_deadzone_percent: 10 });
+        reopened.settings_path = Some(directory.clone());
+        reopened.save_settings();
+        assert!(reopened.touchpad_controls.settings_error.is_some(), "Save failures must be visible");
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn legacy_guitar_voicing_is_migrated_to_row_monophony() {
+        use computharp_core::view_model::GuitarVoicing;
+
+        let directory = std::env::temp_dir().join(format!("computharp-guitar-voicing-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("touchpad.conf");
+        let make_app = || test_app(sounding_touchpad(Arc::default()));
+        for voicing in [GuitarVoicing::FullPolyphony, GuitarVoicing::RowMonophony] {
+            let mut app = make_app();
+            app.restore_settings(path.clone());
+            let _ = update(&mut app, Message::Gui(GuiMessage::GuitarVoicingSelected(voicing)));
+            assert!(app.touchpad_controls.settings_error.is_none());
+            assert_eq!(settings::load(&path).unwrap().unwrap().guitar_voicing, GuitarVoicing::RowMonophony);
+            drop(app);
+
+            let mut reopened = make_app();
+            reopened.restore_settings(path.clone());
+            for mode in [Mode::Guitar] {
+                let _ = update(&mut reopened, Message::Gui(GuiMessage::ModeSelected(mode)));
+                assert_eq!(reopened.instrument.as_ref().unwrap().view_model().guitar_voicing, GuitarVoicing::RowMonophony);
+            }
+        }
+        let mut app = make_app();
+        app.settings_path = Some(directory.clone());
+        let _ = update(&mut app, Message::Gui(GuiMessage::GuitarVoicingSelected(GuitarVoicing::FullPolyphony)));
+        assert!(app.touchpad_controls.settings_error.is_some(), "Save failures must be visible");
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn applied_and_learned_mappings_survive_restart_and_reset_only_the_current_mode() {
+        let directory = std::env::temp_dir().join(format!("computharp-mappings-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("touchpad.conf");
+        let messages = Arc::new(Mutex::new(Vec::new()));
+        let make_app = || test_app(Instrument::new(Box::new(OutputGuard::new(Box::new(FakeMidi {
+            messages: messages.clone(), switches: Arc::default(),
+        })))));
+        let mut app = make_app();
+        app.restore_settings(path.clone());
+        for (mode, channel, x, y) in [
+            (Mode::Bow, "2", "20", "21"),
+            (Mode::Guitar, "4", "70", "71"),
+        ] {
+            let _ = update(&mut app, Message::Gui(GuiMessage::ModeSelected(mode)));
+            app.pfp.channel = channel.into();
+            app.pfp.x_cc = x.into();
+            app.pfp.y_cc = y.into();
+            let _ = update(&mut app, Message::Gui(GuiMessage::ApplyMapping));
+        }
+        let _ = update(&mut app, Message::Gui(GuiMessage::ModeSelected(Mode::Pad)));
+        for (target, cc) in [(LearnTarget::X, 30), (LearnTarget::Y, 31)] {
+            let _ = update(&mut app, Message::Gui(GuiMessage::LearnStart(target)));
+            assert!(app.learn_message(&[0xB2, cc, 96]));
+        }
+        assert!(app.touchpad_controls.settings_error.is_none());
+        drop(app);
+
+        let mut reopened = make_app();
+        reopened.restore_settings(path.clone());
+        for (mode, expected) in [
+            (Mode::Bow, (2, 20, 21)),
+            (Mode::Guitar, (4, 70, 71)),
+            (Mode::Pad, (3, 30, 31)),
+        ] {
+            let _ = update(&mut reopened, Message::Gui(GuiMessage::ModeSelected(mode)));
+            let config = reopened.instrument.as_ref().unwrap().view_model().pfp_input.config;
+            assert_eq!((config.channel, config.x_cc, config.y_cc), expected);
+            assert_eq!((reopened.pfp.channel.clone(), reopened.pfp.x_cc.clone(), reopened.pfp.y_cc.clone()),
+                (expected.0.to_string(), expected.1.to_string(), expected.2.to_string()));
+        }
+        let saved = std::fs::read(&path).unwrap();
+        reopened.pfp.x_cc = "31".into();
+        let _ = update(&mut reopened, Message::Gui(GuiMessage::ApplyMapping));
+        assert!(reopened.pfp.error.is_some());
+        let _ = update(&mut reopened, Message::Gui(GuiMessage::LearnStart(LearnTarget::X)));
+        assert!(!reopened.learn_message(&[0xB2, 128, 96]));
+        assert!(reopened.learn_message(&[0xB2, 31, 96]));
+        assert!(reopened.pfp.error.is_some());
+        assert_eq!(std::fs::read(&path).unwrap(), saved, "Rejected mappings must not be saved");
+
+        let instrument = reopened.instrument.as_mut().unwrap();
+        instrument.set_primary_device("keyboard".into());
+        instrument.process_key_event("keyboard", 0x5A, KeyPressState::Down);
+        instrument.process_pfp_midi(&[0x92, 36, 100], Duration::ZERO);
+        instrument.process_pfp_midi(&[0xB2, 31, 80], Duration::from_millis(1));
+        assert!(!instrument.notes_on.is_empty());
+        reopened.pfp.channel = "invalid".into();
+        let _ = update(&mut reopened, Message::Gui(GuiMessage::LearnStart(LearnTarget::Y)));
+        let _ = update(&mut reopened, Message::Gui(GuiMessage::ResetMapping));
+        assert!(reopened.pfp.learning.is_none());
+        assert!(reopened.pfp.error.is_none());
+        assert_eq!((reopened.pfp.channel.as_str(), reopened.pfp.x_cc.as_str(), reopened.pfp.y_cc.as_str()),
+            ("1", "40", "41"));
+        assert!(reopened.instrument.as_ref().unwrap().notes_on.is_empty());
+        assert_eq!(*messages.lock().unwrap(), [(60, 80), (60, 0)]);
+        drop(reopened);
+
+        let mut reopened = make_app();
+        reopened.restore_settings(path.clone());
+        assert_eq!(reopened.pfp_mappings.map(|c| (c.channel, c.x_cc, c.y_cc)),
+            [(2, 20, 21), (1, 40, 41), (4, 70, 71)]);
+        let _ = update(&mut reopened, Message::Gui(GuiMessage::ModeSelected(Mode::Pad)));
+        let config = reopened.instrument.as_ref().unwrap().view_model().pfp_input.config;
+        assert_eq!((config.channel, config.x_cc, config.y_cc), (1, 40, 41));
+        reopened.settings_path = Some(directory.clone());
+        let _ = update(&mut reopened, Message::Gui(GuiMessage::ResetMapping));
+        assert!(reopened.touchpad_controls.settings_error.is_some(), "Reset save failures must be visible");
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn output_destinations_are_saved_per_mode_and_reset_does_not_change_other_modes_or_input() {
+        use computharp_core::midi::{OutputDestination as Destination, OutputMapping};
+        use computharp_gui_iced::OutputKind;
+
+        let directory = std::env::temp_dir().join(format!("computharp-output-mappings-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("touchpad.conf");
+        let make_app = || test_app(Instrument::new(Box::new(OutputGuard::new(Box::new(FakeMidi {
+            messages: Arc::default(), switches: Arc::default(),
+        })))));
+        let mut app = make_app();
+        app.restore_settings(path.clone());
+        let mut expected = [
+            OutputMapping { expression: Destination::PitchBend, modulation: Destination::ChannelPressure, ..Default::default() },
+            OutputMapping { expression: Destination::Cc(74), modulation: Destination::Disabled, ..Default::default() },
+            OutputMapping { expression: Destination::ChannelPressure, modulation: Destination::PitchBend, ..Default::default() },
+            OutputMapping { expression: Destination::PitchBend, modulation: Destination::Disabled,
+                multitouch_distance: Destination::Cc(74), multitouch_area: Destination::Cc(7) },
+            OutputMapping { expression: Destination::Disabled, modulation: Destination::ChannelPressure,
+                multitouch_distance: Destination::PitchBend, multitouch_area: Destination::Cc(74) },
+            OutputMapping::default(),
+        ];
+        for ((mode, source), mapping) in Mode::MAPPING_SLOTS.into_iter().zip(expected) {
+            let _ = update(&mut app, Message::Gui(GuiMessage::ModeSelected(mode)));
+            app.instrument.as_mut().unwrap().set_output_source(source);
+            app.apply_console_events();
+            app.touchpad_controls.output = OutputControls::from_mapping(mapping);
+            let _ = update(&mut app, Message::Gui(GuiMessage::ApplyOutputMapping));
+            assert!(app.touchpad_controls.settings_error.is_none());
+        }
+        let _ = update(&mut app, Message::Gui(GuiMessage::ExpressionRateChanged(20)));
+        drop(app);
+
+        let mut reopened = make_app();
+        reopened.restore_settings(path.clone());
+        assert_eq!(reopened.instrument.as_ref().unwrap().output_mappings(), expected);
+        for ((mode, source), mapping) in Mode::MAPPING_SLOTS.into_iter().zip(expected) {
+            let _ = update(&mut reopened, Message::Gui(GuiMessage::ModeSelected(mode)));
+            reopened.instrument.as_mut().unwrap().set_output_source(source);
+            reopened.apply_console_events();
+            assert_eq!(reopened.touchpad_controls.output.mapping().unwrap(), mapping);
+            assert_eq!(reopened.instrument.as_ref().unwrap().source_output_mapping(mode, source), mapping);
+        }
+        let saved = std::fs::read(&path).unwrap();
+        let _ = update(&mut reopened, Message::Gui(GuiMessage::ExpressionOutputSelected(OutputKind::PitchBend)));
+        let _ = update(&mut reopened, Message::Gui(GuiMessage::ModulationOutputSelected(OutputKind::PitchBend)));
+        let _ = update(&mut reopened, Message::Gui(GuiMessage::ApplyOutputMapping));
+        assert!(reopened.touchpad_controls.settings_error.is_some());
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+        assert_eq!(reopened.instrument.as_ref().unwrap().output_mappings(), expected);
+        let input_mappings = reopened.pfp_mappings.map(|c| (c.channel, c.x_cc, c.y_cc));
+        let _ = update(&mut reopened, Message::Gui(GuiMessage::ModeSelected(Mode::Bow)));
+        let _ = update(&mut reopened, Message::Gui(GuiMessage::ResetOutputMapping));
+        expected[3] = OutputMapping::default();
+        assert_eq!(reopened.instrument.as_ref().unwrap().output_mappings(), expected);
+        assert_eq!(reopened.pfp_mappings.map(|c| (c.channel, c.x_cc, c.y_cc)), input_mappings);
+        assert_eq!(settings::load(&path).unwrap().unwrap().output_mappings, expected);
+        assert!(reopened.touchpad_controls.settings_error.is_none());
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn losing_focus_cancels_touch_and_unfocused_polling_does_not_capture() {
+        let messages = Arc::new(Mutex::new(Vec::new()));
+        let mut app = test_app(sounding_touchpad(messages.clone()));
+        app.focused = true;
+        // Model an already attempted capture without accessing physical devices.
+        app.touchpad_attempted = true;
+        app.touchpad_controls.position = Some((0.2, 0.5));
+        app.touchpad_controls.contacts = vec![(0.2, 0.5), (0.7, 0.8)];
+        let _ = update(&mut app, Message::Focused(false));
+        assert_eq!(*messages.lock().unwrap(), vec![(60, 64), (60, 0)]);
+        assert!(!app.touchpad_attempted);
+        assert!(app.touchpad_controls.position.is_none());
+        assert!(app.touchpad_controls.contacts.is_empty());
+        assert!(app.instrument.as_ref().unwrap().notes_on.is_empty());
+        let _ = update(&mut app, Message::PollInput);
+        assert!(!app.touchpad_attempted);
+        assert!(app.touchpad_controls.status.contains("unfocused"));
+        #[cfg(target_os = "linux")]
+        assert!(app.touchpad.is_none());
+    }
+
+    #[test]
+    fn escape_toggles_the_terminal_once_per_press_and_releases_touchpad_capture() {
+        for (mode, raw) in BowModeView::ALL.into_iter().filter(|mode| mode.is_touch_gated())
+            .flat_map(|mode| [(mode, false), (mode, true)])
+        {
+            let messages = Arc::new(Mutex::new(Vec::new()));
+            let instrument = sounding_touchpad_mode(messages.clone(), mode);
+            let mut app = test_app(instrument);
+            app.focused = true;
+            app.touchpad_attempted = true;
+            if raw {
+                let mut input = FakeInput(vec![event("unassigned", 0x1B, KeyPressState::Down)]);
+                process_input(app.instrument.as_mut().unwrap(), &mut input);
+                assert!(!app.instrument.as_ref().unwrap().console_active(), "Raw Esc must not toggle");
+            }
+            let _ = update(&mut app, Message::EscapePressed);
+            let instrument = app.instrument.as_ref().unwrap();
+            assert!(instrument.console_active());
+            assert_eq!(instrument.bow_mode, mode);
+            assert!(instrument.notes_on.is_empty());
+            assert_eq!(*messages.lock().unwrap(), vec![(60, 64), (60, 0)]);
+            assert!(!app.touchpad_attempted, "Terminal mode must release the capture");
+            assert!(!app.touchpad_controls.paused, "Terminal is not a manual pause");
+            assert!(app.touchpad_controls.status.contains("Terminal"));
+            for _ in 0..3 {
+                let _ = update(&mut app, Message::EscapePressed);
+                assert!(app.instrument.as_ref().unwrap().console_active(), "Auto-repeat must not toggle");
+            }
+            let _ = update(&mut app, Message::PollInput);
+            let _ = update(&mut app, Message::Focused(false));
+            let _ = update(&mut app, Message::Focused(true));
+            assert!(app.instrument.as_ref().unwrap().console_active());
+            assert!(!app.touchpad_attempted);
+            let _ = update(&mut app, Message::EscapeReleased);
+            // Toggle off without syncing, so the test does not grab a physical touchpad.
+            app.escape_pressed();
+            assert!(!app.instrument.as_ref().unwrap().console_active());
+            let mut input = FakeInput(vec![event("unassigned", 0x1B, KeyPressState::Down)]);
+            process_input(app.instrument.as_mut().unwrap(), &mut input);
+            assert!(!app.instrument.as_ref().unwrap().console_active(), "Raw duplicate must not re-open it");
+        }
+    }
+
+    #[test]
+    fn escape_requires_focus_and_toggles_in_every_play_mode_keeping_manual_pause() {
+        let mut app = test_app(sounding_touchpad(Arc::default()));
+        let _ = update(&mut app, Message::EscapePressed);
+        assert!(!app.instrument.as_ref().unwrap().console_active(), "Unfocused Esc is ignored");
+        assert!(!app.escape_down);
+        app.escape_down = true;
+        let _ = update(&mut app, Message::Focused(false));
+        assert!(!app.escape_down, "Focus loss must clear a missed key release");
+        app.pause_touchpad();
+        let _ = update(&mut app, Message::Gui(GuiMessage::ModeSelected(Mode::Guitar)));
+        let _ = update(&mut app, Message::Focused(true));
+        let _ = update(&mut app, Message::EscapePressed);
+        let instrument = app.instrument.as_ref().unwrap();
+        assert_eq!(instrument.bow_mode, Mode::Guitar);
+        assert!(instrument.console_active(), "Esc opens the terminal outside touchpad modes too");
+        assert!(!app.touchpad_attempted);
+    }
+
+    #[test]
+    fn selecting_a_touchpad_mode_in_the_terminal_does_not_capture_until_it_closes() {
+        let mut app = test_app(sounding_touchpad(Arc::default()));
+        app.focused = true;
+        app.instrument.as_mut().unwrap().set_bow_mode(BowModeView::Off);
+        app.instrument.as_mut().unwrap().set_console_active(true);
+        app.instrument.as_mut().unwrap().set_bow_mode(BowModeView::Bow);
+        let _ = update(&mut app, Message::PollInput);
+        assert!(!app.touchpad_attempted);
+        assert!(app.touchpad_controls.status.contains("Terminal"));
+        #[cfg(target_os = "linux")]
+        assert!(app.touchpad.is_none());
+    }
+
+    #[test]
+    fn terminal_midi_out_edits_apply_validate_reset_and_persist_with_the_guard_rate() {
+        use computharp_core::midi::{OutputDestination, OutputMapping};
+
+        let directory = std::env::temp_dir().join(format!("computharp-terminal-out-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("touchpad.conf");
+        let mut app = test_app(sounding_touchpad_mode(Arc::default(), BowModeView::Pad));
+        app.restore_settings(path.clone());
+        let press = |app: &mut ComputharpApp, code: u16| {
+            let instrument = app.instrument.as_mut().unwrap();
+            instrument.process_key_event("keyboard", code, KeyPressState::Down);
+            instrument.process_key_event("keyboard", code, KeyPressState::Up);
+        };
+        let (right, left, up_digit, plus, enter) = (0x27, 0x25, 0x60, 0x6B, computharp_core::input::NUMPAD_ENTER);
+        let digit = |n: u16| up_digit + n;
+        let mapping = |app: &ComputharpApp| app.instrument.as_ref().unwrap().output_mapping(BowModeView::Pad);
+        let view = |app: &ComputharpApp| app.instrument.as_ref().unwrap().view_model().console;
+
+        app.instrument.as_mut().unwrap().set_console_active(true);
+        press(&mut app, digit(4));
+        assert_eq!(view(&app).breadcrumb, "computharp > midi out");
+        assert_eq!(view(&app).entries[0].label, "Y", "Touchpad modes label the source Y");
+
+        // Edits are pending (marked with *) until applied; leaving discards them.
+        press(&mut app, right);
+        assert_eq!(view(&app).entries[0].value.as_deref(), Some("CC12 (Effect control 1) *"));
+        assert_eq!(mapping(&app).expression, OutputDestination::Cc(11));
+        press(&mut app, digit(0));
+        press(&mut app, digit(4));
+        assert_eq!(view(&app).entries[0].value.as_deref(), Some("CC11 (Expression)"));
+
+        press(&mut app, right);
+        press(&mut app, enter);
+        assert_eq!(mapping(&app).expression, OutputDestination::Cc(12));
+        app.apply_console_events();
+        assert_eq!(app.touchpad_controls.output.mapping().unwrap(), mapping(&app));
+        assert_eq!(settings::load(&path).unwrap().unwrap().output_mappings[4], mapping(&app));
+
+        // A conflicting edit is rejected with a message and leaves the applied mapping alone.
+        press(&mut app, 0x28);
+        press(&mut app, plus);
+        press(&mut app, right);
+        assert_eq!(view(&app).entries[1].value.as_deref(), Some("CC12 (Effect control 1) *"));
+        let before = mapping(&app);
+        press(&mut app, enter);
+        assert!(view(&app).message.is_some_and(|message| message.contains("different")));
+        assert_eq!(mapping(&app), before);
+        assert!(app.instrument.as_mut().unwrap().take_console_events().is_empty());
+
+        press(&mut app, digit(5));
+        assert_eq!(mapping(&app), OutputMapping::default());
+        assert!(view(&app).message.is_none());
+        app.apply_console_events();
+        assert_eq!(settings::load(&path).unwrap().unwrap().output_mappings[4], OutputMapping::default());
+
+        // Guard steps by 5, jumps by 10, clamps and only reports real changes.
+        press(&mut app, digit(3));
+        press(&mut app, right);
+        press(&mut app, plus);
+        press(&mut app, left);
+        assert_eq!(app.instrument.as_ref().unwrap().expression_rate(), 40);
+        app.apply_console_events();
+        assert_eq!(app.touchpad_controls.expression_hz, 40);
+        assert_eq!(settings::load(&path).unwrap().unwrap().expression_hz, 40);
+        for _ in 0..10 {
+            press(&mut app, plus);
+        }
+        assert_eq!(app.instrument.as_ref().unwrap().expression_rate(), 100);
+        assert_eq!(view(&app).entries[2].value.as_deref(), Some("100 msg/s"));
+        app.instrument.as_mut().unwrap().take_console_events();
+        press(&mut app, plus);
+        assert!(app.instrument.as_mut().unwrap().take_console_events().is_empty());
+
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn terminal_surface_and_sound_menus_edit_clamp_mirror_controls_and_persist() {
+        use computharp_core::view_model::GuitarVoicing;
+
+        let directory = std::env::temp_dir().join(format!("computharp-terminal-surface-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("touchpad.conf");
+        let mut app = test_app(sounding_touchpad_mode(Arc::default(), BowModeView::Guitar));
+        app.restore_settings(path.clone());
+        let press = |app: &mut ComputharpApp, code: u16| {
+            let instrument = app.instrument.as_mut().unwrap();
+            instrument.process_key_event("keyboard", code, KeyPressState::Down);
+            instrument.process_key_event("keyboard", code, KeyPressState::Up);
+        };
+        let (left, right, plus, minus, enter) = (0x25, 0x27, 0x6B, 0x6D, computharp_core::input::NUMPAD_ENTER);
+        let (down, back) = (0x28, 0x60);
+        let view = |app: &ComputharpApp| app.instrument.as_ref().unwrap().view_model().console;
+
+        app.instrument.as_mut().unwrap().set_console_active(true);
+        press(&mut app, 0x63);
+        assert_eq!(view(&app).breadcrumb, "computharp > surface");
+        press(&mut app, right);
+        press(&mut app, plus);
+        assert_eq!(view(&app).entries[0].value.as_deref(), Some("1.6x"));
+        press(&mut app, down);
+        press(&mut app, right);
+        press(&mut app, minus);
+        assert_eq!(view(&app).entries[1].value.as_deref(), Some("40 ms"));
+        press(&mut app, down);
+        press(&mut app, left);
+        assert_eq!(view(&app).entries[2].value.as_deref(), Some("0% per edge"));
+        press(&mut app, minus);
+        let _ = app.instrument.as_mut().unwrap().take_console_events();
+        press(&mut app, minus);
+        assert!(app.instrument.as_mut().unwrap().take_console_events().is_empty(), "No change, no event");
+        for _ in 0..8 {
+            press(&mut app, plus);
+        }
+        assert_eq!(view(&app).entries[2].value.as_deref(), Some("25% per edge"));
+        press(&mut app, 0x65);
+        press(&mut app, 0x64);
+        press(&mut app, 0x66);
+        app.apply_console_events();
+        assert_eq!(app.touchpad_controls.sensitivity, 1.6);
+        assert_eq!(app.touchpad_controls.smoothing_ms, 40);
+        assert_eq!(app.touchpad_controls.border_deadzone_percent, 25);
+        press(&mut app, back);
+        assert_eq!(view(&app).breadcrumb, "computharp");
+
+        press(&mut app, 0x62);
+        assert_eq!(view(&app).breadcrumb, "computharp > sound");
+        assert_eq!(view(&app).entries[0].value.as_deref(), Some("on"));
+        press(&mut app, enter);
+        assert_eq!(view(&app).entries[0].value.as_deref(), Some("off"));
+        app.apply_console_events();
+        assert!(!app.pfp.vibrato);
+
+        let saved = settings::load(&path).unwrap().unwrap();
+        assert_eq!(saved.guitar_voicing, GuitarVoicing::RowMonophony);
+        assert_eq!(saved.axis_inversions, [
+            computharp_core::pfp::AxisInversion { invert_x: true, invert_y: false },
+            computharp_core::pfp::AxisInversion { invert_x: false, invert_y: true },
+        ]);
+        assert_eq!(saved.touchpad, computharp_core::pfp::TouchpadSettings {
+            sensitivity: 1.6, smoothing_ms: 40, border_deadzone_percent: 25,
+        });
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn terminal_midi_in_selects_ports_edits_validates_applies_and_toggles_learn() {
+        use computharp_core::console::ConsoleEvent;
+        use computharp_core::pfp::PfpConfig;
+
+        let directory = std::env::temp_dir().join(format!("computharp-terminal-in-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("touchpad.conf");
+        let mut app = test_app(sounding_touchpad_mode(Arc::default(), BowModeView::Pad));
+        app.restore_settings(path.clone());
+        app.pfp.ports = vec![MidiInputSelection::Port("Alpha".into()), MidiInputSelection::Port("Beta".into())];
+        app.instrument.as_mut().unwrap().set_console_active(true);
+        app.sync_console_ports();
+        let press = |app: &mut ComputharpApp, code: u16| {
+            let instrument = app.instrument.as_mut().unwrap();
+            instrument.process_key_event("keyboard", code, KeyPressState::Down);
+            instrument.process_key_event("keyboard", code, KeyPressState::Up);
+        };
+        let (left, right, enter) = (0x25, 0x27, computharp_core::input::NUMPAD_ENTER);
+        let digit = |n: u16| 0x60 + n;
+        let view = |app: &ComputharpApp| app.instrument.as_ref().unwrap().view_model().console;
+
+        press(&mut app, digit(5));
+        assert_eq!(view(&app).breadcrumb, "computharp > midi in");
+        assert_eq!(view(&app).entries.len(), 10);
+        assert_eq!(view(&app).entries[0].value.as_deref(), Some("Disconnected"));
+        press(&mut app, right);
+        press(&mut app, right);
+        assert_eq!(view(&app).entries[0].value.as_deref(), Some("Beta *"));
+        press(&mut app, enter);
+        assert_eq!(app.instrument.as_mut().unwrap().take_console_events(), [ConsoleEvent::InputRequested(Some(1))]);
+        press(&mut app, left);
+        assert_eq!(view(&app).entries[0].value.as_deref(), Some("Beta *"), "Left wraps to the last port");
+
+        // X and Y must differ; edits stay pending until a valid apply.
+        for _ in 0..3 {
+            press(&mut app, 0x28);
+        }
+        press(&mut app, right);
+        press(&mut app, right);
+        press(&mut app, right);
+        press(&mut app, 0x28);
+        press(&mut app, right);
+        assert_eq!(view(&app).entries[1 + 2].value.as_deref(), Some("4 *"));
+        assert_eq!(view(&app).entries[4].value.as_deref(), Some("41 *"));
+        press(&mut app, enter);
+        assert!(view(&app).message.is_some_and(|message| message.contains("distinct")));
+        assert!(app.instrument.as_mut().unwrap().take_console_events().is_empty());
+        press(&mut app, 0x28);
+        press(&mut app, right);
+        assert_eq!(view(&app).entries[5].value.as_deref(), Some("42 *"));
+        press(&mut app, digit(7));
+        app.apply_console_events();
+        assert_eq!(app.pfp_mappings[1], PfpConfig { channel: 4, x_cc: 41, y_cc: 42 });
+        assert_eq!(app.instrument.as_ref().unwrap().view_model().pfp_input.config, app.pfp_mappings[1]);
+        assert_eq!(view(&app).entries[3].value.as_deref(), Some("4"));
+        assert_eq!(settings::load(&path).unwrap().unwrap().pfp_mappings[1], app.pfp_mappings[1]);
+
+        // Reset affects only the current mode; Learn toggles on repeat.
+        press(&mut app, digit(8));
+        app.apply_console_events();
+        assert_eq!(app.pfp_mappings[1], PfpConfig::default());
+        press(&mut app, digit(9));
+        app.apply_console_events();
+        assert_eq!(app.pfp.learning, Some(LearnTarget::X));
+        press(&mut app, enter);
+        app.apply_console_events();
+        assert_eq!(app.pfp.learning, None);
+        press(&mut app, 0x28);
+        press(&mut app, enter);
+        app.apply_console_events();
+        assert_eq!(app.pfp.learning, Some(LearnTarget::Y));
+
+        // Non-PMP modes only offer port management and say why.
+        app.instrument.as_mut().unwrap().set_bow_mode(BowModeView::Off);
+        press(&mut app, digit(0));
+        press(&mut app, digit(5));
+        assert_eq!(view(&app).entries.len(), 3);
+        assert!(view(&app).message.is_some_and(|message| message.contains("PMP")));
+        press(&mut app, 0x28);
+        press(&mut app, enter);
+        assert_eq!(app.instrument.as_mut().unwrap().take_console_events(), [ConsoleEvent::RefreshInputs]);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn terminal_mappings_save_load_duplicate_rename_and_delete_with_text_prompts() {
+        let directory = std::env::temp_dir().join(format!("computharp-terminal-maps-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("touchpad.conf");
+        let messages = Arc::new(Mutex::new(Vec::new()));
+        let mut app = test_app(sounding_touchpad_mode(messages.clone(), BowModeView::Pad));
+        app.restore_settings(path.clone());
+        app.focused = true;
+        app.touchpad_attempted = true;
+        let press = |app: &mut ComputharpApp, code: u16| {
+            let instrument = app.instrument.as_mut().unwrap();
+            instrument.process_key_event("keyboard", code, KeyPressState::Down);
+            instrument.process_key_event("keyboard", code, KeyPressState::Up);
+            app.apply_console_events();
+        };
+        let type_text = |app: &mut ComputharpApp, text: &str| {
+            for c in text.chars() {
+                app.instrument.as_mut().unwrap().console_edit_key(EditKey::Char(c));
+            }
+        };
+        let (right, left, down, enter) = (0x27, 0x25, 0x28, computharp_core::input::NUMPAD_ENTER);
+        let digit = |n: u16| 0x60 + n;
+        let view = |app: &ComputharpApp| app.instrument.as_ref().unwrap().view_model().console;
+        let saved = |name: &str| directory.join("mappings").join(format!("{name}.json"));
+
+        app.instrument.as_mut().unwrap().set_console_active(true);
+        press(&mut app, digit(7));
+        assert_eq!(view(&app).breadcrumb, "computharp > mappings");
+        assert_eq!(view(&app).entries[0].value.as_deref(), Some("(none saved)"));
+        press(&mut app, digit(2));
+        assert!(view(&app).message.is_some_and(|message| message.contains("No saved")));
+
+        // Typing a name: raw keys are swallowed, only allowed characters are accepted.
+        press(&mut app, digit(3));
+        assert!(app.instrument.as_ref().unwrap().console_editing());
+        assert_eq!(view(&app).edit, Some(("save as".into(), String::new())));
+        type_text(&mut app, "Live/set!");
+        press(&mut app, 0x5A);
+        assert!(app.instrument.as_ref().unwrap().notes_on.is_empty(), "Raw keys must not play while typing");
+        app.instrument.as_mut().unwrap().console_edit_key(EditKey::Backspace);
+        assert_eq!(view(&app).edit.unwrap().1, "Livese");
+        app.escape_pressed();
+        assert!(app.instrument.as_ref().unwrap().console_active(), "Esc only cancels the prompt");
+        assert!(!app.instrument.as_ref().unwrap().console_editing());
+        assert!(!saved("Livese").exists());
+        app.escape_down = false;
+        press(&mut app, enter);
+        app.instrument.as_mut().unwrap().console_edit_key(EditKey::Enter);
+        assert!(view(&app).message.is_some_and(|message| message.contains("Type a name")));
+        type_text(&mut app, "Live set");
+        app.instrument.as_mut().unwrap().console_edit_key(EditKey::Enter);
+        app.apply_console_events();
+        assert!(saved("Live set").exists());
+        assert_eq!(view(&app).entries[0].value.as_deref(), Some("Live set"));
+        assert_eq!(view(&app).message.as_deref(), Some("Saved 'Live set'"));
+
+        // Change the setup, save a second preset, then load the first one back.
+        app.instrument.as_mut().unwrap().set_touchpad_sensitivity(3.0).unwrap();
+        app.touchpad_controls.sensitivity = 3.0;
+        press(&mut app, digit(3));
+        assert_eq!(view(&app).edit.unwrap().1, "Live set", "Save as starts from the selected name");
+        for _ in 0.."Live set".len() {
+            app.instrument.as_mut().unwrap().console_edit_key(EditKey::Backspace);
+        }
+        type_text(&mut app, "Wide");
+        app.instrument.as_mut().unwrap().console_edit_key(EditKey::Enter);
+        app.apply_console_events();
+        assert_eq!(view(&app).entries[0].value.as_deref(), Some("Wide"));
+        press(&mut app, digit(1));
+        press(&mut app, left);
+        assert_eq!(view(&app).entries[0].value.as_deref(), Some("Live set"));
+        press(&mut app, right);
+        press(&mut app, right);
+        assert_eq!(view(&app).entries[0].value.as_deref(), Some("Live set"), "Selection wraps");
+        press(&mut app, digit(2));
+        assert_eq!(view(&app).message.as_deref(), Some("Loaded 'Live set'"));
+        assert_eq!(app.instrument.as_ref().unwrap().touchpad_settings().sensitivity, 1.0);
+        assert_eq!(app.touchpad_controls.sensitivity, 1.0);
+        assert_eq!(settings::load(&path).unwrap().unwrap().touchpad.sensitivity, 1.0, "Loading also updates the working file");
+
+        // Duplicate and rename prompt with a starting value; clashes are reported.
+        press(&mut app, digit(4));
+        assert_eq!(view(&app).edit, Some(("duplicate as".into(), "Live set copy".into())));
+        app.instrument.as_mut().unwrap().console_edit_key(EditKey::Enter);
+        app.apply_console_events();
+        assert_eq!(view(&app).message.as_deref(), Some("Created 'Live set copy'"));
+        press(&mut app, digit(5));
+        assert_eq!(view(&app).edit, Some(("rename to".into(), "Live set copy".into())));
+        for _ in 0.."Live set copy".len() {
+            app.instrument.as_mut().unwrap().console_edit_key(EditKey::Backspace);
+        }
+        type_text(&mut app, "Wide");
+        app.instrument.as_mut().unwrap().console_edit_key(EditKey::Enter);
+        app.apply_console_events();
+        assert!(view(&app).message.is_some_and(|message| message.contains("already exists")));
+        assert!(saved("Live set copy").exists());
+
+        // Delete needs a second Enter, and any other key cancels the confirmation.
+        press(&mut app, digit(6));
+        assert!(view(&app).message.is_some_and(|message| message.contains("again")));
+        press(&mut app, down);
+        assert!(view(&app).message.is_none());
+        press(&mut app, digit(6));
+        press(&mut app, enter);
+        assert_eq!(view(&app).message.as_deref(), Some("Deleted 'Live set copy'"));
+        assert!(!saved("Live set copy").exists());
+
+        // Import/export prompts accept full paths with separators and spaces.
+        let external = directory.join("external files");
+        std::fs::create_dir(&external).unwrap();
+        let export_path = external.join("Live set backup.json");
+        press(&mut app, digit(8));
+        assert_eq!(view(&app).edit.as_ref().unwrap().0, "export path");
+        type_text(&mut app, export_path.to_str().unwrap());
+        app.instrument.as_mut().unwrap().console_edit_key(EditKey::Enter);
+        app.apply_console_events();
+        assert!(export_path.exists());
+        assert_eq!(view(&app).message.as_deref(), Some(
+            format!("Exported 'Live set' to {}", export_path.display()).as_str()
+        ));
+
+        let import_path = external.join("Imported mapping.json");
+        let mut imported_settings = settings::load(&path).unwrap().unwrap();
+        imported_settings.touchpad.sensitivity = 2.5;
+        mappings::save(&external, "Imported", &imported_settings).unwrap();
+        std::fs::rename(external.join("Imported.json"), &import_path).unwrap();
+        press(&mut app, digit(7));
+        press(&mut app, enter);
+        assert_eq!(view(&app).edit.as_ref().unwrap().0, "import path");
+        type_text(&mut app, import_path.to_str().unwrap());
+        app.instrument.as_mut().unwrap().console_edit_key(EditKey::Enter);
+        app.apply_console_events();
+        assert!(saved("Imported").exists());
+        assert_eq!(view(&app).message.as_deref(), Some("Imported 'Imported'"));
+        assert_eq!(mappings::load(&directory.join("mappings"), "Imported").unwrap()
+            .touchpad.sensitivity, 2.5);
+        assert_eq!(app.instrument.as_ref().unwrap().touchpad_settings().sensitivity, 1.0,
+            "Importing adds a preset without applying it");
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn terminal_midi_out_without_a_touch_mode_only_offers_the_guard() {
+        let mut app = test_app(sounding_touchpad_mode(Arc::default(), BowModeView::Off));
+        let instrument = app.instrument.as_mut().unwrap();
+        instrument.set_console_active(true);
+        for code in [0x64, computharp_core::input::NUMPAD_ENTER] {
+            instrument.process_key_event("keyboard", code, KeyPressState::Down);
+        }
+        let view = instrument.view_model().console;
+        assert_eq!(view.entries.len(), 1);
+        assert_eq!(view.entries[0].label, "Guard");
+        assert!(view.message.is_some_and(|message| message.contains("Select")));
+        instrument.process_key_event("keyboard", computharp_core::input::NUMPAD_ENTER, KeyPressState::Down);
+        assert!(instrument.take_console_events().is_empty());
+    }
+
+    #[test]
+    fn pause_button_keeps_mode_and_leaving_mode_clears_pause() {
+        let messages = Arc::new(Mutex::new(Vec::new()));
+        let mut app = test_app(sounding_touchpad(messages.clone()));
+        let _ = update(&mut app, Message::Gui(GuiMessage::PauseTouchpad));
+        assert!(app.touchpad_controls.paused);
+        assert_eq!(app.instrument.as_ref().unwrap().bow_mode, BowModeView::Bow);
+        assert_eq!(*messages.lock().unwrap(), vec![(60, 64), (60, 0)]);
+        let _ = update(&mut app, Message::Gui(GuiMessage::ModeSelected(BowModeView::Off)));
+        assert!(!app.touchpad_controls.paused);
+        let _ = update(&mut app, Message::Gui(GuiMessage::ModeSelected(BowModeView::Bow)));
+        assert!(!app.touchpad_controls.paused);
+        assert!(app.instrument.as_ref().unwrap().notes_on.is_empty());
+    }
+
+    #[test]
+    fn touchpad_failure_stops_notes_and_does_not_loop_capture_attempts() {
+        let messages = Arc::new(Mutex::new(Vec::new()));
+        let mut app = test_app(sounding_touchpad(messages.clone()));
+        app.focused = true;
+        app.touchpad_attempted = true;
+        app.touchpad_error("Device disconnected".into());
+        app.sync_touchpad();
+        assert_eq!(app.touchpad_controls.status, "Device disconnected");
+        assert!(app.touchpad_attempted);
+        assert!(app.instrument.as_ref().unwrap().notes_on.is_empty());
+        assert_eq!(*messages.lock().unwrap(), vec![(60, 64), (60, 0)]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires an ALSA sequencer"]
+    fn virtual_input_is_exposed_and_mapping_changes_preserve_its_route() {
+        use computharp_core::view_model::BowModeView;
+
+        let known_ports = MidirPort::new().unwrap().get_interfaces();
+        let messages = Arc::new(Mutex::new(Vec::new()));
+        let mut instrument = Instrument::new(Box::new(FakeMidi {
+            messages: messages.clone(),
+            switches: Arc::default(),
+        }));
+        instrument.set_primary_device("keyboard".into());
+        instrument.set_bow_mode(BowModeView::Pad);
+        instrument.process_key_event("keyboard", 0x5A, KeyPressState::Down);
+        let mut app = test_app(instrument);
+        app.connect_input(MidiInputSelection::Virtual);
+        assert!(app.pfp.error.is_none(), "{:?}", app.pfp.error);
+        let mut source = MidirPort::new().unwrap();
+        let destination = source.get_interfaces().into_iter()
+            .find(|name| name.contains("Computharp:PMP input") && !known_ports.contains(name))
+            .expect("Computharp must expose a connectable MIDI destination");
+        assert!(source.set_output_device_by_name(&destination));
+        source.send_message(0x90, 36, 100);
+        source.send_message(0xB0, 41, 80);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while app.instrument.as_ref().unwrap().notes_on.is_empty() {
+            assert!(Instant::now() < deadline, "Virtual MIDI onset was not delivered");
+            let _ = update(&mut app, Message::PollInput);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        app.refresh_inputs();
+        app.connect_input(MidiInputSelection::Virtual);
+        assert_eq!(app.pfp.selected_port, Some(MidiInputSelection::Virtual));
+        assert_eq!(*messages.lock().unwrap(), [(60, 80)]);
+
+        app.pfp.channel = "2".into();
+        app.pfp.x_cc = "30".into();
+        app.pfp.y_cc = "31".into();
+        app.apply_mapping();
+        assert!(app.pfp.error.is_none(), "{:?}", app.pfp.error);
+        assert!(app.instrument.as_ref().unwrap().notes_on.is_empty());
+        // The sender remains connected: applying a mapping must not recreate the port.
+        source.send_message(0x91, 36, 100);
+        source.send_message(0xB1, 31, 95);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while app.instrument.as_ref().unwrap().notes_on.is_empty() {
+            assert!(Instant::now() < deadline, "Mapping change broke the virtual MIDI route");
+            let _ = update(&mut app, Message::PollInput);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(*messages.lock().unwrap(), [(60, 80), (60, 0), (60, 95)]);
+        assert_eq!(app.instrument.as_ref().unwrap().view_model().pfp_input.y, Some(95));
+        app.disconnect_input();
+        source.refresh_interfaces().unwrap();
+        assert!(!source.get_interfaces().contains(&destination));
+    }
+
+    #[test]
+    fn forwards_assigned_keyboard_events_to_midi_and_view() {
+        let messages = Arc::new(Mutex::new(Vec::new()));
+        let mut instrument = Instrument::new(Box::new(FakeMidi {
+            messages: messages.clone(),
+            switches: Arc::default(),
+        }));
+        let mut input = FakeInput(vec![
+            event("/dev/input/event1", 0x5A, KeyPressState::Down),
+            event("/dev/input/event1", 0x2D, KeyPressState::Down),
+            event("/dev/input/event2", 0x2E, KeyPressState::Down),
+            event("/dev/input/event1", 0x5A, KeyPressState::Down),
+            event("/dev/input/event2", 0x58, KeyPressState::Down),
+        ]);
+        process_input(&mut instrument, &mut input);
+
+        assert_eq!(*messages.lock().unwrap(), vec![(60, 127), (61, 127)]);
+        assert_eq!(instrument.view_model().primary_keyboard.rows[0][0].state, KeyPressState::Down);
+        assert_eq!(instrument.view_model().secondary_keyboard.rows[0][1].state, KeyPressState::Down);
+
+        input.0 = vec![
+            event("/dev/input/event1", 0x5A, KeyPressState::Up),
+            event("/dev/input/event2", 0x58, KeyPressState::Up),
+        ];
+        process_input(&mut instrument, &mut input);
+        assert_eq!(*messages.lock().unwrap(), vec![(60, 127), (61, 127), (60, 0), (61, 0)]);
+        assert_eq!(instrument.view_model().primary_keyboard.rows[0][0].state, KeyPressState::Up);
+    }
+
+    #[test]
+    fn keyboard_assignment_toggles_moves_and_replaces_without_stuck_notes() {
+        let messages = Arc::new(Mutex::new(Vec::new()));
+        let mut instrument = Instrument::new(Box::new(FakeMidi {
+            messages: messages.clone(), switches: Arc::default(),
+        }));
+        let press = |instrument: &mut Instrument, device, code| {
+            instrument.process_key_event(device, code, KeyPressState::Down);
+            instrument.process_key_event(device, code, KeyPressState::Up);
+        };
+        press(&mut instrument, "a", 0x2D);
+        instrument.process_key_event("a", 0x5A, KeyPressState::Down);
+        instrument.process_key_event("a", 0x2D, KeyPressState::Down);
+        instrument.process_key_event("a", 0x2D, KeyPressState::Down);
+        assert_eq!(instrument.view_model().primary_keyboard.device_name, None);
+        assert_eq!(*messages.lock().unwrap(), [(60, 127), (60, 0)]);
+        instrument.process_key_event("a", 0x2D, KeyPressState::Up);
+        press(&mut instrument, "a", 0x2D);
+        press(&mut instrument, "a", 0x2E);
+        assert_eq!(instrument.view_model().primary_keyboard.device_name, None);
+        assert_eq!(instrument.view_model().secondary_keyboard.device_name.as_deref(), Some("a"));
+        press(&mut instrument, "b", 0x2E);
+        assert_eq!(instrument.view_model().secondary_keyboard.device_name.as_deref(), Some("b"));
+        press(&mut instrument, "b", 0x2E);
+        assert_eq!(instrument.view_model().secondary_keyboard.device_name, None);
+    }
+
+    #[test]
+    fn raw_keyboard_assignment_and_scale_changes_are_reported_for_persistence() {
+        let mut instrument = Instrument::new(Box::new(FakeMidi {
+            messages: Arc::default(),
+            switches: Arc::default(),
+        }));
+        let mut input = FakeInput(vec![event("keyboard", 0x2D, KeyPressState::Down)]);
+        assert!(process_input(&mut instrument, &mut input));
+        assert_eq!(instrument.primary_keyboard.raw_device_name.as_deref(), Some("keyboard"));
+
+        let mut input = FakeInput(vec![
+            event("keyboard", 0x0D, KeyPressState::Down),
+            event("keyboard", 0x5A, KeyPressState::Down),
+        ]);
+        assert!(process_input(&mut instrument, &mut input));
+        assert_eq!(instrument.scale_selection(), (
+            Some(computharp_core::music::AbsNotes::C),
+            computharp_core::music::ScaleCodes::Maj,
+        ));
+        instrument.set_primary_device("a".into());
+        instrument.set_secondary_device("a".into());
+        assert_eq!(instrument.view_model().primary_keyboard.device_name, None);
+        assert_eq!(instrument.view_model().secondary_keyboard.device_name.as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn unassigning_releases_its_modifier_and_keeps_other_keyboard_playable() {
+        let messages = Arc::new(Mutex::new(Vec::new()));
+        let mut instrument = Instrument::new(Box::new(FakeMidi {
+            messages: messages.clone(), switches: Arc::default(),
+        }));
+        instrument.set_primary_device("a".into());
+        instrument.set_secondary_device("b".into());
+        instrument.process_key_event("a", 0x20, KeyPressState::Down);
+        instrument.process_key_event("b", 0x5A, KeyPressState::Down);
+        instrument.process_key_event("a", 0x2D, KeyPressState::Down);
+        assert!(!instrument.octave_pedal);
+        assert_eq!(*messages.lock().unwrap(), [(48, 127), (48, 0), (60, 127)]);
+        instrument.process_key_event("b", 0x5A, KeyPressState::Up);
+        assert_eq!(messages.lock().unwrap().last(), Some(&(60, 0)));
+        instrument.process_key_event("b", 0x0D, KeyPressState::Down);
+        instrument.process_key_event("b", 0x2E, KeyPressState::Down);
+        assert!(!instrument.alt_selector);
+    }
+
+    #[test]
+    fn keyboard_note_views_track_each_layout_transpose_and_pedal() {
+        use computharp_core::layout::LayoutPreset;
+        use computharp_core::music::MidiNotes;
+        let mut instrument = Instrument::new(Box::new(FakeMidi { messages: Arc::default(), switches: Arc::default() }));
+        instrument.set_primary_device("a".into());
+        instrument.set_secondary_device("b".into());
+        instrument.secondary_keyboard.transp = 2;
+        instrument.secondary_keyboard.octave = 1;
+        let notes = |instrument: &Instrument| {
+            let view = instrument.view_model();
+            (view.primary_keyboard.rows[0][0].effective_note, view.secondary_keyboard.rows[0][0].effective_note)
+        };
+        assert_eq!(notes(&instrument), (MidiNotes::from_pitch_value(60), MidiNotes::from_pitch_value(74)));
+        instrument.process_key_event("a", 0x20, KeyPressState::Down);
+        assert_eq!(notes(&instrument), (MidiNotes::from_pitch_value(48), MidiNotes::from_pitch_value(62)));
+        instrument.process_key_event("a", 0x20, KeyPressState::Up);
+        instrument.set_layout_preset(LayoutPreset::AccordionC).unwrap();
+        assert_eq!(notes(&instrument), (MidiNotes::from_pitch_value(60), MidiNotes::from_pitch_value(74)));
+        instrument.secondary_keyboard.octave = 10;
+        assert_eq!(notes(&instrument).1, None);
+    }
+
+    #[test]
+    fn terminal_keyboard_preferences_persist_and_are_not_part_of_mapping_presets() {
+        use computharp_core::music::{AbsNotes, ScaleCodes};
+        use computharp_core::view_model::KeyboardDisplay;
+        let directory = std::env::temp_dir().join(format!("computharp-keyboard-display-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("touchpad.conf");
+        let mut app = test_app(sounding_touchpad(Arc::default()));
+        app.instrument.as_mut().unwrap().set_secondary_device("keyboard2".into());
+        app.restore_settings(path.clone());
+        app.instrument.as_mut().unwrap().set_console_active(true);
+        let press = |app: &mut ComputharpApp, code| {
+            let instrument = app.instrument.as_mut().unwrap();
+            instrument.process_key_event("keyboard", code, KeyPressState::Down);
+            instrument.process_key_event("keyboard", code, KeyPressState::Up);
+            app.apply_console_events();
+        };
+        press(&mut app, 0x68);
+        assert_eq!(app.instrument.as_ref().unwrap().console_view().breadcrumb, "computharp > keyboard");
+        press(&mut app, 0x27);
+        press(&mut app, 0x62);
+        press(&mut app, 0x63);
+        press(&mut app, 0x64);
+        press(&mut app, 0x65);
+        press(&mut app, 0x66);
+        let display = KeyboardDisplay {
+            note_labels: true,
+            centered: true,
+            color_saturation: 75,
+            color_scheme: computharp_core::view_model::KeyColorScheme::Neutral,
+            profile: computharp_core::view_model::KeyboardProfile::FullSizeAnsi,
+            legends: computharp_core::view_model::KeyboardLegends::Us,
+        };
+        assert_eq!(settings::load(&path).unwrap().unwrap().keyboard_display, display);
+        press(&mut app, 0x60);
+        press(&mut app, 0x66);
+        press(&mut app, 0x27);
+        press(&mut app, 0x28);
+        press(&mut app, 0x27);
+        press(&mut app, 0x63);
+        press(&mut app, 0x63);
+        let saved = settings::load(&path).unwrap().unwrap();
+        assert_eq!(saved.scale_root, Some(AbsNotes::C));
+        assert_eq!(saved.scale_mode, ScaleCodes::Dorian);
+        assert_eq!((saved.h_rule, saved.v_rule), (3, -1));
+        assert_eq!(saved.primary_keyboard_device.as_deref(), Some("keyboard"));
+        assert_eq!(saved.secondary_keyboard_device.as_deref(), Some("keyboard2"));
+        app.mapping_event(ConsoleEvent::MappingSave("test".into()));
+        let mut reopened = test_app(sounding_touchpad(Arc::default()));
+        reopened.restore_settings(path.clone());
+        assert_eq!(reopened.instrument.as_ref().unwrap().keyboard_display(), display);
+        assert_eq!(reopened.instrument.as_ref().unwrap().scale_selection(),
+            (Some(AbsNotes::C), ScaleCodes::Dorian));
+        assert_eq!(reopened.instrument.as_ref().unwrap().layout_preset(),
+            computharp_core::layout::LayoutPreset::AccordionB);
+        assert_eq!(reopened.instrument.as_ref().unwrap().secondary_keyboard.raw_device_name.as_deref(),
+            Some("keyboard2"));
+        reopened.instrument.as_mut().unwrap().set_keyboard_display(KeyboardDisplay::default());
+        reopened.instrument.as_mut().unwrap().set_rules(-1, 7).unwrap();
+        reopened.mapping_event(ConsoleEvent::MappingLoad("test".into()));
+        assert_eq!(reopened.instrument.as_ref().unwrap().keyboard_display(), KeyboardDisplay::default());
+        assert_eq!(reopened.instrument.as_ref().unwrap().scale_selection(),
+            (Some(AbsNotes::C), ScaleCodes::Dorian));
+        assert_eq!(reopened.instrument.as_ref().unwrap().secondary_keyboard.raw_device_name.as_deref(),
+            Some("keyboard2"));
+        assert_eq!(settings::load(&path).unwrap().unwrap().keyboard_display, KeyboardDisplay::default());
+        let saved = settings::load(&path).unwrap().unwrap();
+        assert_eq!((saved.h_rule, saved.v_rule), (-1, 7));
+        std::fs::remove_file(directory.join("mappings/test.json")).unwrap();
+        std::fs::remove_dir(directory.join("mappings")).unwrap();
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn general_reset_restores_active_defaults_but_keeps_saved_mapping_presets() {
+        use computharp_core::music::{AbsNotes, ScaleCodes};
+        use computharp_core::view_model::{KeyboardDisplay, KeyboardLegends, KeyboardProfile};
+
+        let directory = std::env::temp_dir().join(format!("computharp-general-reset-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("touchpad.conf");
+        let mut app = test_app(sounding_touchpad(Arc::default()));
+        app.mappings_dir = mappings::directory(&path);
+        app.restore_settings(path.clone());
+        {
+            let instrument = app.instrument.as_mut().unwrap();
+            instrument.set_secondary_device("keyboard2".into());
+            instrument.set_keyboard_display(KeyboardDisplay {
+                note_labels: true,
+                centered: true,
+                color_saturation: 35,
+                color_scheme: computharp_core::view_model::KeyColorScheme::Neutral,
+                profile: KeyboardProfile::FullSizeAnsi,
+                legends: KeyboardLegends::German,
+            });
+            instrument.set_scale_selection(Some(AbsNotes::D), ScaleCodes::Phrygian);
+            instrument.set_rules(-2, -7).unwrap();
+        }
+        app.save_settings();
+        let settings = app.current_settings().unwrap();
+        mappings::save(app.mappings_dir.as_ref().unwrap(), "keep me", &settings).unwrap();
+
+        app.instrument.as_mut().unwrap().set_console_active(true);
+        let press = |app: &mut ComputharpApp, code| {
+            let instrument = app.instrument.as_mut().unwrap();
+            instrument.process_key_event("keyboard", code, KeyPressState::Down);
+            instrument.process_key_event("keyboard", code, KeyPressState::Up);
+        };
+        press(&mut app, 0x69);
+        assert!(app.instrument.as_ref().unwrap().console_view().message
+            .is_some_and(|message| message.contains("presets will be kept")));
+        assert!(app.instrument.as_mut().unwrap().take_console_events().is_empty());
+        press(&mut app, 0x28);
+        press(&mut app, computharp_core::input::NUMPAD_ENTER);
+        app.apply_console_events();
+
+        let instrument = app.instrument.as_ref().unwrap();
+        assert_eq!(instrument.bow_mode, BowModeView::Off);
+        assert_eq!(instrument.keyboard_display(), KeyboardDisplay::default());
+        assert_eq!(instrument.scale_selection(), (None, ScaleCodes::Maj));
+        assert_eq!(instrument.layout_preset(), computharp_core::layout::LayoutPreset::Computharp);
+        assert_eq!(instrument.primary_keyboard.raw_device_name, None);
+        assert_eq!(instrument.secondary_keyboard.raw_device_name, None);
+        let saved = settings::load(&path).unwrap().unwrap();
+        assert_eq!(saved.keyboard_display, KeyboardDisplay::default());
+        assert_eq!(saved.scale_root, None);
+        assert_eq!((saved.h_rule, saved.v_rule), (1, 3));
+        assert_eq!(saved.primary_keyboard_device, None);
+        assert_eq!(mappings::list(app.mappings_dir.as_ref().unwrap()).unwrap(), ["keep me"]);
+
+        std::fs::remove_file(directory.join("mappings/keep me.json")).unwrap();
+        std::fs::remove_dir(directory.join("mappings")).unwrap();
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn failed_port_switch_keeps_current_port_and_shutdown_stops_notes() {
+        let messages = Arc::new(Mutex::new(Vec::new()));
+        let switches = Arc::new(Mutex::new(Vec::new()));
+        let mut instrument = Instrument::new(Box::new(FakeMidi {
+            messages: messages.clone(),
+            switches: switches.clone(),
+        }));
+        let mut input = FakeInput(vec![
+            event("keyboard", 0x2D, KeyPressState::Down),
+            event("keyboard", 0x21, KeyPressState::Down),
+            event("keyboard", 0x5A, KeyPressState::Down),
+        ]);
+        process_input(&mut instrument, &mut input);
+        assert_eq!(instrument.current_port_index, 0);
+        assert_eq!(*switches.lock().unwrap(), vec![1]);
+        input.0 = vec![event("keyboard", 0x21, KeyPressState::Down)];
+        process_input(&mut instrument, &mut input);
+        assert_eq!(*switches.lock().unwrap(), vec![1]);
+        stop_notes(&mut instrument);
+        assert_eq!(*messages.lock().unwrap(), vec![(60, 127), (60, 0)]);
+    }
+
+    #[test]
+    fn original_oem_keys_have_distinct_positions() {
+        let mut instrument = Instrument::new(Box::new(FakeMidi {
+            messages: Arc::default(),
+            switches: Arc::default(),
+        }));
+        instrument.set_primary_device("keyboard".into());
+        instrument.process_key_event("keyboard", 0xDB, KeyPressState::Down);
+        let vm = instrument.view_model();
+        assert_eq!(vm.primary_keyboard.rows[3][10].state, KeyPressState::Down);
+        assert_eq!(vm.primary_keyboard.rows[2][10].state, KeyPressState::Up);
+        assert_eq!(vm.primary_keyboard.rows[1][9].state, KeyPressState::Up);
+        instrument.process_key_event("keyboard", 0xBA, KeyPressState::Down);
+        instrument.process_key_event("keyboard", 0xC0, KeyPressState::Down);
+        let vm = instrument.view_model();
+        assert_eq!(vm.primary_keyboard.rows[2][10].state, KeyPressState::Down);
+        assert_eq!(vm.primary_keyboard.rows[1][9].state, KeyPressState::Down);
+    }
+
+    #[test]
+    fn return_and_note_changes_only_scale_root_without_sounding_note() {
+        use computharp_core::layout::LayoutPreset;
+        use computharp_core::music::{AbsNotes, ScaleCodes};
+
+        let messages = Arc::new(Mutex::new(Vec::new()));
+        let mut instrument = Instrument::new(Box::new(FakeMidi {
+            messages: messages.clone(),
+            switches: Arc::default(),
+        }));
+        let mut input = FakeInput(vec![
+            event("keyboard", 0x2D, KeyPressState::Down),
+            event("keyboard", 0x0D, KeyPressState::Down),
+            event("keyboard", 0x5A, KeyPressState::Down),
+            event("keyboard", 0x5A, KeyPressState::Down),
+        ]);
+        process_input(&mut instrument, &mut input);
+        assert_eq!(instrument.scale.unwrap().root, AbsNotes::C);
+        assert_eq!(instrument.scale.unwrap().code, ScaleCodes::Maj);
+        assert!(messages.lock().unwrap().is_empty());
+
+        input.0 = vec![
+            event("keyboard", 0x5A, KeyPressState::Up),
+            event("keyboard", 0x5A, KeyPressState::Down),
+        ];
+        process_input(&mut instrument, &mut input);
+        assert_eq!(instrument.scale.unwrap().code, ScaleCodes::Maj);
+        instrument.set_scale_selection(Some(AbsNotes::C), ScaleCodes::Dorian);
+        input.0 = vec![
+            event("keyboard", 0x58, KeyPressState::Down),
+            event("keyboard", 0x58, KeyPressState::Up),
+        ];
+        assert!(process_input(&mut instrument, &mut input));
+        assert_eq!(instrument.scale_selection(), (Some(AbsNotes::SC), ScaleCodes::Dorian));
+        assert!(messages.lock().unwrap().is_empty());
+        instrument.set_layout_preset(LayoutPreset::AccordionC).unwrap();
+        assert_eq!(instrument.view_model().scale.unwrap().code, ScaleCodes::Dorian);
+        assert_eq!(instrument.view_model().primary_keyboard.rows[0][0].midi_note.unwrap().pitch_value(), 60);
+    }
+
+    #[test]
+    fn numpad_changes_root_and_cycles_scale_types_independently_including_while_off() {
+        use computharp_core::music::{AbsNotes, ScaleCodes};
+
+        let messages = Arc::new(Mutex::new(Vec::new()));
+        let mut instrument = Instrument::new(Box::new(FakeMidi {
+            messages: messages.clone(), switches: Arc::default(),
+        }));
+        instrument.set_primary_device("keyboard".into());
+        let press = |instrument: &mut Instrument, code| {
+            let mut input = FakeInput(vec![
+                event("keyboard", code, KeyPressState::Down),
+                event("keyboard", code, KeyPressState::Up),
+            ]);
+            process_input(instrument, &mut input)
+        };
+        instrument.set_scale_selection(Some(AbsNotes::C), ScaleCodes::HarmonicMinor);
+        assert!(press(&mut instrument, 0x61));
+        assert_eq!(instrument.scale_selection(), (Some(AbsNotes::D), ScaleCodes::HarmonicMinor));
+        assert!(!press(&mut instrument, 0x61));
+        assert_eq!(instrument.scale_selection(), (Some(AbsNotes::D), ScaleCodes::HarmonicMinor));
+
+        instrument.set_scale_selection(Some(AbsNotes::D), ScaleCodes::Maj);
+        for code in ScaleCodes::ALL.into_iter().skip(1).chain([ScaleCodes::Maj]) {
+            assert!(press(&mut instrument, 0x6B));
+            assert_eq!(instrument.scale_selection(), (Some(AbsNotes::D), code));
+        }
+        assert!(press(&mut instrument, 0x6D));
+        assert_eq!(instrument.scale_selection(), (Some(AbsNotes::D), ScaleCodes::Chrom));
+        assert!(!press(&mut instrument, 0x6A));
+        assert_eq!(instrument.scale_selection(), (Some(AbsNotes::D), ScaleCodes::Chrom));
+        instrument.set_scale_selection(None, ScaleCodes::Chrom);
+        assert!(press(&mut instrument, 0x6B));
+        assert_eq!(instrument.scale_selection(), (None, ScaleCodes::Maj));
+        assert!(press(&mut instrument, 0x6D));
+        assert_eq!(instrument.scale_selection(), (None, ScaleCodes::Chrom));
+        assert!(press(&mut instrument, 0x60));
+        assert_eq!(instrument.scale_selection(), (Some(AbsNotes::C), ScaleCodes::Chrom));
+        assert!(messages.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn raw_interval_changes_are_reported_even_if_scale_root_stays_the_same() {
+        use computharp_core::music::{AbsNotes, ScaleCodes};
+        let mut instrument = Instrument::new(Box::new(FakeMidi {
+            messages: Arc::default(), switches: Arc::default(),
+        }));
+        instrument.set_primary_device("keyboard".into());
+        instrument.set_scale_selection(Some(AbsNotes::G), ScaleCodes::Dorian);
+        let mut input = FakeInput(vec![
+            event("keyboard", 0x0D, KeyPressState::Down),
+            event("keyboard", 0x32, KeyPressState::Down),
+            event("keyboard", 0x32, KeyPressState::Up),
+            event("keyboard", 0x0D, KeyPressState::Up),
+        ]);
+        assert!(process_input(&mut instrument, &mut input));
+        assert_eq!(instrument.scale_selection(), (Some(AbsNotes::G), ScaleCodes::Dorian));
+        assert_eq!((instrument.h_rule, instrument.v_rule), (1, 2));
+    }
+
+    #[test]
+    fn return_and_number_updates_both_layouts_and_selects_new_note() {
+        use computharp_core::music::AbsNotes;
+        let mut instrument = Instrument::new(Box::new(FakeMidi {
+            messages: Arc::default(),
+            switches: Arc::default(),
+        }));
+        instrument.set_primary_device("keyboard".into());
+        instrument.process_key_event("keyboard", 0x0D, KeyPressState::Down);
+        instrument.process_key_event("keyboard", 0x32, KeyPressState::Down);
+        assert_eq!((instrument.h_rule, instrument.v_rule), (1, 2));
+        assert_eq!(instrument.scale.unwrap().root, AbsNotes::G);
+        let vm = instrument.view_model();
+        assert_eq!(vm.primary_keyboard.rows[1][0].midi_note.unwrap().pitch_value(), 62);
+        assert_eq!(vm.secondary_keyboard.rows[1][0].midi_note.unwrap().pitch_value(), 62);
+        instrument.process_key_event("keyboard", 0x0D, KeyPressState::Up);
+        instrument.process_key_event("keyboard", 0x14, KeyPressState::Down);
+        assert!(instrument.scale.is_some());
+    }
+
+    #[test]
+    fn releasing_selector_key_does_not_stop_a_note_from_the_other_keyboard() {
+        let messages = Arc::new(Mutex::new(Vec::new()));
+        let mut instrument = Instrument::new(Box::new(FakeMidi {
+            messages: messages.clone(),
+            switches: Arc::default(),
+        }));
+        instrument.set_primary_device("primary".into());
+        instrument.set_secondary_device("secondary".into());
+        instrument.process_key_event("primary", 0x5A, KeyPressState::Down);
+        instrument.process_key_event("secondary", 0x0D, KeyPressState::Down);
+        instrument.process_key_event("secondary", 0x5A, KeyPressState::Down);
+        instrument.process_key_event("secondary", 0x0D, KeyPressState::Up);
+        instrument.process_key_event("secondary", 0x5A, KeyPressState::Up);
+        assert_eq!(*messages.lock().unwrap(), vec![(60, 127)]);
+        instrument.process_key_event("primary", 0x5A, KeyPressState::Up);
+        assert_eq!(*messages.lock().unwrap(), vec![(60, 127), (60, 0)]);
+    }
+
+    #[test]
+    fn main_and_numpad_enter_have_independent_highlights_and_selector_state() {
+        use computharp_core::input::NUMPAD_ENTER;
+        let mut instrument = Instrument::new(Box::new(FakeMidi {
+            messages: Arc::default(),
+            switches: Arc::default(),
+        }));
+        instrument.set_primary_device("keyboard".into());
+        instrument.process_key_event("keyboard", 0x0D, KeyPressState::Down);
+        instrument.process_key_event("keyboard", NUMPAD_ENTER, KeyPressState::Down);
+        instrument.process_key_event("keyboard", 0x0D, KeyPressState::Up);
+        let vm = instrument.view_model();
+        let state = |code| vm.primary_keyboard.fun_keys.iter()
+            .find(|key| key.key_code == code).unwrap().state;
+        assert_eq!(state(0x0D), KeyPressState::Up);
+        assert_eq!(state(NUMPAD_ENTER), KeyPressState::Down);
+        assert!(instrument.alt_selector);
+        instrument.process_key_event("keyboard", NUMPAD_ENTER, KeyPressState::Up);
+        assert!(!instrument.alt_selector);
+    }
+}

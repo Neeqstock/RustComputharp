@@ -1,6 +1,10 @@
 # Computharp
 
-Release packages contain the application executable and this guide. The Linux package is a `.tar.gz`; the Windows package is a `.zip`. Both target x86_64.
+Release packages contain the application executable, portable launchers, optional
+desktop-shortcut installers, icons, license notices and this guide. The Linux
+package is a `.tar.gz`; the Windows package is a `.zip`. Both target x86_64.
+Neither requires Rust, Cargo or the source tree. They are portable native
+packages, not static bundles of every operating-system library.
 
 ## Linux
 
@@ -8,10 +12,15 @@ Release packages contain the application executable and this guide. The Linux pa
 2. Ensure the system has ALSA runtime libraries and a desktop session.
 3. Make sure your user can read the keyboard devices under `/dev/input/event*`. Access through the `input` group grants broad access to keystrokes; use the device-permission method recommended by your distribution.
 4. Connect or start a MIDI output before launching the application.
-5. Run `./computharp` from a terminal.
+5. Run `./launch-computharp.sh` from the extracted folder. It also works when
+   called by an absolute path from another directory.
 
-For KDE Plasma desktop launchers, name the launcher `computharp.desktop` and
-set `StartupWMClass=computharp`, with `Icon` pointing to the Computharp logo.
+Optionally run `./install-desktop.sh` to add Computharp to your application menu.
+It writes `computharp.desktop` under `$XDG_DATA_HOME/applications` (or
+`~/.local/share/applications`), using your package's location and logo.
+This needs no administrator privileges and does not change device permissions.
+If you move the extracted folder, run the installer again.
+The installer sets `StartupWMClass=computharp` for KDE Plasma.
 The app embeds that logo as its window icon and uses `computharp` as its X11
 window class and Wayland application ID, so Plasma can associate the running
 window with the launcher. Restart the app after updating it.
@@ -20,9 +29,34 @@ window with the launcher. Restart the app after updating it.
 
 1. Extract the archive.
 2. Connect or start a MIDI output before launching the application.
-3. Run `computharp.exe`.
+3. Double-click `Launch-Computharp.cmd`, or run `computharp.exe` directly.
+4. Optionally double-click `Install-Desktop-Shortcut.cmd` to create a desktop
+   shortcut with the Computharp icon. If you move the extracted folder, reinstall
+   the shortcut.
 
-The Windows package is compiled on a GitHub-hosted Windows runner. Availability of a build does not imply testing with every keyboard, MIDI device, or driver. UDP phone-touch input is not currently connected to the application.
+The launcher uses its own folder, not your current working directory. If the
+application fails, it keeps the console open so you can read the error.
+
+The Windows package is compiled on a GitHub-hosted Windows runner. Availability
+of a build does not imply testing with every keyboard, MIDI device, or driver.
+The release build links the Microsoft C runtime statically, avoiding a separate
+Visual C++ runtime installation. Normal Windows graphics and MIDI drivers are
+still required.
+Windows touchpad support is not implemented yet; keyboard and PMP MIDI input
+remain available. UDP phone-touch input is not currently connected to the application.
+
+## Obtaining both packages
+
+After committing and pushing the source and release workflow, open GitHub
+**Actions > Build and publish release > Run workflow**. Download the
+`computharp-linux-x86_64` and `computharp-windows-x86_64` artifacts from the
+completed run; each contains its platform archive. Manual runs do not publish.
+Pushing a tag whose name starts with `v` builds both platforms and attaches the
+archives to a GitHub Release.
+
+The repository's `computharp-linux-x86_64.tar.gz` is a locally prepared Linux
+package. A Windows `.zip` is only available after a successful Windows build;
+the launchers alone are not a replacement for `computharp.exe`.
 
 ## Keyboards and legends
 
