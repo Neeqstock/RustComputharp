@@ -183,7 +183,12 @@ impl ComputharpApp {
 
     /// Applies a complete settings snapshot to the instrument and the controls.
     fn apply_settings(&mut self, settings: settings::Settings) -> Result<(), String> {
+        computharp_core::numpad::validate_numpad_configurations(
+            settings.numpads, settings.output_mappings, settings.multiplayer_enabled,
+        )?;
         if let Some(instrument) = &mut self.instrument {
+            instrument.set_numpad_configs(Default::default())?;
+            instrument.set_multiplayer_enabled(false)?;
             instrument.set_guitar_voicing(settings.guitar_voicing);
             instrument.set_keyboard_display(settings.keyboard_display);
             instrument.set_keyboard_devices(
@@ -200,6 +205,12 @@ impl ComputharpApp {
             for source in ControlSource::ALL {
                 instrument.set_axis_inversion(source, settings.axis_inversions[source.index()]);
             }
+            instrument.set_player_channels(settings.player_channels)?;
+            for (index, mode) in settings.player_modes.into_iter().enumerate() {
+                instrument.set_player_mode(index, mode)?;
+            }
+            instrument.set_multiplayer_enabled(settings.multiplayer_enabled)?;
+            instrument.set_numpad_configs(settings.numpads)?;
         }
         self.touchpad_controls.sensitivity = settings.touchpad.sensitivity as f32;
         self.touchpad_controls.smoothing_ms = settings.touchpad.smoothing_ms;
@@ -227,6 +238,10 @@ impl ComputharpApp {
             pfp_mappings: self.pfp_mappings,
             output_mappings: instrument.output_mappings(),
             axis_inversions: ControlSource::ALL.map(|source| instrument.axis_inversion(source)),
+            multiplayer_enabled: instrument.multiplayer_enabled(),
+            player_modes: [instrument.player_mode(0)?, instrument.player_mode(1)?],
+            player_channels: [instrument.player_channel(0)?, instrument.player_channel(1)?],
+            numpads: instrument.numpad_configs(),
         })
     }
 
@@ -253,6 +268,9 @@ impl ComputharpApp {
                     settings.v_rule = current.v_rule;
                     settings.primary_keyboard_device = current.primary_keyboard_device;
                     settings.secondary_keyboard_device = current.secondary_keyboard_device;
+                    settings.multiplayer_enabled = current.multiplayer_enabled;
+                    settings.player_modes = current.player_modes;
+                    settings.player_channels = current.player_channels;
                     self.apply_settings(settings)
                 })
                 .map(|()| {
@@ -313,7 +331,7 @@ impl ComputharpApp {
         #[cfg(target_os = "linux")]
         { self.touchpad = None; }
         if let Some(instrument) = &mut self.instrument {
-            if instrument.bow_mode.is_touch_gated() {
+            if instrument.mode_for_source(ControlSource::Touchpad).is_touch_gated() {
                 instrument.reset_touchpad_touch();
             }
         }
@@ -321,7 +339,7 @@ impl ComputharpApp {
 
     fn sync_touchpad(&mut self) {
         let selected = self.instrument.as_ref()
-            .is_some_and(|instrument| instrument.bow_mode.is_touch_gated());
+            .is_some_and(|instrument| instrument.mode_for_source(ControlSource::Touchpad).is_touch_gated());
         if !selected {
             self.touchpad_controls.paused = false;
         }
@@ -366,7 +384,7 @@ impl ComputharpApp {
 
     fn pause_touchpad(&mut self) {
         if let Some(instrument) = &mut self.instrument {
-            if instrument.bow_mode.is_touch_gated() {
+            if instrument.mode_for_source(ControlSource::Touchpad).is_touch_gated() {
                 self.touchpad_controls.paused = true;
                 instrument.reset_touchpad_touch();
             }
@@ -455,8 +473,8 @@ impl ComputharpApp {
     fn load_mode_mapping(&mut self) {
         self.pfp.learning = None;
         let Some(instrument) = &mut self.instrument else { return };
-        self.touchpad_controls.output = OutputControls::from_mapping(instrument.output_mapping(instrument.bow_mode));
-        let Some(slot) = Self::mapping_slot(instrument.bow_mode) else { return };
+        self.touchpad_controls.output = OutputControls::from_mapping(instrument.output_mapping(instrument.editor_mode()));
+        let Some(slot) = Self::mapping_slot(instrument.mode_for_source(ControlSource::Pmp)) else { return };
         let config = self.pfp_mappings[slot];
         match instrument.configure_pfp(config) {
             Ok(()) => {
@@ -490,19 +508,20 @@ impl ComputharpApp {
         }
         let mut save = false;
         let mut reset = false;
+        let mut reload_pmp = false;
         for event in events {
             match event {
                 ConsoleEvent::OutputMappingChanged => {
                     if let Some(instrument) = &self.instrument {
                         self.touchpad_controls.output =
-                            OutputControls::from_mapping(instrument.output_mapping(instrument.bow_mode));
+                            OutputControls::from_mapping(instrument.output_mapping(instrument.editor_mode()));
                     }
                     save = true;
                 }
                 ConsoleEvent::OutputSourceChanged => {
                     if let Some(instrument) = &self.instrument {
                         self.touchpad_controls.output =
-                            OutputControls::from_mapping(instrument.output_mapping(instrument.bow_mode));
+                            OutputControls::from_mapping(instrument.output_mapping(instrument.editor_mode()));
                     }
                 }
                 ConsoleEvent::ExpressionRateChanged(hz) => {
@@ -516,6 +535,9 @@ impl ComputharpApp {
                         self.touchpad_controls.smoothing_ms = settings.smoothing_ms;
                         self.touchpad_controls.border_deadzone_percent = settings.border_deadzone_percent;
                         self.pfp.vibrato = instrument.pfp_vibrato();
+                        if let Some(slot) = Self::mapping_slot(instrument.mode_for_source(ControlSource::Pmp)) {
+                            reload_pmp |= instrument.view_model().pfp_input.config != self.pfp_mappings[slot];
+                        }
                     }
                     save = true;
                 }
@@ -544,7 +566,7 @@ impl ComputharpApp {
                         ConsoleLearnAxis::Y => LearnTarget::Y,
                     };
                     let allowed = self.instrument.as_ref()
-                        .is_some_and(|instrument| Self::mapping_slot(instrument.bow_mode).is_some());
+                        .is_some_and(|instrument| Self::mapping_slot(instrument.mode_for_source(ControlSource::Pmp)).is_some());
                     self.pfp.learning = (allowed && self.pfp.learning != Some(target)).then_some(target);
                 }
                 ConsoleEvent::ResetSettings => reset = true,
@@ -579,6 +601,7 @@ impl ComputharpApp {
                 save = true;
             }
         }
+        if reload_pmp { self.load_mode_mapping(); }
         if save {
             self.save_settings();
         }
@@ -587,7 +610,7 @@ impl ComputharpApp {
     }
 
     fn reset_mapping(&mut self) {
-        let Some(slot) = self.instrument.as_ref().and_then(|i| Self::mapping_slot(i.bow_mode)) else {
+        let Some(slot) = self.instrument.as_ref().and_then(|i| Self::mapping_slot(i.mode_for_source(ControlSource::Pmp))) else {
             return;
         };
         self.pfp_mappings[slot] = PfpConfig::default();
@@ -600,7 +623,7 @@ impl ComputharpApp {
         match mapping {
             Ok(mapping) => {
                 let Some(instrument) = &mut self.instrument else { return };
-                if let Err(error) = instrument.configure_output_mapping(instrument.bow_mode, mapping) {
+                if let Err(error) = instrument.configure_output_mapping(instrument.editor_mode(), mapping) {
                     self.settings_error(error);
                     return;
                 }
@@ -618,7 +641,7 @@ impl ComputharpApp {
         if status & 0xF0 != 0xB0 || cc > 127 || value > 127 {
             return false;
         }
-        let Some(slot) = self.instrument.as_ref().and_then(|i| Self::mapping_slot(i.bow_mode)) else {
+        let Some(slot) = self.instrument.as_ref().and_then(|i| Self::mapping_slot(i.mode_for_source(ControlSource::Pmp))) else {
             return false;
         };
         let mut config = self.pfp_mappings[slot];
@@ -658,7 +681,7 @@ impl ComputharpApp {
                         return;
                     }
                 }
-                if let Some(slot) = self.instrument.as_ref().and_then(|i| Self::mapping_slot(i.bow_mode)) {
+                if let Some(slot) = self.instrument.as_ref().and_then(|i| Self::mapping_slot(i.mode_for_source(ControlSource::Pmp))) {
                     self.pfp_mappings[slot] = config;
                 }
                 // Ignore older queued events without destroying the routed virtual port.
@@ -702,6 +725,7 @@ fn process_input(instrument: &mut Instrument, input: &mut impl KeyboardSource) -
         instrument.secondary_keyboard.raw_device_name.clone(),
         instrument.scale_selection(),
         (instrument.h_rule, instrument.v_rule),
+        (instrument.player_mode(0), instrument.player_mode(1)),
     );
     for event in input.poll_events() {
         instrument.process_key_event(&event.device_name, event.key_code, event.state);
@@ -711,6 +735,7 @@ fn process_input(instrument: &mut Instrument, input: &mut impl KeyboardSource) -
         instrument.secondary_keyboard.raw_device_name.clone(),
         instrument.scale_selection(),
         (instrument.h_rule, instrument.v_rule),
+        (instrument.player_mode(0), instrument.player_mode(1)),
     )
 }
 
@@ -730,8 +755,12 @@ impl Drop for ComputharpApp {
         #[cfg(target_os = "linux")]
         { self.touchpad = None; }
         if let Some(instrument) = &mut self.instrument {
-            instrument.reset_pfp_touch();
-            stop_notes(instrument);
+            if instrument.multiplayer_enabled() { instrument.midi_panic(); }
+            else {
+                instrument.reset_numpad();
+                instrument.reset_pfp_touch();
+                stop_notes(instrument);
+            }
         }
     }
 }
@@ -757,6 +786,10 @@ fn update(state: &mut ComputharpApp, message: Message) -> Task<Message> {
             state.focused = focused;
             if !focused {
                 state.escape_down = false;
+                if let Some(instrument) = &mut state.instrument {
+                    if instrument.multiplayer_enabled() { instrument.midi_panic(); }
+                    else { instrument.reset_numpad(); }
+                }
             }
         }
         Message::EscapePressed => state.escape_pressed(),
@@ -779,6 +812,17 @@ fn update(state: &mut ComputharpApp, message: Message) -> Task<Message> {
             }
         }
         Message::Gui(GuiMessage::ModeSelected(mode)) => {
+            if let Some(instrument) = &mut state.instrument {
+                if instrument.multiplayer_enabled() {
+                    if let Err(error) = instrument.set_player_mode(instrument.output_source().index(), mode) {
+                        state.settings_error(error);
+                    } else {
+                        state.load_mode_mapping();
+                        state.save_settings();
+                    }
+                    return Task::none();
+                }
+            }
             if mode.is_touch_gated() {
                 #[cfg(target_os = "linux")]
                 { state.touchpad = None; }
@@ -887,14 +931,21 @@ fn update(state: &mut ComputharpApp, message: Message) -> Task<Message> {
             let mut console_saved_settings = false;
             if let (Some(instrument), Some(input)) = (&mut state.instrument, &mut state.input) {
                 let previous_mode = instrument.bow_mode;
+                let previous_touchpad_mode = instrument.mode_for_source(ControlSource::Touchpad);
+                let previous_pmp_mode = instrument.mode_for_source(ControlSource::Pmp);
                 persisted_state_changed = process_input(instrument, input);
                 let mode_changed = previous_mode != instrument.bow_mode;
-                if mode_changed && instrument.bow_mode.is_touch_gated() {
+                let touchpad_mode_changed =
+                    previous_touchpad_mode != instrument.mode_for_source(ControlSource::Touchpad);
+                let pmp_mode_changed = previous_pmp_mode != instrument.mode_for_source(ControlSource::Pmp);
+                if (mode_changed || touchpad_mode_changed)
+                    && instrument.mode_for_source(ControlSource::Touchpad).is_touch_gated()
+                {
                     #[cfg(target_os = "linux")]
                     { state.touchpad = None; }
                     state.touchpad_attempted = false;
                 }
-                if mode_changed {
+                if mode_changed || pmp_mode_changed {
                     state.load_mode_mapping();
                 }
                 console_saved_settings = state.apply_console_events();
@@ -2300,26 +2351,26 @@ mod tests {
     }
 
     #[test]
-    fn raw_interval_changes_are_reported_even_if_scale_root_stays_the_same() {
+    fn return_and_number_does_not_change_intervals_or_report_unchanged_root() {
         use computharp_core::music::{AbsNotes, ScaleCodes};
         let mut instrument = Instrument::new(Box::new(FakeMidi {
             messages: Arc::default(), switches: Arc::default(),
         }));
         instrument.set_primary_device("keyboard".into());
-        instrument.set_scale_selection(Some(AbsNotes::G), ScaleCodes::Dorian);
+        instrument.set_scale_selection(Some(AbsNotes::SA), ScaleCodes::Dorian);
         let mut input = FakeInput(vec![
             event("keyboard", 0x0D, KeyPressState::Down),
             event("keyboard", 0x32, KeyPressState::Down),
             event("keyboard", 0x32, KeyPressState::Up),
             event("keyboard", 0x0D, KeyPressState::Up),
         ]);
-        assert!(process_input(&mut instrument, &mut input));
-        assert_eq!(instrument.scale_selection(), (Some(AbsNotes::G), ScaleCodes::Dorian));
-        assert_eq!((instrument.h_rule, instrument.v_rule), (1, 2));
+        assert!(!process_input(&mut instrument, &mut input));
+        assert_eq!(instrument.scale_selection(), (Some(AbsNotes::SA), ScaleCodes::Dorian));
+        assert_eq!((instrument.h_rule, instrument.v_rule), (1, 3));
     }
 
     #[test]
-    fn return_and_number_updates_both_layouts_and_selects_new_note() {
+    fn return_and_number_selects_root_without_updating_layouts() {
         use computharp_core::music::AbsNotes;
         let mut instrument = Instrument::new(Box::new(FakeMidi {
             messages: Arc::default(),
@@ -2328,11 +2379,11 @@ mod tests {
         instrument.set_primary_device("keyboard".into());
         instrument.process_key_event("keyboard", 0x0D, KeyPressState::Down);
         instrument.process_key_event("keyboard", 0x32, KeyPressState::Down);
-        assert_eq!((instrument.h_rule, instrument.v_rule), (1, 2));
-        assert_eq!(instrument.scale.unwrap().root, AbsNotes::G);
+        assert_eq!((instrument.h_rule, instrument.v_rule), (1, 3));
+        assert_eq!(instrument.scale.unwrap().root, AbsNotes::SA);
         let vm = instrument.view_model();
-        assert_eq!(vm.primary_keyboard.rows[1][0].midi_note.unwrap().pitch_value(), 62);
-        assert_eq!(vm.secondary_keyboard.rows[1][0].midi_note.unwrap().pitch_value(), 62);
+        assert_eq!(vm.primary_keyboard.rows[1][0].midi_note.unwrap().pitch_value(), 63);
+        assert_eq!(vm.secondary_keyboard.rows[1][0].midi_note.unwrap().pitch_value(), 63);
         instrument.process_key_event("keyboard", 0x0D, KeyPressState::Up);
         instrument.process_key_event("keyboard", 0x14, KeyPressState::Down);
         assert!(instrument.scale.is_some());

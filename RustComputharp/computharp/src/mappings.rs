@@ -32,6 +32,8 @@ struct MappingFile {
     pmp_invert_x: bool,
     #[serde(default)]
     pmp_invert_y: bool,
+    #[serde(default)]
+    numpads: Option<[String; 2]>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -152,6 +154,7 @@ fn encode(name: &str, settings: &Settings) -> Result<String, String> {
         touchpad_invert_y: settings.axis_inversions[0].invert_y,
         pmp_invert_x: settings.axis_inversions[1].invert_x,
         pmp_invert_y: settings.axis_inversions[1].invert_y,
+        numpads: Some(settings.numpads.map(|config| config.to_string())),
     };
     serde_json::to_string_pretty(&contents).map_err(|error| error.to_string())
 }
@@ -160,6 +163,7 @@ fn validate(settings: &Settings) -> Result<(), String> {
     settings.touchpad.validate()?;
     validate_rate(settings.expression_hz)?;
     settings.pfp_mappings.iter().try_for_each(|config| config.validate())?;
+    computharp_core::numpad::validate_numpad_configurations(settings.numpads, settings.output_mappings, settings.multiplayer_enabled)?;
     settings.output_mappings.iter()
         .zip(computharp_core::view_model::BowModeView::MAPPING_SLOTS)
         .try_for_each(|(mapping, (_, source))| mapping.validate_for_source(source))
@@ -199,7 +203,7 @@ fn read_mapping(path: &Path) -> Result<(String, Settings), String> {
             multitouch_area: output.multitouch_area.parse().map_err(&invalid)?,
         };
     }
-    let settings = Settings {
+    let mut settings = Settings {
         touchpad: TouchpadSettings {
             sensitivity: contents.surface.sensitivity,
             smoothing_ms: contents.surface.smoothing_ms,
@@ -208,6 +212,11 @@ fn read_mapping(path: &Path) -> Result<(String, Settings), String> {
         expression_hz: contents.guard_hz,
         pfp_mappings,
         output_mappings,
+        numpads: match contents.numpads {
+            Some(values) => [values[0].parse().map_err(&invalid)?, values[1].parse().map_err(&invalid)?],
+            None => Default::default(),
+        },
+        multiplayer_enabled: true,
         axis_inversions: [
             AxisInversion { invert_x: contents.touchpad_invert_x, invert_y: contents.touchpad_invert_y },
             AxisInversion { invert_x: contents.pmp_invert_x, invert_y: contents.pmp_invert_y },
@@ -221,6 +230,7 @@ fn read_mapping(path: &Path) -> Result<(String, Settings), String> {
         ..Settings::default()
     };
     validate(&settings).map_err(invalid)?;
+    settings.multiplayer_enabled = false;
     Ok((name, settings))
 }
 
@@ -314,9 +324,15 @@ pub fn duplicate(directory: &Path, from: &str, to: &str) -> Result<String, Strin
 mod tests {
     use super::*;
     use computharp_core::midi::OutputDestination;
+    use computharp_core::numpad::{NumpadBinding, NumpadConfig};
 
     fn sample() -> Settings {
+        let mut numpads = [NumpadConfig::default(); 2];
+        numpads[0].midi = true;
+        numpads[0].keys[3] = NumpadBinding::Cc { controller: 30, on: 100, off: 10, toggle: true };
+        numpads[1].keys[4] = NumpadBinding::Note { note: 0, velocity: 60, toggle: false };
         Settings {
+            numpads,
             keyboard_display: Default::default(),
             guitar_voicing: GuitarVoicing::FullPolyphony,
             touchpad: TouchpadSettings { sensitivity: 2.4, smoothing_ms: 300, border_deadzone_percent: 10 },
@@ -361,6 +377,7 @@ mod tests {
         assert_eq!(loaded.pfp_mappings, settings.pfp_mappings);
         assert_eq!(loaded.output_mappings, settings.output_mappings);
         assert_eq!(loaded.axis_inversions, settings.axis_inversions);
+        assert_eq!(loaded.numpads, settings.numpads);
         let text = std::fs::read_to_string(dir.join("Live set.json")).unwrap();
         assert!(text.contains("\"format\": \"computharp-mapping\"") && text.contains("\"name\": \"Live set\""));
 
@@ -388,6 +405,7 @@ mod tests {
         for key in ["touchpad_invert_x", "touchpad_invert_y", "pmp_invert_x", "pmp_invert_y"] {
             contents.as_object_mut().unwrap().remove(key);
         }
+        contents.as_object_mut().unwrap().remove("numpads");
         for output in contents["outputs"].as_object_mut().unwrap().values_mut() {
             let output = output.as_object_mut().unwrap();
             output.remove("multitouch_distance");
@@ -396,6 +414,7 @@ mod tests {
         std::fs::write(&path, serde_json::to_string(&contents).unwrap()).unwrap();
         let loaded = load(&dir, "legacy").unwrap();
         assert_eq!(loaded.axis_inversions, [AxisInversion::default(); 2]);
+        assert_eq!(loaded.numpads, [NumpadConfig::default(); 2]);
         for (old, actual) in sample().output_mappings.into_iter().zip(loaded.output_mappings) {
             assert_eq!((actual.expression, actual.modulation), (old.expression, old.modulation));
             assert_eq!((actual.multitouch_distance, actual.multitouch_area),

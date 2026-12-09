@@ -3,6 +3,11 @@
 These are proposals, not implemented features or a committed release schedule.
 The current single-contact musical behavior must remain available.
 
+## Independent player scales and layouts
+
+- Explore separate scale, root and H/V layout settings for each musician in
+  multiplayer, while retaining a shared setting as an option.
+
 ## Bow redesign: a clean-sheet proposal
 
 Treat Bow as a **virtual bowed string**, rather than directly translating noisy

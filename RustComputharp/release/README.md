@@ -103,7 +103,7 @@ restores active settings after a confirmation; it keeps saved mapping presets.
 Keyboard assignments and the current musical scale/root are restored on the
 next launch. They are stored in the application settings, not in mapping presets.
 
-While playing, **Enter + note key** and the numpad note selectors change only
+While playing, **Enter + note key** and the default numpad note selectors change only
 the scale root, preserving the chosen scale type even when the same root is
 pressed again. Numpad **+** selects the next scale type and **-** the previous,
 wrapping through the Music menu's scale list without changing the root.
@@ -120,6 +120,28 @@ While the terminal is open, the lower-right screen previews the active menu or
 choice list. Long lists scroll to keep the current item visible, including
 scale/mode choices, MIDI destinations and saved mappings. It returns to the
 Play mode list when the terminal closes.
+
+## Multiplayer and numpad MIDI
+
+Open **Keyboard > Multiplayer** to enable two independent players: KB1 uses
+the touchpad and KB2 uses PMP. Choose Keyboard, Bow, Pad or Guitar and a MIDI
+channel for each; channels must be different. Space, TOUCH, Drone and
+Enter + BOW affect their own player. Scale and H/V remain shared. With
+multiplayer off, both keyboards and controllers retain their shared behavior.
+
+In **Keyboard > Numpad MIDI**, select KB1 or KB2, choose Scale or MIDI, then
+select a digit 0-9. Set its action to Disabled, Note or CC, adjust the note/CC
+number and velocity or on/off values, and choose Momentary or Toggle.
+Note-on velocity is 1-127; CC values and note numbers are 0-127. The menu
+rejects conflicting CC mappings on the same channel and warns about channel
+mode CC120-127. In MIDI mode unmapped digits do nothing; numpad +/- still
+change scale type and * is always global PANIC. The terminal retains its
+normal navigation regardless of these assignments.
+
+Mappings and Scale/MIDI choices are autosaved and included in MIDI mapping
+presets. Multiplayer modes and channels are personal settings, not part of a
+preset. Safety resets release active numpad controls; held keys must be released
+before they can trigger again.
 
 ## Drone
 
@@ -262,16 +284,16 @@ synthesizer output to avoid MIDI feedback.
 2. On Linux, leave **Computharp:PMP input (virtual)** selected and connect PMP to
    it. To subscribe to an existing source instead, click **Refresh** next to
    **PMP input**, then select the receiver/loopback. Only one input is active.
-3. Select **Bow**, **Pad** or **Guitar** under **Play mode**. The BOW
-   keyboard key cycles Keyboard, Bow, Pad and Guitar.
+3. Select **Bow**, **Pad** or **Guitar** under **Play mode**. Hold **Enter**
+   and press the BOW key to cycle Keyboard, Bow, Pad and Guitar.
 4. In **MIDI in**, set the receiver's MIDI channel (1-16),
    X CC and Y CC (0-127), then select **Apply**. Alternatively, select **Learn X**
    or **Learn Y** and move that controller control: the next valid CC message
    sets its CC and the channel. X and Y must use distinct CCs.
 
 Each of Bow, Pad and Guitar has its own PMP input mapping, saved after **Apply** or a
-successful Learn and restored on launch. Switching modes (including with the
-BOW key) loads that mode's mapping. **Reset** restores only the current mode
+successful Learn and restored on launch. Switching modes (including with
+Enter + BOW) loads that mode's mapping. **Reset** restores only the current mode
 to channel 1, X CC40 and Y CC41, cancels Learn and unapplied edits, and saves
 the reset. These defaults are not a verified PMP preset. Applying, learning
 or resetting clears PMP touch and stops its sounding notes without reconnecting
@@ -404,7 +426,7 @@ This MIDI path is independent of the legacy UDP phone receiver.
 
 ## Linux touchpad in Bow, Pad and Guitar
 
-Select **Bow**, **Pad** or **Guitar** under **Play mode** (also included in the BOW key's mode
+Select **Bow**, **Pad** or **Guitar** under **Play mode** (also included in the Enter + BOW mode
 cycle). No MIDI input or PMP receiver is needed. One readable Linux
 type-B multitouch touchpad is required; touchscreens and ordinary mice are not
 selected. Multiple touchpads currently produce an explicit error rather than

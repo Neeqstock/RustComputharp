@@ -337,13 +337,19 @@ fn console_panel(
     let body: Element<'static, Message> = if vm.console.active {
         console_menu(&vm.console, pfp)
     } else {
-        column![
-            terminal::line("play mode", vm.bow_mode.to_string()),
-            terminal::line("touchpad", touchpad.status.clone()),
-            text("Press INS / CANC to map keyboards")
-                .font(terminal::MONO).size(terminal::TEXT_PX).color(terminal::TEXT),
-            text("esc  terminal").font(terminal::MONO).size(terminal::TEXT_PX).color(terminal::DIM),
-        ].spacing(2).into()
+        let modes = if let Some(players) = vm.players {
+            column![
+                terminal::line("KB1 / touchpad", format!("{} ch{}", players[0].0, players[0].1)),
+                terminal::line("KB2 / PMP", format!("{} ch{}", players[1].0, players[1].1)),
+            ]
+        } else {
+            column![terminal::line("play mode", vm.bow_mode.to_string())]
+        };
+        modes.push(terminal::line("touchpad", touchpad.status.clone()))
+            .push(text("Press INS / CANC to map keyboards")
+                .font(terminal::MONO).size(terminal::TEXT_PX).color(terminal::TEXT))
+            .push(text("esc  terminal").font(terminal::MONO).size(terminal::TEXT_PX).color(terminal::DIM))
+            .spacing(2).into()
     };
     terminal::screen_sized(body, Length::Fill, Length::Fill)
 }
@@ -435,7 +441,7 @@ fn main_layout(profile: KeyboardProfile) -> [Vec<KeySpec>; 6] {
             KeySpec::unmapped("Scr"), KeySpec::unmapped("Pause"),
         ],
         vec![
-            KeySpec::fun("BOW", 0xDC, 4),
+            KeySpec::fun("R+BOW", 0xDC, 4),
             KeySpec::note("1", 0x31), KeySpec::note("2", 0x32),
             KeySpec::note("3", 0x33), KeySpec::note("4", 0x34),
             KeySpec::note("5", 0x35), KeySpec::note("6", 0x36),

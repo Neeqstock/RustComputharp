@@ -3,6 +3,7 @@
 use crate::input::NUMPAD_ENTER;
 use crate::layout::{LayoutPreset, MAX_H_RULE, MAX_V_RULE, step_rule};
 use crate::midi::{OutputDestination, OutputMapping, OUTPUT_CHOICES};
+use crate::numpad::NumpadBinding;
 use crate::music::{AbsNotes, ScaleCodes};
 use crate::pfp::{PfpConfig, PfpInputMonitor};
 use crate::view_model::{BowModeView, ControlSource, KeyboardDisplay, KeyboardLegends, KeyboardProfile};
@@ -42,6 +43,8 @@ pub enum ConsoleScreen {
     Music,
     Mappings,
     Keyboard,
+    Multiplayer,
+    Numpad,
     ResetConfirm,
 }
 
@@ -147,6 +150,21 @@ enum Row {
     KeyLegends,
     KeySaturation,
     KeyColors,
+    MultiplayerMenu,
+    MultiplayerEnabled,
+    PlayerOneMode,
+    PlayerTwoMode,
+    PlayerOneChannel,
+    PlayerTwoChannel,
+    NumpadMenu,
+    NumpadPlayer,
+    NumpadMode,
+    NumpadDigit,
+    NumpadKind,
+    NumpadNumber,
+    NumpadOn,
+    NumpadOff,
+    NumpadToggle,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -169,6 +187,8 @@ pub struct ConsoleState {
     mapping_selected: usize,
     edit: Option<TextEdit>,
     confirm_delete: bool,
+    numpad_player: usize,
+    numpad_digit: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -236,7 +256,7 @@ impl Instrument {
         self.console.mapping_source = source;
         self.console.message = None;
         if self.console.screen == ConsoleScreen::MidiOut {
-            self.console.pending = self.bow_mode.is_touch_gated().then(|| self.output_mapping(self.bow_mode));
+            self.console.pending = self.editor_mode().is_touch_gated().then(|| self.output_mapping(self.editor_mode()));
             self.console.cursor = self.console.cursor.min(self.rows().len() - 1);
         }
         self.console.events.push(ConsoleEvent::OutputSourceChanged);
@@ -256,6 +276,8 @@ impl Instrument {
         if self.console.active == active {
             return;
         }
+        if active { self.reset_numpad(); }
+        if active && self.multiplayer.enabled { self.midi_panic(); }
         let (events, ports, port_selected, mapping_names, mapping_selected) = (
             std::mem::take(&mut self.console.events),
             std::mem::take(&mut self.console.ports),
@@ -269,8 +291,8 @@ impl Instrument {
         };
         // A held Return or selector must not leak across the two modes.
         self.alt_selector = false;
-        self.selector_keys.clear();
-        if self.bow_mode.is_touch_gated() {
+        if active && !self.multiplayer.enabled { self.selector_keys.clear(); }
+        if !self.multiplayer.enabled && self.bow_mode.is_touch_gated() {
             self.reset_pfp_touch();
         }
     }
@@ -382,7 +404,15 @@ impl Instrument {
             ConsoleScreen::Music => vec![Row::ScaleRoot, Row::ScaleType, Row::Layout, Row::HRule, Row::VRule],
             ConsoleScreen::Keyboard => vec![
                 Row::KeyLabels, Row::KeyAlignment, Row::KeyProfile, Row::KeyLegends, Row::KeySaturation, Row::KeyColors,
+                Row::MultiplayerMenu,
+                Row::NumpadMenu,
             ],
+            ConsoleScreen::Multiplayer => vec![
+                Row::MultiplayerEnabled, Row::PlayerOneMode, Row::PlayerOneChannel,
+                Row::PlayerTwoMode, Row::PlayerTwoChannel,
+            ],
+            ConsoleScreen::Numpad => vec![Row::NumpadPlayer, Row::NumpadMode, Row::NumpadDigit,
+                Row::NumpadKind, Row::NumpadNumber, Row::NumpadOn, Row::NumpadOff, Row::NumpadToggle],
             ConsoleScreen::Mappings => vec![
                 Row::MappingPick, Row::MappingLoad, Row::MappingSaveAs, Row::MappingDuplicate,
                 Row::MappingRename, Row::MappingDelete, Row::MappingImport, Row::MappingExport,
@@ -400,7 +430,7 @@ impl Instrument {
                 rows
             }
             ConsoleScreen::MidiOut => vec![Row::Guard],
-            ConsoleScreen::MidiIn if self.bow_mode.is_touch_gated() => vec![
+            ConsoleScreen::MidiIn if self.mode_for_source(ControlSource::Pmp).is_touch_gated() => vec![
                 Row::Input, Row::Refresh, Row::Disconnect, Row::Channel, Row::XCc, Row::YCc,
                 Row::ApplyInput, Row::ResetInput, Row::LearnX, Row::LearnY,
             ],
@@ -422,8 +452,8 @@ impl Instrument {
         self.console.screen = screen;
         self.console.cursor = cursor;
         self.console.message = None;
-        self.console.pending = (screen == ConsoleScreen::MidiOut && self.bow_mode.is_touch_gated())
-            .then(|| self.output_mapping(self.bow_mode));
+        self.console.pending = (screen == ConsoleScreen::MidiOut && self.editor_mode().is_touch_gated())
+            .then(|| self.output_mapping(self.editor_mode()));
         self.console.pending_port = None;
         self.console.pending_input = None;
         self.console.confirm_delete = false;
@@ -443,6 +473,14 @@ impl Instrument {
             ConsoleScreen::Music => Some(5),
             ConsoleScreen::Mappings => Some(6),
             ConsoleScreen::Keyboard => Some(7),
+            ConsoleScreen::Multiplayer => {
+                self.console_go(ConsoleScreen::Keyboard, 6);
+                return;
+            }
+            ConsoleScreen::Numpad => {
+                self.console_go(ConsoleScreen::Keyboard, 7);
+                return;
+            }
             ConsoleScreen::ResetConfirm => Some(8),
         }) else { return };
         self.console_go(ConsoleScreen::Root, cursor);
@@ -457,7 +495,7 @@ impl Instrument {
     }
 
     fn apply_pending_output(&mut self, mapping: OutputMapping) {
-        match self.configure_output_mapping(self.bow_mode, mapping) {
+        match self.configure_output_mapping(self.editor_mode(), mapping) {
             Ok(()) => {
                 self.console.pending = Some(mapping);
                 self.console.message = None;
@@ -470,7 +508,7 @@ impl Instrument {
     fn console_activate(&mut self) {
         match (self.console.screen, self.console.cursor) {
             (ConsoleScreen::Root, 0) => {
-                let current = BowModeView::ALL.iter().position(|mode| *mode == self.bow_mode);
+                let current = BowModeView::ALL.iter().position(|mode| *mode == self.editor_mode());
                 self.console_go(ConsoleScreen::PlayMode, current.unwrap_or(0));
             }
             (ConsoleScreen::Root, 1) => self.console_go(ConsoleScreen::Sound, 0),
@@ -491,7 +529,13 @@ impl Instrument {
             }
             (ConsoleScreen::PlayMode, index) => {
                 if let Some(mode) = BowModeView::ALL.get(index) {
-                    self.set_bow_mode(*mode);
+                    if self.multiplayer_enabled() {
+                        if let Err(error) = self.set_player_mode(self.output_source().index(), *mode) {
+                            self.console.message = Some(error);
+                        } else {
+                            self.console.events.push(ConsoleEvent::SettingsChanged);
+                        }
+                    } else { self.set_bow_mode(*mode); }
                 }
             }
             (_, _) => match self.current_row() {
@@ -547,6 +591,13 @@ impl Instrument {
                     None => self.console.message = Some("Select a saved mapping to export".into()),
                 },
                 Some(Row::MappingPick) => {}
+                Some(Row::MultiplayerMenu) => self.console_go(ConsoleScreen::Multiplayer, 0),
+                Some(Row::NumpadMenu) => self.console_go(ConsoleScreen::Numpad, 0),
+                Some(Row::NumpadPlayer | Row::NumpadMode | Row::NumpadDigit | Row::NumpadKind
+                    | Row::NumpadToggle) => { self.console_adjust(1); }
+                Some(Row::MultiplayerEnabled | Row::PlayerOneMode | Row::PlayerTwoMode) => {
+                    self.console_adjust(1);
+                }
                 Some(Row::XOutput | Row::MappingSource | Row::InvertX | Row::InvertY | Row::Layout | Row::KeyLabels | Row::KeyAlignment
                     | Row::KeyProfile | Row::KeyLegends | Row::KeySaturation | Row::KeyColors) => {
                     self.console_adjust(1);
@@ -576,7 +627,8 @@ impl Instrument {
                 Some(Row::LearnX) => self.console.events.push(ConsoleEvent::LearnRequested(LearnAxis::X)),
                 Some(Row::LearnY) => self.console.events.push(ConsoleEvent::LearnRequested(LearnAxis::Y)),
                 Some(Row::Guard | Row::Sensitivity | Row::Smoothing | Row::Deadzone | Row::ScaleRoot
-                    | Row::ScaleType | Row::HRule | Row::VRule) | None => {}
+                    | Row::ScaleType | Row::HRule | Row::VRule | Row::PlayerOneChannel
+                    | Row::PlayerTwoChannel | Row::NumpadNumber | Row::NumpadOn | Row::NumpadOff) | None => {}
             },
         }
     }
@@ -587,6 +639,121 @@ impl Instrument {
         let big = delta.abs() >= FAST_STEP;
         let sign = delta.signum();
         match row {
+            Row::NumpadPlayer => {
+                self.console.numpad_player = 1 - self.console.numpad_player;
+                true
+            }
+            Row::NumpadDigit => {
+                self.console.numpad_digit = (self.console.numpad_digit as i32 + sign).rem_euclid(10) as usize;
+                true
+            }
+            Row::NumpadMode | Row::NumpadKind | Row::NumpadNumber | Row::NumpadOn
+            | Row::NumpadOff | Row::NumpadToggle => {
+                let player = self.console.numpad_player;
+                let digit = self.console.numpad_digit;
+                let mut configs = self.numpad_configs();
+                let binding = &mut configs[player].keys[digit];
+                match row {
+                    Row::NumpadMode => configs[player].midi = !configs[player].midi,
+                    Row::NumpadKind => {
+                        let current = match *binding { NumpadBinding::Disabled => 0, NumpadBinding::Note { .. } => 1,
+                            NumpadBinding::Cc { .. } => 2 };
+                        let kind = (current + sign).rem_euclid(3);
+                        *binding = match kind {
+                            1 => NumpadBinding::Note { note: 60, velocity: 127, toggle: false },
+                            2 => NumpadBinding::Cc { controller: 20, on: 127, off: 0, toggle: false },
+                            _ => NumpadBinding::Disabled,
+                        };
+                        if kind == 2 {
+                            let available = (20..=127).chain(0..20).find(|cc| {
+                                let mut candidate = configs;
+                                candidate[player].keys[digit] = NumpadBinding::Cc {
+                                    controller: *cc, on: 127, off: 0, toggle: false,
+                                };
+                                crate::numpad::validate_numpad_configurations(
+                                    candidate, self.output_mappings(), self.multiplayer_enabled(),
+                                ).is_ok()
+                            });
+                            match available {
+                                Some(cc) => configs[player].keys[digit] = NumpadBinding::Cc {
+                                    controller: cc, on: 127, off: 0, toggle: false,
+                                },
+                                None => {
+                                    self.console.message = Some("No available CC for this channel".into());
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                    Row::NumpadNumber => match binding {
+                        NumpadBinding::Note { note, .. } => *note = (i32::from(*note) + delta).clamp(0, 127) as u8,
+                        NumpadBinding::Cc { controller, .. } =>
+                            *controller = (i32::from(*controller) + delta).clamp(0, 127) as u8,
+                        _ => {}
+                    },
+                    Row::NumpadOn => match binding {
+                        NumpadBinding::Note { velocity, .. } => *velocity = (i32::from(*velocity) + delta).clamp(1, 127) as u8,
+                        NumpadBinding::Cc { on, .. } => *on = (i32::from(*on) + delta).clamp(0, 127) as u8,
+                        _ => {}
+                    },
+                    Row::NumpadOff => if let NumpadBinding::Cc { off, .. } = binding {
+                        *off = (i32::from(*off) + delta).clamp(0, 127) as u8;
+                    },
+                    Row::NumpadToggle => match binding {
+                        NumpadBinding::Note { toggle, .. } | NumpadBinding::Cc { toggle, .. } => *toggle = !*toggle,
+                        _ => {}
+                    },
+                    _ => unreachable!(),
+                }
+                match self.set_numpad_configs(configs) {
+                    Ok(()) => {
+                        self.console.message = if matches!(configs[player].keys[digit], NumpadBinding::Cc { controller: 120..=127, .. }) {
+                            Some("Warning: CC120-127 are MIDI channel-mode commands".into())
+                        } else { None };
+                        self.console.events.push(ConsoleEvent::SettingsChanged);
+                    }
+                    Err(error) => self.console.message = Some(error),
+                }
+                true
+            }
+            Row::MultiplayerEnabled => {
+                match self.set_multiplayer_enabled(!self.multiplayer_enabled()) {
+                    Ok(()) => {
+                        self.console.message = None;
+                        self.console.events.push(ConsoleEvent::SettingsChanged);
+                    }
+                    Err(error) => self.console.message = Some(error),
+                }
+                true
+            }
+            Row::PlayerOneMode | Row::PlayerTwoMode => {
+                let player = usize::from(row == Row::PlayerTwoMode);
+                let current = self.player_mode(player).expect("player exists");
+                let index = BowModeView::ALL.iter().position(|mode| *mode == current).unwrap_or(0);
+                let next = (index as i32 + sign).rem_euclid(BowModeView::ALL.len() as i32) as usize;
+                match self.set_player_mode(player, BowModeView::ALL[next]) {
+                    Ok(()) => {
+                        self.console.message = None;
+                        self.console.events.push(ConsoleEvent::SettingsChanged);
+                    }
+                    Err(error) => self.console.message = Some(error),
+                }
+                true
+            }
+            Row::PlayerOneChannel | Row::PlayerTwoChannel => {
+                let player = usize::from(row == Row::PlayerTwoChannel);
+                let mut channels = [self.player_channel(0).expect("player exists"),
+                    self.player_channel(1).expect("player exists")];
+                channels[player] = (i32::from(channels[player]) + delta).clamp(1, 16) as u8;
+                match self.set_player_channels(channels) {
+                    Ok(()) => {
+                        self.console.message = None;
+                        self.console.events.push(ConsoleEvent::SettingsChanged);
+                    }
+                    Err(error) => self.console.message = Some(error),
+                }
+                true
+            }
             Row::MappingSource => {
                 let source = match self.console.mapping_source {
                     ControlSource::Touchpad => ControlSource::Pmp,
@@ -780,7 +947,7 @@ impl Instrument {
                 }
                 true
             }
-            Row::MappingLoad | Row::MappingSaveAs | Row::MappingDuplicate | Row::MappingRename
+            Row::NumpadMenu | Row::MultiplayerMenu | Row::MappingLoad | Row::MappingSaveAs | Row::MappingDuplicate | Row::MappingRename
             | Row::MappingDelete | Row::MappingImport | Row::MappingExport => false,
             Row::Apply | Row::Reset | Row::Refresh | Row::Disconnect | Row::ApplyInput
             | Row::ResetInput | Row::LearnX | Row::LearnY => false,
@@ -836,20 +1003,20 @@ impl Instrument {
         };
         let (breadcrumb, entries) = match self.console.screen {
             ConsoleScreen::Root => ("computharp".to_string(), ROOT_ENTRIES.iter().enumerate()
-                .map(|(index, label)| entry(label, (index == 0).then(|| self.bow_mode.to_string()), false, false))
+                .map(|(index, label)| entry(label, (index == 0).then(|| self.editor_mode().to_string()), false, false))
                 .collect()),
             ConsoleScreen::PlayMode => ("computharp > play mode".to_string(),
                 BowModeView::ALL.iter()
-                    .map(|mode| entry(&mode.to_string(), None, false, *mode == self.bow_mode))
+                    .map(|mode| entry(&mode.to_string(), None, false, *mode == self.editor_mode()))
                     .collect()),
             ConsoleScreen::ResetConfirm => ("computharp > general reset".to_string(), vec![
                 entry("Cancel", None, false, false),
                 entry("Reset active settings", None, false, false),
             ]),
             screen => {
-                let applied = self.output_mapping(self.bow_mode);
+                let applied = self.output_mapping(self.editor_mode());
                 let pending = self.console.pending.unwrap_or(applied);
-                let source = if self.bow_mode.is_touch_gated() { "Y" } else { "Expression" };
+                let source = if self.editor_mode().is_touch_gated() { "Y" } else { "Expression" };
                 let dirty = |pending: OutputDestination, applied: OutputDestination| {
                     if pending == applied { pending.label() } else { format!("{} *", pending.label()) }
                 };
@@ -861,6 +1028,8 @@ impl Instrument {
                     ConsoleScreen::Music => "computharp > music",
                     ConsoleScreen::Mappings => "computharp > mappings",
                     ConsoleScreen::Keyboard => "computharp > keyboard",
+                    ConsoleScreen::Multiplayer => "computharp > keyboard > multiplayer",
+                    ConsoleScreen::Numpad => "computharp > keyboard > numpad",
                     ConsoleScreen::ResetConfirm => "computharp > general reset",
                     _ => "computharp > midi out",
                 };
@@ -933,13 +1102,51 @@ impl Instrument {
                         Some(format!("{}%", self.keyboard_display.color_saturation)), true, false),
                     Row::KeyColors => entry("Color scheme",
                         Some(self.keyboard_display.color_scheme.name().into()), true, false),
+                    Row::MultiplayerMenu => entry("Multiplayer", None, false, false),
+                    Row::NumpadMenu => entry("Numpad MIDI", None, false, false),
+                    Row::NumpadPlayer => entry("Keyboard", Some(format!("KB{}", self.console.numpad_player + 1)), true, false),
+                    Row::NumpadMode => entry("Numpad mode", Some(
+                        if self.numpad_configs()[self.console.numpad_player].midi { "MIDI" } else { "Scale" }.into()), true, false),
+                    Row::NumpadDigit => entry("Key", Some(self.console.numpad_digit.to_string()), true, false),
+                    Row::NumpadKind | Row::NumpadNumber | Row::NumpadOn | Row::NumpadOff | Row::NumpadToggle => {
+                        let binding = self.numpad_configs()[self.console.numpad_player].keys[self.console.numpad_digit];
+                        let (label, value) = match (*row, binding) {
+                            (Row::NumpadKind, value) => ("Action", match value {
+                                NumpadBinding::Disabled => "Disabled", NumpadBinding::Note { .. } => "Note", NumpadBinding::Cc { .. } => "CC",
+                            }.into()),
+                            (Row::NumpadNumber, NumpadBinding::Note { note, .. }) => ("Note number", note.to_string()),
+                            (Row::NumpadNumber, NumpadBinding::Cc { controller, .. }) => ("CC number", controller.to_string()),
+                            (Row::NumpadOn, NumpadBinding::Note { velocity, .. }) => ("Velocity", velocity.to_string()),
+                            (Row::NumpadOn, NumpadBinding::Cc { on, .. }) => ("On value", on.to_string()),
+                            (Row::NumpadOff, NumpadBinding::Cc { off, .. }) => ("Off value", off.to_string()),
+                            (Row::NumpadToggle, NumpadBinding::Note { toggle, .. } | NumpadBinding::Cc { toggle, .. }) =>
+                                ("Behavior", if toggle { "Toggle" } else { "Momentary" }.into()),
+                            (Row::NumpadNumber, _) => ("Number", "-".into()),
+                            (Row::NumpadOn, _) => ("On value", "-".into()),
+                            (Row::NumpadOff, _) => ("Off value", "-".into()),
+                            _ => ("Behavior", "-".into()),
+                        };
+                        entry(label, Some(value), true, false)
+                    }
+                    Row::MultiplayerEnabled => entry("Multiplayer", Some(
+                        if self.multiplayer_enabled() { "on" } else { "off" }.into()), true, false),
+                    Row::PlayerOneMode | Row::PlayerTwoMode => {
+                        let player = usize::from(*row == Row::PlayerTwoMode);
+                        entry(if player == 0 { "KB1 / Touchpad mode" } else { "KB2 / PMP mode" },
+                            self.player_mode(player).map(|mode| mode.to_string()), true, false)
+                    }
+                    Row::PlayerOneChannel | Row::PlayerTwoChannel => {
+                        let player = usize::from(*row == Row::PlayerTwoChannel);
+                        entry(if player == 0 { "KB1 channel" } else { "KB2 channel" },
+                            self.player_channel(player).map(|channel| channel.to_string()), true, false)
+                    }
                 }).collect())
             }
         };
         let message = self.console.message.clone().or_else(|| match self.console.screen {
             ConsoleScreen::MidiOut if self.console.pending.is_none() =>
                 Some("Select Bow, Pad or Guitar to map output".to_string()),
-            ConsoleScreen::MidiIn if !self.bow_mode.is_touch_gated() =>
+            ConsoleScreen::MidiIn if !self.mode_for_source(ControlSource::Pmp).is_touch_gated() =>
                 Some("Select Bow, Pad or Guitar to map PMP input".to_string()),
             _ => None,
         });
@@ -973,7 +1180,7 @@ impl Instrument {
             return if self.console.show_scale_types {
                 self.scale_type_preview()
             } else {
-                ConsolePreview::play_modes(self.bow_mode)
+                ConsolePreview::play_modes(self.editor_mode())
             };
         }
         let rows = self.rows();
@@ -985,7 +1192,7 @@ impl Instrument {
             ),
             ConsoleScreen::Root => ("MENU", ROOT_ENTRIES.iter().map(|entry| (*entry).to_string()).collect(), self.console.cursor),
             ConsoleScreen::PlayMode => ("PLAY MODE", BowModeView::ALL.iter().map(ToString::to_string).collect(),
-                BowModeView::ALL.iter().position(|mode| *mode == self.bow_mode).unwrap_or(0)),
+                BowModeView::ALL.iter().position(|mode| *mode == self.editor_mode()).unwrap_or(0)),
             ConsoleScreen::ResetConfirm => ("GENERAL RESET", vec![
                 "Cancel".into(), "Reset active settings".into(),
             ], self.console.cursor),
@@ -1068,6 +1275,8 @@ impl Instrument {
                     ConsoleScreen::Music => "MUSIC",
                     ConsoleScreen::Mappings => "MAPPINGS",
                     ConsoleScreen::Keyboard => "KEYBOARD",
+                    ConsoleScreen::Multiplayer => "MULTIPLAYER",
+                    ConsoleScreen::Numpad => "NUMPAD MIDI",
                     ConsoleScreen::ResetConfirm => "GENERAL RESET",
                     ConsoleScreen::Root => "MENU",
                     ConsoleScreen::PlayMode => "PLAY MODE",
@@ -1114,6 +1323,16 @@ impl Row {
             Self::KeyProfile => "Keyboard profile", Self::KeyLegends => "Key legends",
             Self::KeySaturation => "Color intensity",
             Self::KeyColors => "Color scheme",
+            Self::MultiplayerMenu | Self::MultiplayerEnabled => "Multiplayer",
+            Self::NumpadMenu => "Numpad MIDI", Self::NumpadPlayer => "Keyboard",
+            Self::NumpadMode => "Numpad mode", Self::NumpadDigit => "Key",
+            Self::NumpadKind => "Action", Self::NumpadNumber => "Number",
+            Self::NumpadOn => "On value", Self::NumpadOff => "Off value",
+            Self::NumpadToggle => "Behavior",
+            Self::PlayerOneMode => "KB1 / Touchpad mode",
+            Self::PlayerTwoMode => "KB2 / PMP mode",
+            Self::PlayerOneChannel => "KB1 channel",
+            Self::PlayerTwoChannel => "KB2 channel",
         }
     }
 }
@@ -1126,6 +1345,24 @@ mod tests {
     use crate::Instrument;
 
     struct SilentMidi;
+
+    #[test]
+    fn numpad_menu_configures_each_keyboard_and_reports_conflicts() {
+        let mut instrument = Instrument::new(Box::new(SilentMidi));
+        instrument.toggle_console();
+        instrument.console_input(ConsoleKey::Digit(8));
+        instrument.console_input(ConsoleKey::Digit(8));
+        assert_eq!(instrument.console_view().breadcrumb, "computharp > keyboard > numpad");
+        instrument.console_input(ConsoleKey::Digit(2));
+        instrument.console_input(ConsoleKey::Digit(3));
+        instrument.console_input(ConsoleKey::Digit(4));
+        let config = instrument.numpad_configs()[0];
+        assert!(config.midi);
+        assert!(matches!(config.keys[1], NumpadBinding::Note { note: 60, velocity: 127, toggle: false }));
+        instrument.console_input(ConsoleKey::Digit(8));
+        assert!(matches!(instrument.numpad_configs()[0].keys[1], NumpadBinding::Note { toggle: true, .. }));
+        assert!(instrument.take_console_events().contains(&ConsoleEvent::SettingsChanged));
+    }
 
     impl MidiPort for SilentMidi {
         fn note_on(&mut self, _: u8, _: u8) {}

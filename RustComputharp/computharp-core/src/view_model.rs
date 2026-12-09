@@ -17,6 +17,7 @@ pub struct ViewModel {
     pub scale: Option<ScaleView>,
     pub last_note: Option<MidiNotes>,
     pub bow_mode: BowModeView,
+    pub players: Option<[(BowModeView, u8); 2]>,
     pub guitar_voicing: GuitarVoicing,
     pub console: crate::console::ConsoleView,
     pub pressure: u8,
@@ -267,6 +268,13 @@ impl std::fmt::Display for GuitarVoicing {
 
 impl BowModeView {
     pub const ALL: [Self; 4] = [Self::Off, Self::Bow, Self::Pad, Self::Guitar];
+    pub fn key(self) -> &'static str {
+        match self { Self::Off => "keyboard", Self::Bow => "bow", Self::Pad => "pad", Self::Guitar => "guitar" }
+    }
+
+    pub fn from_key(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|mode| mode.key() == value)
+    }
     // Keep the persisted pre-merge bank order.
     pub const MAPPING_SLOTS: [(Self, ControlSource); 6] = [
         (Self::Bow, ControlSource::Pmp), (Self::Pad, ControlSource::Pmp),
@@ -329,6 +337,7 @@ impl ViewModel {
             scale: None,
             last_note: None,
             bow_mode: BowModeView::Off,
+            players: None,
             guitar_voicing: GuitarVoicing::default(),
             console: crate::console::ConsoleView {
                 preview: crate::console::ConsolePreview::play_modes(BowModeView::Off),

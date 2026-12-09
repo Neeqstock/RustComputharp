@@ -9,6 +9,9 @@ pub mod output_guard;
 pub mod music;
 pub mod pfp;
 pub mod view_model;
+mod multiplayer;
+mod owned_midi;
+pub mod numpad;
 
 use color::RgbaColor;
 use keyboard::{Keyboard, KeyboardId, KeyPressState, KKeyType};
@@ -49,6 +52,8 @@ pub struct Instrument {
     pub(crate) scale_memory: ScaleCodes,
     pub(crate) keyboard_display: KeyboardDisplay,
     output_mappings: [OutputMapping; 6],
+    multiplayer: multiplayer::Multiplayer,
+    numpad: numpad::NumpadState,
 }
 
 impl Instrument {
@@ -65,7 +70,7 @@ impl Instrument {
         let mut inst = Self {
             primary_keyboard: primary,
             secondary_keyboard: secondary,
-            midi_port,
+            midi_port: Box::new(owned_midi::OwnedMidi::new(midi_port)),
             master_pitch: 60,
             h_rule: 1,
             v_rule: 3,
@@ -90,6 +95,8 @@ impl Instrument {
             scale_memory: ScaleCodes::Maj,
             keyboard_display: KeyboardDisplay::default(),
             output_mappings: [OutputMapping::default(); 6],
+            multiplayer: multiplayer::Multiplayer::default(),
+            numpad: numpad::NumpadState::default(),
         };
 
         // Build both keyboards with the Computharp intervals.
@@ -129,6 +136,15 @@ impl Instrument {
     }
 
     fn clear_keyboard_assignment(&mut self, id: KeyboardId) {
+        let player = match id {
+            KeyboardId::Primary => 0,
+            KeyboardId::Secondary => 1,
+            KeyboardId::NaK => return,
+        };
+        if self.multiplayer.enabled && self.multiplayer.active_player.is_none() {
+            self.with_player(player, |instrument| instrument.midi_panic());
+        }
+        self.forget_numpad_player(player);
         self.pfp_keyboard_changed(id);
         if !self.bow_mode.is_touch_gated() {
             let (changed, other) = match id {
@@ -177,7 +193,12 @@ impl Instrument {
 
     fn sync_held_notes(&mut self) {
         let keyboards = [(KeyboardId::Primary, &self.primary_keyboard), (KeyboardId::Secondary, &self.secondary_keyboard)];
-        let desired: Vec<_> = keyboards.iter().flat_map(|(id, keyboard)| {
+        let desired: Vec<_> = keyboards.iter()
+            .filter(|(id, _)| self.multiplayer.active_player.is_none_or(|player| {
+                (*id == KeyboardId::Primary && player == 0)
+                    || (*id == KeyboardId::Secondary && player == 1)
+            }))
+            .flat_map(|(id, keyboard)| {
             keyboard.note_keys.iter().flatten()
                 .filter(|key| key.key_press_state == KeyPressState::Down && !self.selector_keys.contains(&(*id, key.key_code)))
                 .filter_map(|key| keyboard.effective_note(key.midi_note))
@@ -218,6 +239,20 @@ impl Instrument {
 
     /// Process a raw key event. Returns true if the event was handled.
     pub     fn process_key_event(&mut self, device_name: &str, key_code: u16, state: KeyPressState) -> bool {
+        if self.multiplayer.enabled && self.multiplayer.active_player.is_none()
+            && !self.console.active && key_code != 0x6A && !matches!(key_code, 0x2D | 0x2E)
+        {
+            let player = match self.identify_keyboard(device_name) {
+                KeyboardId::Primary => Some(0),
+                KeyboardId::Secondary => Some(1),
+                KeyboardId::NaK => None,
+            };
+            if let Some(player) = player {
+                return self.with_player(player, |instrument| {
+                    instrument.process_key_event(device_name, key_code, state)
+                });
+            }
+        }
         if key_code == 0x6A {
             let id = self.identify_keyboard(device_name);
             let previous = self.find_key(id, key_code).map(|(_, _, state)| state);
@@ -227,6 +262,13 @@ impl Instrument {
             }
             return true;
         }
+        if (0x60..=0x69).contains(&key_code) {
+            let id = self.identify_keyboard(device_name);
+            if self.process_numpad_key(id, (key_code - 0x60) as usize, state) {
+                self.set_key_state(id, key_code, state);
+                return true;
+            }
+        }
         if matches!(key_code, 0x2D | 0x2E) && state == KeyPressState::Up {
             self.assignment_keys_down.retain(|(device, code)| device != device_name || *code != key_code);
             return true;
@@ -234,11 +276,34 @@ impl Instrument {
         if self.console.active && key_code == 0x08 {
             self.set_key_state(self.identify_keyboard(device_name), key_code, state);
         }
-        if self.console_editing() {
-            // Typed text arrives through `console_edit_key`; raw keys must not play or navigate.
-            return true;
-        }
         if self.console.active {
+            if matches!(key_code, 0x0D | input::NUMPAD_ENTER | 0x20) {
+                let id = self.identify_keyboard(device_name);
+                self.set_key_state(id, key_code, state);
+                if state == KeyPressState::Up {
+                    let player = match id { KeyboardId::Primary => Some(0), KeyboardId::Secondary => Some(1), _ => None };
+                    if self.multiplayer.enabled {
+                        if let Some(player) = player {
+                            self.with_player(player, |instrument| instrument.process_function_key(id, key_code, state));
+                        }
+                    } else {
+                        self.process_function_key(id, key_code, state);
+                    }
+                }
+                if self.console_editing() {
+                    let id = self.identify_keyboard(device_name);
+                    if let Some((KKeyType::Note, _, _)) = self.find_key(id, key_code) {
+                        self.set_key_state(id, key_code, state);
+                        let key = (id, key_code);
+                        if state == KeyPressState::Down && !self.selector_keys.contains(&key) {
+                            self.selector_keys.push(key);
+                        } else if state == KeyPressState::Up {
+                            self.selector_keys.retain(|held| *held != key);
+                        }
+                    }
+                    return true;
+                }
+            }
             if let Some(console_key) = console::console_key(key_code) {
                 if let (KeyPressState::Down, Some(console_key)) = (state, console_key) {
                     self.console_input(console_key);
@@ -246,10 +311,26 @@ impl Instrument {
 
                 return true;
             }
+            if !matches!(key_code, 0x2D | 0x2E) {
+                let id = self.identify_keyboard(device_name);
+                if let Some((kind, _, _)) = self.find_key(id, key_code) {
+                    self.set_key_state(id, key_code, state);
+                    if kind == KKeyType::Note {
+                        let key = (id, key_code);
+                        if state == KeyPressState::Down && !self.selector_keys.contains(&key) {
+                            self.selector_keys.push(key);
+                        } else if state == KeyPressState::Up {
+                            self.selector_keys.retain(|held| *held != key);
+                        }
+                    }
+                }
+                return true;
+            }
         }
 
         if matches!(key_code, 0x2D | 0x2E) {
             if !self.assignment_keys_down.iter().any(|(device, code)| device == device_name && *code == key_code) {
+                if self.multiplayer.enabled { self.midi_panic(); }
                 self.assignment_keys_down.push((device_name.to_string(), key_code));
                 let id = if key_code == 0x2D { KeyboardId::Primary } else { KeyboardId::Secondary };
                 let current = if id == KeyboardId::Primary { &self.primary_keyboard } else { &self.secondary_keyboard };
@@ -261,6 +342,9 @@ impl Instrument {
 
         // Identify which keyboard this event belongs to
         let kb_id = self.identify_keyboard(device_name);
+        if kb_id == KeyboardId::NaK && key_code == 0x20 {
+            return false;
+        }
 
         // Find the matching key
         let Some((key_type, base_note, previous_state)) = self.find_key(kb_id, key_code) else {
@@ -283,9 +367,6 @@ impl Instrument {
                 } else if self.alt_selector {
                     if previous_state == KeyPressState::Up && !self.selector_keys.contains(&selector_key) {
                         self.selector_keys.push(selector_key);
-                        if (0x31..=0x36).contains(&key_code) {
-                            self.process_function_key(kb_id, key_code, state);
-                        }
                         if let Some((_, note, _)) = self.find_key(kb_id, key_code) {
                             self.select_scale_root(note.to_abs_note());
                         }
@@ -296,7 +377,8 @@ impl Instrument {
                 }
             }
             KKeyType::Functional => {
-                if !(key_code == 0x08 && state == KeyPressState::Down && previous_state == KeyPressState::Down)
+                if !(matches!(key_code, 0x08 | 0xDC | 0x0D | input::NUMPAD_ENTER | 0x20)
+                    && state == KeyPressState::Down && previous_state == KeyPressState::Down)
                     && (key_code != 0xA2 || state != KeyPressState::Up || previous_state == KeyPressState::Down)
                 {
                     self.process_function_key(kb_id, key_code, state);
@@ -421,64 +503,32 @@ impl Instrument {
             KeyboardId::NaK => return,
         };
 
-        let note = match keyboard.effective_note(base_note) {
-            Some(n) => n,
-            None => return,
-        };
-
-        let note = if self.octave_pedal {
-            let val = note.pitch_value() + self.octave_pedal_rule;
-            MidiNotes::from_pitch_value(val).unwrap_or(MidiNotes::NAN)
-        } else {
-            note
-        };
-
-        if note == MidiNotes::NAN {
-            return;
-        }
         if state == KeyPressState::Down {
-            self.last_note = Some(note);
+            if let Some(note) = keyboard.effective_note(base_note).and_then(|note| {
+                MidiNotes::from_pitch_value(note.pitch_value()
+                    + if self.octave_pedal { self.octave_pedal_rule } else { 0 })
+            }) {
+                self.last_note = Some(note);
+            }
         }
         if self.bow_mode.is_touch_gated() {
             return;
         }
-
-        match state {
-            KeyPressState::Up => {
-                if self.notes_on.contains(&note) && !self.drone_notes.contains(&note) {
-                    self.notes_on.retain(|&n| n != note);
-                    self.midi_port.note_off(note.pitch_value() as u8);
-                }
-            }
-            KeyPressState::Down => {
-                if !self.notes_on.contains(&note) {
-                    self.notes_on.push(note);
-                    self.midi_port.note_on(note.pitch_value() as u8, self.pressure);
-                }
-            }
-        }
+        self.sync_held_notes();
     }
 
-    /// Retune all held non-drone notes when octave pedal toggles.
-    fn retune_held_notes(&mut self) {
-        if self.bow_mode.is_touch_gated() {
-            return;
-        }
-        let mut retuned = Vec::new();
-        for note in self.notes_on.iter() {
-            if self.drone_notes.contains(note) {
-                continue;
+    fn sync_octave_pedal(&mut self) {
+        let pedal = [&self.primary_keyboard, &self.secondary_keyboard].iter()
+            .enumerate()
+            .filter(|(index, _)| self.multiplayer.active_player.is_none_or(|player| *index == player))
+            .map(|(_, keyboard)| keyboard)
+            .flat_map(|keyboard| &keyboard.fun_keys)
+            .any(|key| key.key_code == 0x20 && key.key_press_state == KeyPressState::Down);
+        if self.octave_pedal != pedal {
+            self.octave_pedal = pedal;
+            if !self.bow_mode.is_touch_gated() {
+                self.sync_held_notes();
             }
-            let val = note.pitch_value() + self.octave_pedal_rule;
-            if let Some(new_note) = MidiNotes::from_pitch_value(val) {
-                self.midi_port.note_off(note.pitch_value() as u8);
-                self.midi_port.note_on(new_note.pitch_value() as u8, self.pressure);
-                retuned.push((*note, new_note));
-            }
-        }
-        for (old, new) in retuned {
-            self.notes_on.retain(|&n| n != old);
-            self.notes_on.push(new);
         }
     }
 
@@ -496,7 +546,7 @@ impl Instrument {
                     }
                     // Bow mode cycling
                     0xDC => { // Oem5 (backslash) — KEYBIND_BOW
-                        self.cycle_bow_mode();
+                        if self.alt_selector { self.cycle_bow_mode(); }
                     }
                     // Arrow keys: Left/Right = transpose, Up/Down = octave (for the keyboard that sent the event)
                     0x25 => { // Left
@@ -531,31 +581,11 @@ impl Instrument {
                     0x08 => self.set_virtual_touch(kb_id, true),
                     // Octave pedal down
                     0x20 => { // Space
-                        self.octave_pedal = true;
-                        self.retune_held_notes();
+                        if kb_id != KeyboardId::NaK { self.sync_octave_pedal(); }
                     }
                     // Alt selector
                     0x0D | input::NUMPAD_ENTER => { // Return
                         self.alt_selector = true;
-                    }
-                    // HRule/VRule selectors (Alt selector + D1-D6)
-                    0x31 => { // D1
-                        if self.alt_selector { self.apply_selector_rules(1); }
-                    }
-                    0x32 => { // D2
-                        if self.alt_selector { self.apply_selector_rules(2); }
-                    }
-                    0x33 => { // D3
-                        if self.alt_selector { self.apply_selector_rules(3); }
-                    }
-                    0x34 => { // D4
-                        if self.alt_selector { self.apply_selector_rules(4); }
-                    }
-                    0x35 => { // D5
-                        if self.alt_selector { self.apply_selector_rules(5); }
-                    }
-                    0x36 => { // D6
-                        if self.alt_selector { self.apply_selector_rules(6); }
                     }
                     0x6B => self.cycle_scale_type(1),
                     0x6D => self.cycle_scale_type(-1),
@@ -571,13 +601,15 @@ impl Instrument {
                 match key_code {
                     // Octave pedal up
                     0x20 => { // Space
-                        self.octave_pedal = false;
-                        self.retune_held_notes();
+                        if kb_id != KeyboardId::NaK { self.sync_octave_pedal(); }
                     }
                     // Alt selector up
                     0x0D | input::NUMPAD_ENTER => { // Return
                         self.alt_selector = [&self.primary_keyboard, &self.secondary_keyboard]
                             .iter()
+                            .enumerate()
+                            .filter(|(index, _)| self.multiplayer.active_player.is_none_or(|player| *index == player))
+                            .map(|(_, keyboard)| keyboard)
                             .flat_map(|keyboard| &keyboard.fun_keys)
                             .any(|key| matches!(key.key_code, 0x0D | input::NUMPAD_ENTER)
                                 && key.key_press_state == KeyPressState::Down);
@@ -595,7 +627,8 @@ impl Instrument {
     }
 
     fn cycle_midi_output(&mut self, forward: bool) {
-        if !self.notes_on.is_empty() || !self.drone_notes.is_empty() {
+        if !self.notes_on.is_empty() || !self.drone_notes.is_empty()
+            || self.multiplayer_has_notes() || self.numpad_has_active() {
             eprintln!("Release all notes before changing MIDI output");
             return;
         }
@@ -718,12 +751,6 @@ impl Instrument {
         self.set_rules(h, v)
     }
 
-    fn apply_selector_rules(&mut self, v: i32) {
-        if let Err(error) = self.set_rules(1, v) {
-            self.set_console_message(Some(error));
-        }
-    }
-
     /// Sets the horizontal and vertical interval rules and retunes both keyboards.
     pub fn set_rules(&mut self, h_rule: i32, v_rule: i32) -> Result<(), String> {
         validate_rules(h_rule, v_rule)?;
@@ -732,7 +759,14 @@ impl Instrument {
             self.v_rule = v_rule;
             self.rebuild_primary_keyboard();
             self.rebuild_secondary_keyboard();
-            if self.bow_mode.is_touch_gated() {
+            if self.multiplayer.enabled && self.multiplayer.active_player.is_none() {
+                for player in 0..2 {
+                    self.with_player(player, |instrument| {
+                        if instrument.bow_mode.is_touch_gated() { instrument.sync_pfp_notes(); }
+                        else { instrument.sync_held_notes(); }
+                    });
+                }
+            } else if self.bow_mode.is_touch_gated() {
                 self.sync_pfp_notes();
             } else {
                 self.sync_held_notes();
@@ -751,15 +785,15 @@ impl Instrument {
 
     /// Produce the ViewModel for GUI rendering.
     pub fn view_model(&self) -> ViewModel {
-        let effective = |keyboard: &Keyboard, note: MidiNotes| {
+        let effective = |id: KeyboardId, keyboard: &Keyboard, note: MidiNotes| {
             keyboard.effective_note(note)
                 .and_then(|note| MidiNotes::from_pitch_value(
-                    note.pitch_value() + if self.octave_pedal { self.octave_pedal_rule } else { 0 }))
+                    note.pitch_value() + if self.player_pedal(id) { self.octave_pedal_rule } else { 0 }))
                 .filter(|note| *note != MidiNotes::NAN)
         };
-        let is_drone = |keyboard: &Keyboard, note: MidiNotes| {
+        let is_drone = |id: KeyboardId, keyboard: &Keyboard, note: MidiNotes| {
             keyboard.raw_device_name.is_some()
-                && effective(keyboard, note).is_some_and(|note| self.drone_notes.contains(&note))
+                && effective(id, keyboard, note).is_some_and(|note| self.player_drone_contains(id, note))
         };
         ViewModel {
             keyboard_display: self.keyboard_display,
@@ -768,8 +802,8 @@ impl Instrument {
             modulation: self.pfp_modulation(),
             multitouch_distance: self.multitouch_distance(),
             multitouch_area: self.multitouch_area(),
-            output_mapping: self.source_output_mapping(self.bow_mode, self.playing_source()),
-            touchpad_output_mapping: self.source_output_mapping(self.bow_mode, view_model::ControlSource::Touchpad),
+            output_mapping: self.source_output_mapping(self.mode_for_source(self.playing_source()), self.playing_source()),
+            touchpad_output_mapping: self.source_output_mapping(self.mode_for_source(view_model::ControlSource::Touchpad), view_model::ControlSource::Touchpad),
             primary_keyboard: KeyboardView {
                 id: KeyboardId::Primary,
                 octave: self.primary_keyboard.octave,
@@ -782,11 +816,11 @@ impl Instrument {
                         key_code: k.key_code,
                         state: k.key_press_state,
                         midi_note: if k.midi_note == MidiNotes::NAN { None } else { Some(k.midi_note) },
-                        effective_note: effective(&self.primary_keyboard, k.midi_note),
+                        effective_note: effective(KeyboardId::Primary, &self.primary_keyboard, k.midi_note),
                         key_type: k.key_type,
                         background: k.base_background,
                         is_active_key: false,
-                        is_drone: is_drone(&self.primary_keyboard, k.midi_note),
+                        is_drone: is_drone(KeyboardId::Primary, &self.primary_keyboard, k.midi_note),
                     }).collect()
                 }).collect(),
                 fun_keys: self.primary_keyboard.fun_keys.iter().map(|k| KeyView {
@@ -813,11 +847,11 @@ impl Instrument {
                         key_code: k.key_code,
                         state: k.key_press_state,
                         midi_note: if k.midi_note == MidiNotes::NAN { None } else { Some(k.midi_note) },
-                        effective_note: effective(&self.secondary_keyboard, k.midi_note),
+                        effective_note: effective(KeyboardId::Secondary, &self.secondary_keyboard, k.midi_note),
                         key_type: k.key_type,
                         background: k.base_background,
                         is_active_key: false,
-                        is_drone: is_drone(&self.secondary_keyboard, k.midi_note),
+                        is_drone: is_drone(KeyboardId::Secondary, &self.secondary_keyboard, k.midi_note),
                     }).collect()
                 }).collect(),
                 fun_keys: self.secondary_keyboard.fun_keys.iter().map(|k| KeyView {
@@ -840,7 +874,11 @@ impl Instrument {
                 code: s.code,
                 name: s.get_name(),
             }),
-            bow_mode: self.bow_mode,
+            bow_mode: self.mode_for_source(self.playing_source()),
+            players: self.multiplayer_enabled().then(|| [
+                (self.player_mode(0).expect("player exists"), self.player_channel(0).expect("player exists")),
+                (self.player_mode(1).expect("player exists"), self.player_channel(1).expect("player exists")),
+            ]),
             pressure: self.output_pressure(),
             output_source: self.playing_source(),
             pfp_input: self.pfp.input,

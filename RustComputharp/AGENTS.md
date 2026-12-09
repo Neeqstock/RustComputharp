@@ -38,6 +38,9 @@ repository or stage the ignored reference files.
   onset, restoring the other active source's cached value on release.
   Axis inversions are independent per source and persistent.
   No extra per-contact notes or automatic primary-contact handoff.
+- Optional multiplayer routes KB1/touchpad and KB2/PMP to distinct MIDI
+  channels and independent play modes, modifiers, drones and note state.
+  Scale and H/V remain shared.
 - Two touchpad contacts drive clipped normalized distance; three or more drive
   convex-hull area instead. Both have dedicated per-mode MIDI routes, default
   Disabled, and share the output guard. Inactive controls reset immediately.
@@ -50,6 +53,9 @@ repository or stage the ignored reference files.
 - Numpad * is global MIDI panic, even while typing a menu field. Stop notes/drone,
   send sustain/all-sound/all-notes/controller resets, restore volume/expression,
   preserve scale/mapping preferences, and block old keys/contacts until release.
+- Each keyboard's numpad digits can instead send momentary/toggle notes or CCs.
+  Preserve note ownership per channel, reject same-channel CC conflicts, and
+  reset active mappings safely on menu, focus, routing and assignment changes.
 - Entering Keyboard sends Reset All Controllers and full CC7/CC11, centers
   bend, resets modulation/pressure, and cancels pending surface values before
   velocity-127 notes. Controller-specific errors must not stop the other source.
@@ -65,6 +71,9 @@ repository or stage the ignored reference files.
 - Scale-root shortcuts retain scale type. Numpad +/- cycles the type. Musical
   H/V presets are shared by both keyboards; signed rules exclude zero.
   Scale shortcuts show the selected scale list in the closed-console context.
+- Enter + BOW cycles play modes; Enter + number selects the note's scale root
+  without altering H/V. Space is a momentary octave pedal (per player in multiplayer) and must
+  reconcile held notes on transitions, including overlapping pitches.
 - MUSIC retains the last effective note key pressed, ignoring menu/selectors.
 - White press/assignment highlights override colored/neutral note palettes.
   Idle legends choose white/black using actual sRGB luminance contrast.
@@ -74,8 +83,9 @@ repository or stage the ignored reference files.
 ## Persistence and errors
 
 Working preferences are in the user configuration's `computharp/touchpad.conf`.
-Mapping JSON v1 contains surface response, guard, legacy voicing, axis inversions and per-mode MIDI
-mappings, not display, physical assignments, scale or H/V preferences.
+Mapping JSON v1 contains surface response, guard, legacy voicing, axis inversions,
+per-mode MIDI and numpad mappings, not display, physical assignments,
+multiplayer routing, scale or H/V preferences.
 General reset restores active defaults after confirmation and preserves presets.
 Unknown/duplicate/invalid settings and invalid mappings must be reported.
 Preserve atomic writes, no-overwrite import/export and explicit UI error messages.

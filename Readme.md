@@ -9,6 +9,8 @@ MIDI controller. A keyboard-driven terminal keeps settings out of the way.
 - Independent keyboard assignments, octave and transpose; one device cannot
   occupy both KB1 and KB2.
 - Four play modes: **Keyboard**, **Bow**, **Pad**, **Guitar**.
+- Optional multiplayer: KB1/touchpad and KB2/PMP have independent play modes
+  and distinct MIDI channels; scale and H/V remain shared.
 - Keyboard: fixed velocity 127 and full Volume/Expression on entry.
 - Touchpad and **PMP (Poor Man's Pedal)** work simultaneously with separate
   per-mode mappings. Shared MIDI destinations follow the last touch.
@@ -18,6 +20,8 @@ MIDI controller. A keyboard-driven terminal keeps settings out of the way.
 - 24 musical scales/modes, independent root selection and interval presets.
 - Per-play-mode MIDI output mapping to CC, channel pressure or pitch bend.
 - Saved MIDI mapping presets with import/export, duplication and renaming.
+- Separate per-keyboard numpad mappings for momentary or toggle MIDI notes
+  and CCs, with scale selection retained as the default.
 - Physical keyboard profiles and national legends, optional note names,
   adjustable color intensity and a neutral gray/black scheme.
 - Live levels, XY plots, contextual menu previews and the last note pressed.
@@ -56,10 +60,10 @@ Repeat the assignment key to unassign; use another keyboard to replace the slot.
 | Left / Right | Transpose the originating keyboard |
 | Up / Down | Change its octave |
 | Enter + note | Select the scale root, retaining its type |
-| Numpad note selectors | Select the scale root |
+| Numpad note selectors | Select the scale root, or send configured MIDI |
 | Numpad + / - | Next / previous scale type, with contextual scale list |
 | Numpad * | MIDI panic/reset, including inside the terminal |
-| Enter + 1..6 | Set H=1 and V=1..6, and select that key's root |
+| Enter + BOW | Cycle Keyboard, Bow, Pad and Guitar |
 | Space | Octave pedal |
 | Backspace / TOUCH | Hold a virtual touch in Bow/Pad/Guitar; Note On/Off only, velocity 127 |
 | Release Left Ctrl (DRONE) | Replace the drone with the other currently sounding notes |
@@ -101,6 +105,13 @@ In **MIDI out > Controller mapping**, select Touchpad or PMP to edit its bank.
 In **Surface**, the same controller choice selects independent **Invert X/Y**
 options. Both inversions are saved, including in mapping presets. Existing
 settings and presets retain their original six source/mode output banks.
+
+In **Keyboard > Multiplayer**, enable the two-player routing and choose
+different output channels and a mode for each player. In **Keyboard > Numpad
+MIDI**, select KB1 or KB2, switch Scale/MIDI, and configure each digit's
+action, number, velocity or CC values, and momentary/toggle behavior. Numpad
+settings are saved in mapping presets; multiplayer channels and modes are not.
+Conflicting CC assignments on a shared channel are rejected.
 
 For routing, PMP input semantics and capture details, see the
 [complete user guide](RustComputharp/release/README.md).

@@ -220,9 +220,23 @@ impl Instrument {
     pub fn configure_source_output_mapping(
         &mut self, mode: BowModeView, source: ControlSource, mapping: crate::midi::OutputMapping,
     ) -> Result<(), String> {
+        if self.multiplayer.enabled && self.multiplayer.active_player.is_none() {
+            return self.with_player(source.index(), |instrument| {
+                instrument.configure_source_output_mapping(mode, source, mapping)
+            });
+        }
         mapping.validate_for_source(source)?;
         let index = BowModeView::MAPPING_SLOTS.iter().position(|slot| *slot == (mode, source))
             .ok_or("Select Bow, Pad or Guitar to map MIDI output")?;
+        let mut proposed = self.output_mappings;
+        proposed[index] = mapping;
+        crate::numpad::validate_numpad_configurations(
+            self.numpad_configs(), proposed, self.multiplayer_enabled(),
+        )?;
+        if self.output_mappings[index] != mapping {
+            if let Some(player) = self.multiplayer.active_player { self.reset_numpad_player(player); }
+            else { self.reset_numpad(); }
+        }
         if mode == self.bow_mode {
             self.select_surface(source);
             self.reset_surface();
@@ -235,6 +249,19 @@ impl Instrument {
     pub fn set_bow_mode(&mut self, mode: BowModeView) {
         self.console.show_scale_types = false;
         if mode == self.bow_mode {
+            return;
+        }
+        if self.multiplayer.active_player.is_none() { self.reset_numpad(); }
+        if self.multiplayer.active_player.is_some() {
+            self.midi_panic();
+            if let Err(error) = self.midi_port.set_output_mapping(self.source_output_mapping(mode, self.pfp.source)) {
+                eprintln!("{error}");
+                self.pfp.error = Some(error);
+                return;
+            }
+            self.bow_mode = mode;
+            self.pressure = if mode == BowModeView::Off { 127 } else { 0 };
+            if mode == BowModeView::Off { self.midi_port.restore_keyboard_controls(); }
             return;
         }
         let pfp_transition = mode.is_touch_gated() || self.bow_mode.is_touch_gated();
@@ -278,6 +305,12 @@ impl Instrument {
     }
 
     pub fn reset_pfp_input(&mut self) {
+        if self.multiplayer.enabled && self.multiplayer.active_player.is_none() {
+            self.with_player(1, |instrument| instrument.reset_pfp_input());
+            return;
+        }
+        if let Some(player) = self.multiplayer.active_player { self.reset_numpad_player(player); }
+        else { self.reset_numpad(); }
         if self.bow_mode.is_touch_gated() {
             self.select_surface(ControlSource::Pmp);
             self.reset_surface();
@@ -300,6 +333,12 @@ impl Instrument {
 
     pub fn set_pfp_vibrato(&mut self, enabled: bool) {
         self.pfp.vibrato = enabled;
+        if self.multiplayer.enabled && self.multiplayer.active_player.is_none() {
+            for player in 0..2 {
+                self.with_player(player, |instrument| instrument.update_pfp_modulation());
+            }
+            return;
+        }
         for source in ControlSource::ALL {
             self.select_surface(source);
             self.update_pfp_modulation();
@@ -308,6 +347,10 @@ impl Instrument {
 
     /// Also used when changing or losing the MIDI input.
     pub fn reset_pfp_touch(&mut self) {
+        if self.multiplayer.enabled && self.multiplayer.active_player.is_none() {
+            self.midi_panic();
+            return;
+        }
         self.pfp.virtual_touches.clear();
         self.pfp.blocked_touchpad = false;
         self.pfp.blocked_pmp_note = None;
@@ -321,26 +364,35 @@ impl Instrument {
     }
 
     pub fn reset_touchpad_touch(&mut self) {
+        if self.multiplayer.enabled && self.multiplayer.active_player.is_none() {
+            self.with_player(0, |instrument| instrument.reset_touchpad_touch());
+            return;
+        }
+        if let Some(player) = self.multiplayer.active_player { self.reset_numpad_player(player); }
+        else { self.reset_numpad(); }
         self.select_surface(ControlSource::Touchpad);
         self.reset_surface();
     }
 
     fn reset_surface(&mut self) {
-        if self.bow_mode.is_touch_gated() && !self.pfp.other_surface.active
-            && self.pfp.virtual_touches.is_empty()
+        if self.bow_mode.is_touch_gated()
+            && (self.multiplayer.active_player.is_some() || !self.pfp.other_surface.active)
+            && !self.virtual_touch_active()
         {
             self.drone_notes.clear();
         }
         self.end_pfp_touch();
     }
 
-    fn select_surface(&mut self, source: ControlSource) {
+    pub(crate) fn select_surface(&mut self, source: ControlSource) {
         if self.pfp.source != source {
             std::mem::swap(&mut self.pfp.surface, &mut self.pfp.other_surface);
             self.pfp.source = source;
         }
         self.midi_port.set_control_source(source);
     }
+
+    pub(crate) fn selected_surface(&self) -> ControlSource { self.pfp.source }
 
     fn touchpad_surface(&self) -> &SurfaceState {
         self.surface(ControlSource::Touchpad)
@@ -365,7 +417,7 @@ impl Instrument {
     }
 
     pub fn output_pressure(&self) -> u8 {
-        if self.bow_mode == BowModeView::Off { 127 }
+        if self.mode_for_source(self.playing_source()) == BowModeView::Off { 127 }
         else { self.surface(self.playing_source()).pressure }
     }
 
@@ -376,6 +428,10 @@ impl Instrument {
     }
 
     pub fn set_axis_inversion(&mut self, source: ControlSource, inversion: AxisInversion) {
+        if self.multiplayer.enabled && self.multiplayer.active_player.is_none() {
+            self.with_player(source.index(), |instrument| instrument.set_axis_inversion(source, inversion));
+            return;
+        }
         if self.axis_inversion(source) != inversion {
             self.select_surface(source);
             self.end_pfp_touch();
@@ -390,7 +446,9 @@ impl Instrument {
 
     fn end_surface(&mut self, keep_contacts: bool) {
         if self.bow_mode.is_touch_gated() {
-            if !self.pfp.other_surface.active && self.pfp.virtual_touches.is_empty() {
+            if (self.multiplayer.active_player.is_some() || !self.pfp.other_surface.active)
+                && !self.virtual_touch_active()
+            {
                 for note in self.notes_on.drain(..) {
                     self.midi_port.note_off(note.pitch_value() as u8);
                 }
@@ -401,7 +459,8 @@ impl Instrument {
                 self.midi_port.reset_expression();
             }
             self.pfp.surface.pressure = 0;
-            self.pressure = self.pfp.other_surface.pressure;
+            self.pressure = if self.multiplayer.active_player.is_some() { 0 }
+                else { self.pfp.other_surface.pressure };
             self.midi_port.reset_modulation();
             self.midi_port.reset_multitouch_distance();
             self.midi_port.reset_multitouch_area();
@@ -444,7 +503,10 @@ impl Instrument {
         } else {
             self.pfp.virtual_touches.retain(|keyboard| *keyboard != id);
         }
-        if self.pfp.surface.active || self.pfp.other_surface.active || !self.pfp.virtual_touches.is_empty() {
+        if self.pfp.surface.active
+            || (self.multiplayer.active_player.is_none() && self.pfp.other_surface.active)
+            || self.virtual_touch_active()
+        {
             self.sync_pfp_notes();
         } else {
             for note in self.notes_on.drain(..) { self.midi_port.note_off(note.pitch_value() as u8); }
@@ -452,6 +514,41 @@ impl Instrument {
     }
 
     pub fn midi_panic(&mut self) {
+        if let Some(player) = self.multiplayer.active_player {
+            self.reset_numpad_player(player);
+        } else {
+            self.reset_numpad();
+        }
+        if self.multiplayer.enabled && self.multiplayer.active_player.is_none() {
+            for player in 0..2 {
+                self.with_player(player, |instrument| instrument.midi_panic());
+            }
+            return;
+        }
+        if let Some(player) = self.multiplayer.active_player {
+            let touchpad_down = self.touchpad_surface().started_at.is_some();
+            let pmp_note = self.pfp.input.note;
+            let id = self.active_keyboard().expect("active player has a keyboard");
+            self.pfp.virtual_touches.retain(|keyboard| *keyboard != id);
+            self.reset_surface();
+            if player == 0 { self.pfp.blocked_touchpad = touchpad_down; }
+            else { self.pfp.blocked_pmp_note = pmp_note; }
+            let mut notes = std::mem::take(&mut self.notes_on);
+            for note in std::mem::take(&mut self.drone_notes) {
+                if !notes.contains(&note) { notes.push(note); }
+            }
+            for note in notes { self.midi_port.note_off(note.pitch_value() as u8); }
+            self.pfp.held.retain(|(keyboard, _)| *keyboard != id);
+            self.alt_selector = false;
+            self.octave_pedal = false;
+            let keyboard = if player == 0 { &self.primary_keyboard } else { &self.secondary_keyboard };
+            for key in keyboard.note_keys.iter().flatten().filter(|key| key.key_press_state == KeyPressState::Down) {
+                if !self.selector_keys.contains(&(id, key.key_code)) { self.selector_keys.push((id, key.key_code)); }
+            }
+            for cc in [64, 120, 123] { self.midi_port.set_control_change(cc, 0); }
+            self.midi_port.restore_keyboard_controls();
+            return;
+        }
         let touchpad_down = self.touchpad_surface().started_at.is_some();
         let pmp_note = self.pfp.input.note;
         self.reset_pfp_touch();
@@ -477,10 +574,17 @@ impl Instrument {
     }
 
     pub(crate) fn pfp_keyboard_changed(&mut self, id: KeyboardId) {
-        if self.bow_mode.is_touch_gated() {
+        if !self.multiplayer.enabled && self.bow_mode.is_touch_gated() {
             self.reset_pfp_touch();
         }
         self.pfp.held.retain(|(keyboard, _)| *keyboard != id);
+    }
+
+    fn virtual_touch_active(&self) -> bool {
+        match self.active_keyboard() {
+            Some(id) => self.pfp.virtual_touches.contains(&id),
+            None => !self.pfp.virtual_touches.is_empty(),
+        }
     }
 
     fn pfp_note(&self, id: KeyboardId, code: u16) -> Option<(MidiNotes, usize)> {
@@ -498,7 +602,10 @@ impl Instrument {
     }
 
     pub(crate) fn sync_pfp_notes(&mut self) {
-        if !self.pfp.surface.active && !self.pfp.other_surface.active && self.pfp.virtual_touches.is_empty() {
+        if !self.pfp.surface.active
+            && (self.multiplayer.active_player.is_some() || !self.pfp.other_surface.active)
+            && !self.virtual_touch_active()
+        {
             return;
         }
         let mut desired = self.drone_notes.clone();
@@ -506,6 +613,7 @@ impl Instrument {
         let guitar = self.bow_mode.is_guitar();
         let row_monophony = guitar;
         for &(id, code) in &self.pfp.held {
+            if self.active_keyboard().is_some_and(|keyboard| id != keyboard) { continue; }
             if let Some((note, row)) = self.pfp_note(id, code) {
                 if row_monophony {
                     if let Some(string) = strings.iter_mut().find(|(keyboard, index, _, _)| {
@@ -533,8 +641,9 @@ impl Instrument {
                 false
             }
         });
-        let surface = self.surface(self.playing_source());
-        let velocity = if !self.pfp.virtual_touches.is_empty() {
+        let surface = if self.multiplayer.active_player.is_some() { &self.pfp.surface }
+            else { self.surface(self.playing_source()) };
+        let velocity = if self.virtual_touch_active() {
             127
         } else if self.bow_mode.is_speed_bow() {
             surface.onset_velocity
@@ -551,6 +660,10 @@ impl Instrument {
 
     /// `at` is the event's receive time on the same monotonic clock as `tick_pfp`.
     pub fn process_pfp_midi(&mut self, message: &[u8], at: Duration) {
+        if self.multiplayer.enabled && self.multiplayer.active_player.is_none() {
+            self.with_player(1, |instrument| instrument.process_pfp_midi(message, at));
+            return;
+        }
         if message.is_empty() {
             return;
         }
@@ -645,6 +758,17 @@ impl Instrument {
     }
 
     pub fn tick_pfp(&mut self, at: Duration) {
+        if self.multiplayer.enabled && self.multiplayer.active_player.is_none() {
+            for player in 0..2 {
+                self.with_player(player, |instrument| {
+                    if instrument.bow_mode.is_touch_gated() {
+                        if player == 1 { instrument.check_pfp_onset_timeout(at); }
+                        instrument.tick_surface(at);
+                    }
+                });
+            }
+            return;
+        }
         if !self.bow_mode.is_touch_gated() {
             return;
         }
@@ -680,7 +804,8 @@ impl Instrument {
         if self.pfp.surface.pressure != pressure || self.pfp.surface.expression_reset
         {
             self.pfp.surface.pressure = pressure;
-            self.pressure = pressure.max(self.pfp.other_surface.pressure);
+            self.pressure = if self.multiplayer.active_player.is_some() { pressure }
+                else { pressure.max(self.pfp.other_surface.pressure) };
             self.midi_port.set_expression(pressure);
             self.pfp.surface.expression_reset = false;
         }
@@ -723,6 +848,9 @@ impl Instrument {
     }
 
     pub fn process_touchpad(&mut self, frame: TouchpadFrame) -> Result<(), String> {
+        if self.multiplayer.enabled && self.multiplayer.active_player.is_none() {
+            return self.with_player(0, |instrument| instrument.process_touchpad(frame));
+        }
         if !self.bow_mode.is_touch_gated() {
             return Ok(());
         }
@@ -959,6 +1087,63 @@ mod tests {
 
     fn key(instrument: &mut Instrument, code: u16, state: KeyPressState) {
         instrument.process_key_event("primary", code, state);
+    }
+
+    #[test]
+    fn octave_pedal_reconciles_held_notes_and_shared_keys_without_repeated_transposition() {
+        let (mut instrument, out) = setup(BowModeView::Off);
+        key(&mut instrument, 0x5A, KeyPressState::Down);
+        instrument.process_key_event("secondary", 0x5A, KeyPressState::Down);
+        assert_eq!(out.notes(), [(60, 127)]);
+        key(&mut instrument, 0x20, KeyPressState::Down);
+        key(&mut instrument, 0x20, KeyPressState::Down);
+        assert_eq!(out.notes(), [(60, 0), (48, 127)]);
+        key(&mut instrument, 0x58, KeyPressState::Down);
+        assert_eq!(out.notes(), [(49, 127)]);
+        instrument.process_key_event("secondary", 0x20, KeyPressState::Down);
+        key(&mut instrument, 0x20, KeyPressState::Up);
+        assert!(out.notes().is_empty());
+        instrument.process_key_event("secondary", 0x20, KeyPressState::Up);
+        assert_eq!(out.notes(), [(48, 0), (49, 0), (60, 127), (61, 127)]);
+        key(&mut instrument, 0x5A, KeyPressState::Up);
+        assert!(out.notes().is_empty());
+        instrument.process_key_event("secondary", 0x5A, KeyPressState::Up);
+        key(&mut instrument, 0x58, KeyPressState::Up);
+        assert_eq!(out.notes(), [(60, 0), (61, 0)]);
+        assert!(instrument.notes_on.is_empty());
+    }
+
+    #[test]
+    fn play_mode_shortcut_requires_enter_and_ignores_repeat() {
+        let (mut instrument, _) = setup(BowModeView::Off);
+        key(&mut instrument, 0xDC, KeyPressState::Down);
+        key(&mut instrument, 0xDC, KeyPressState::Up);
+        assert_eq!(instrument.bow_mode, BowModeView::Off);
+        key(&mut instrument, 0x0D, KeyPressState::Down);
+        key(&mut instrument, 0xDC, KeyPressState::Down);
+        key(&mut instrument, 0xDC, KeyPressState::Down);
+        assert_eq!(instrument.bow_mode, BowModeView::Bow);
+    }
+
+    #[test]
+    fn octave_pedal_does_not_leave_notes_on_at_pitch_limits_or_disturb_drones() {
+        let (mut instrument, out) = setup(BowModeView::Off);
+        key(&mut instrument, 0x5A, KeyPressState::Down);
+        key(&mut instrument, 0xA2, KeyPressState::Down);
+        key(&mut instrument, 0xA2, KeyPressState::Up);
+        key(&mut instrument, 0x5A, KeyPressState::Up);
+        out.take();
+        instrument.primary_keyboard.octave = -4;
+        key(&mut instrument, 0x5A, KeyPressState::Down);
+        assert_eq!(out.notes(), [(12, 127)]);
+        key(&mut instrument, 0x20, KeyPressState::Down);
+        assert_eq!(out.notes(), [(12, 0)]);
+        key(&mut instrument, 0x20, KeyPressState::Up);
+        assert_eq!(out.notes(), [(12, 127)]);
+        instrument.primary_keyboard.octave = -5;
+        key(&mut instrument, 0x5A, KeyPressState::Up);
+        assert_eq!(out.notes(), [(12, 0)]);
+        assert_eq!(instrument.drone_notes, vec![MidiNotes::from_pitch_value(60).unwrap()]);
     }
 
     #[test]

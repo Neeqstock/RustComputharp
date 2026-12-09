@@ -161,6 +161,14 @@ impl MidirPort {
 }
 
 impl MidiPort for MidirPort {
+    fn set_output_channel(&mut self, channel: u8) -> Result<(), String> {
+        if !(1..=16).contains(&channel) {
+            return Err("MIDI output channel must be between 1 and 16".into());
+        }
+        self.channel = channel;
+        Ok(())
+    }
+
     fn note_on(&mut self, note: u8, velocity: u8) {
         let status = self.note_status();
         self.send(&[status, note, velocity]);

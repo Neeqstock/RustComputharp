@@ -3,6 +3,11 @@
 pub trait MidiPort: Send + 'static {
     fn set_control_source(&mut self, _source: crate::view_model::ControlSource) {}
     fn set_control_touch(&mut self, _started_at: Option<std::time::Duration>) {}
+    fn set_output_channel(&mut self, channel: u8) -> Result<(), String> {
+        if channel == 1 { Ok(()) } else {
+            Err("This MIDI output does not support changing channel".into())
+        }
+    }
     fn restore_keyboard_controls(&mut self) {
         self.set_control_change(121, 0);
         self.set_control_change(7, 127);
@@ -34,6 +39,8 @@ pub trait MidiPort: Send + 'static {
     }
     fn note_on(&mut self, note: u8, velocity: u8);
     fn note_off(&mut self, note: u8);
+    fn note_on_key(&mut self, _owner: u8, note: u8, velocity: u8) { self.note_on(note, velocity); }
+    fn note_off_key(&mut self, _owner: u8, note: u8) { self.note_off(note); }
     fn set_pressure(&mut self, pressure: u8);
     fn set_modulation(&mut self, modulation: u8);
     fn set_pitch_bend(&mut self, value: i16);

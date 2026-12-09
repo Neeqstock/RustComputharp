@@ -1,6 +1,7 @@
 use computharp_core::pfp::{AxisInversion, PfpConfig, TouchpadSettings};
-use computharp_core::view_model::ControlSource;
+use computharp_core::view_model::{BowModeView, ControlSource};
 use computharp_core::midi::OutputMapping;
+use computharp_core::numpad::{NumpadConfig, validate_numpad_configurations};
 use computharp_core::view_model::{GuitarVoicing, KeyboardDisplay, KeyboardLegends, KeyboardProfile, KeyColorScheme};
 use computharp_core::output_guard::{DEFAULT_EXPRESSION_HZ, validate_rate};
 use computharp_core::music::{AbsNotes, ScaleCodes};
@@ -32,6 +33,10 @@ pub struct Settings {
     pub v_rule: i32,
     pub primary_keyboard_device: Option<String>,
     pub secondary_keyboard_device: Option<String>,
+    pub multiplayer_enabled: bool,
+    pub player_modes: [BowModeView; 2],
+    pub player_channels: [u8; 2],
+    pub numpads: [NumpadConfig; 2],
 }
 
 impl Default for Settings {
@@ -50,6 +55,10 @@ impl Default for Settings {
             v_rule: 3,
             primary_keyboard_device: None,
             secondary_keyboard_device: None,
+            multiplayer_enabled: false,
+            player_modes: [BowModeView::Off; 2],
+            player_channels: [1, 2],
+            numpads: [NumpadConfig::default(); 2],
         }
     }
 }
@@ -96,6 +105,10 @@ pub fn load(path: &Path) -> Result<Option<Settings>, String> {
         let mut secondary_keyboard_device = None;
         let mut primary_keyboard_device_seen = false;
         let mut secondary_keyboard_device_seen = false;
+        let mut multiplayer_enabled = None;
+        let mut player_modes = [None; 2];
+        let mut player_channels = [None; 2];
+        let mut numpads = [None; 2];
         for line in text.lines().filter(|line| !line.trim().is_empty()) {
             let (key, value) = line.split_once('=').ok_or("Expected key=value")?;
             match key.trim() {
@@ -171,6 +184,27 @@ pub fn load(path: &Path) -> Result<Option<Settings>, String> {
                     secondary_keyboard_device_seen = true;
                     secondary_keyboard_device = (!value.trim().is_empty()).then(|| value.trim().to_string());
                 }
+                "multiplayer_enabled" if multiplayer_enabled.is_none() => {
+                    multiplayer_enabled = Some(value.trim().parse::<bool>()
+                        .map_err(|_| "Invalid multiplayer setting")?);
+                }
+                "player1_mode" | "player2_mode" => {
+                    let index = usize::from(key == "player2_mode");
+                    if player_modes[index].is_some() { return Err(format!("Duplicate setting: {key}")); }
+                    player_modes[index] = Some(BowModeView::from_key(value.trim())
+                        .ok_or_else(|| format!("Invalid play mode: {key}"))?);
+                }
+                "player1_channel" | "player2_channel" => {
+                    let index = usize::from(key == "player2_channel");
+                    if player_channels[index].is_some() { return Err(format!("Duplicate setting: {key}")); }
+                    player_channels[index] = Some(value.trim().parse::<u8>()
+                        .map_err(|_| format!("Invalid MIDI channel: {key}"))?);
+                }
+                "numpad1" | "numpad2" => {
+                    let index = usize::from(key == "numpad2");
+                    if numpads[index].is_some() { return Err(format!("Duplicate setting: {key}")); }
+                    numpads[index] = Some(value.trim().parse::<NumpadConfig>()?);
+                }
                 key => {
                     if let Some(slot) = INVERSION_KEYS.iter().position(|name| *name == key) {
                         if inversion_seen[slot] { return Err(format!("Duplicate setting: {key}")); }
@@ -235,10 +269,17 @@ pub fn load(path: &Path) -> Result<Option<Settings>, String> {
         validate_rate(hz)?;
         let (h_rule, v_rule) = (h_rule.unwrap_or(1), v_rule.unwrap_or(3));
         validate_rules(h_rule, v_rule)?;
+        let channels = [player_channels[0].unwrap_or(1), player_channels[1].unwrap_or(2)];
+        if channels.iter().any(|channel| !(1..=16).contains(channel)) || channels[0] == channels[1] {
+            return Err("Multiplayer requires two distinct MIDI channels in 1..=16".into());
+        }
+        let numpads = numpads.map(|config| config.unwrap_or_default());
+        let output_mappings = output_mappings.map(|mapping| mapping.unwrap_or_default());
+        validate_numpad_configurations(numpads, output_mappings, multiplayer_enabled.unwrap_or(false))?;
         Ok(Settings {
             touchpad: settings, expression_hz: hz,
             pfp_mappings: mappings.map(|mapping| mapping.unwrap_or_default()),
-            output_mappings: output_mappings.map(|mapping| mapping.unwrap_or_default()),
+            output_mappings,
             axis_inversions,
             guitar_voicing: guitar_voicing.unwrap_or_default(),
             keyboard_display: KeyboardDisplay {
@@ -255,6 +296,10 @@ pub fn load(path: &Path) -> Result<Option<Settings>, String> {
             v_rule,
             primary_keyboard_device,
             secondary_keyboard_device,
+            multiplayer_enabled: multiplayer_enabled.unwrap_or(false),
+            player_modes: player_modes.map(|mode| mode.unwrap_or(BowModeView::Off)),
+            player_channels: channels,
+            numpads,
         })
     };
     parse().map(Some).map_err(|error| format!("Invalid settings in {}: {error}", path.display()))
@@ -264,6 +309,12 @@ pub fn save(path: &Path, settings: Settings) -> Result<(), String> {
     settings.touchpad.validate()?;
     validate_rate(settings.expression_hz)?;
     validate_rules(settings.h_rule, settings.v_rule)?;
+    validate_numpad_configurations(settings.numpads, settings.output_mappings, settings.multiplayer_enabled)?;
+    if settings.player_channels.iter().any(|channel| !(1..=16).contains(channel))
+        || settings.player_channels[0] == settings.player_channels[1]
+    {
+        return Err("Multiplayer requires two distinct MIDI channels in 1..=16".into());
+    }
     if settings.keyboard_display.color_saturation > 100 {
         return Err("Keyboard color saturation must be between 0 and 100".into());
     }
@@ -325,6 +376,10 @@ pub fn save(path: &Path, settings: Settings) -> Result<(), String> {
             writeln!(file, "keyboard_primary_device={}\nkeyboard_secondary_device={}",
                 settings.primary_keyboard_device.as_deref().unwrap_or(""),
                 settings.secondary_keyboard_device.as_deref().unwrap_or(""))?;
+            writeln!(file, "multiplayer_enabled={}\nplayer1_mode={}\nplayer2_mode={}\nplayer1_channel={}\nplayer2_channel={}",
+                settings.multiplayer_enabled, settings.player_modes[0].key(), settings.player_modes[1].key(),
+                settings.player_channels[0], settings.player_channels[1])?;
+            writeln!(file, "numpad1={}\nnumpad2={}", settings.numpads[0], settings.numpads[1])?;
             file.sync_all()?;
             drop(file);
             std::fs::rename(&temporary, path)
@@ -343,6 +398,7 @@ pub fn save(path: &Path, settings: Settings) -> Result<(), String> {
 mod tests {
     use super::*;
     use computharp_core::midi::OutputDestination;
+    use computharp_core::numpad::NumpadBinding;
 
     #[test]
     fn settings_survive_reopening_and_invalid_files_are_reported() {
@@ -350,7 +406,15 @@ mod tests {
         std::fs::create_dir(&directory).unwrap();
         let path = directory.join("touchpad.conf");
         assert!(load(&path).unwrap().is_none());
+        let mut numpads = [NumpadConfig::default(); 2];
+        numpads[0].midi = true;
+        numpads[0].keys[1] = NumpadBinding::Note { note: 60, velocity: 90, toggle: true };
+        numpads[1].keys[2] = NumpadBinding::Cc { controller: 30, on: 100, off: 12, toggle: false };
         let settings = Settings {
+            numpads,
+            multiplayer_enabled: true,
+            player_modes: [BowModeView::Pad, BowModeView::Guitar],
+            player_channels: [3, 5],
             guitar_voicing: GuitarVoicing::FullPolyphony,
             keyboard_display: KeyboardDisplay {
                 note_labels: true,
@@ -400,6 +464,9 @@ mod tests {
         assert_eq!(loaded.keyboard_display, settings.keyboard_display);
         assert_eq!(loaded.output_mappings, settings.output_mappings);
         assert_eq!(loaded.axis_inversions, settings.axis_inversions);
+        assert_eq!(loaded.numpads, settings.numpads);
+        assert_eq!((loaded.multiplayer_enabled, loaded.player_modes, loaded.player_channels),
+            (true, settings.player_modes, settings.player_channels));
         assert_eq!(loaded.pfp_mappings.map(|c| (c.channel, c.x_cc, c.y_cc)),
             [(2, 20, 21), (3, 30, 31), (4, 70, 71)]);
         assert_eq!(loaded.scale_root, settings.scale_root);
@@ -430,6 +497,7 @@ mod tests {
         assert_eq!((loaded.h_rule, loaded.v_rule), (1, 3));
         assert_eq!(loaded.primary_keyboard_device, None);
         assert_eq!(loaded.secondary_keyboard_device, None);
+        assert_eq!(loaded.numpads, [NumpadConfig::default(); 2]);
         assert_eq!(loaded.pfp_mappings.map(|c| (c.channel, c.x_cc, c.y_cc)),
             [(1, 40, 41); 3]);
         std::fs::write(&path, "sensitivity=1.7\nsmoothing_ms=200\npfp_pad=3,30,31").unwrap();
