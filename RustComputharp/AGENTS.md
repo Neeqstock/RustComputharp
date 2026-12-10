@@ -39,8 +39,11 @@ repository or stage the ignored reference files.
   Axis inversions are independent per source and persistent.
   No extra per-contact notes or automatic primary-contact handoff.
 - Optional multiplayer routes KB1/touchpad and KB2/PMP to distinct MIDI
-  channels and independent play modes, modifiers, drones and note state.
+  outputs and channels and independent play modes, modifiers, drones and note state.
   Scale and H/V remain shared.
+- Linux multiplayer exposes two named virtual ALSA MIDI outputs; Windows uses
+  two existing destinations. Route delayed controller messages by their
+  originating player, and silence old outputs before changing routing.
 - Two touchpad contacts drive clipped normalized distance; three or more drive
   convex-hull area instead. Both have dedicated per-mode MIDI routes, default
   Disabled, and share the output guard. Inactive controls reset immediately.

@@ -3,7 +3,7 @@
 pub mod terminal;
 
 use computharp_core::input::NUMPAD_ENTER;
-use computharp_core::keyboard::KeyPressState;
+use computharp_core::keyboard::{KeyboardId, KeyPressState};
 use computharp_core::layout::LayoutPreset;
 use computharp_core::music::{MidiNotes, ScaleCodes};
 use computharp_core::midi::{OutputDestination, OutputMapping};
@@ -304,23 +304,54 @@ fn octave_text(value: i32) -> String {
     if value == 0 { "0".into() } else { format!("{value:+}") }
 }
 
-fn keyboard_screen(title: &'static str, keyboard: &KeyboardView) -> Element<'static, Message> {
-    terminal::titled(title, column![
-        terminal::line("device", keyboard.device_name.as_deref().unwrap_or("-")),
-        terminal::line("octave", octave_text(keyboard.octave)),
-        terminal::line("transpose", octave_text(keyboard.transp)),
-    ].spacing(2).into())
+fn keyboard_status_lines(vm: &ViewModel, keyboard: &KeyboardView) -> Vec<(&'static str, String)> {
+    let mut lines = vec![
+        ("device", keyboard.device_name.clone().unwrap_or_else(|| "-".into())),
+        ("octave", octave_text(keyboard.octave)),
+        ("transpose", octave_text(keyboard.transp)),
+    ];
+    if let Some(players) = vm.players {
+        let channel = match keyboard.id {
+            KeyboardId::Primary => Some(players[0].1),
+            KeyboardId::Secondary => Some(players[1].1),
+            KeyboardId::NaK => None,
+        };
+        if let Some(channel) = channel { lines.push(("MIDI ch", channel.to_string())); }
+    }
+    lines
+}
+
+fn keyboard_screen(title: &'static str, vm: &ViewModel, keyboard: &KeyboardView) -> Element<'static, Message> {
+    let mut lines = column![].spacing(2);
+    for (label, value) in keyboard_status_lines(vm, keyboard) {
+        lines = lines.push(terminal::line(label, value));
+    }
+    terminal::titled(title, lines.into())
+}
+
+fn midi_status_lines(vm: &ViewModel) -> Vec<(&'static str, String)> {
+    let mut lines = if let Some(outputs) = &vm.player_outputs {
+        vec![
+            ("KB1 out", outputs[0].clone().unwrap_or_else(|| "-".into())),
+            ("KB2 out", outputs[1].clone().unwrap_or_else(|| "-".into())),
+        ]
+    } else {
+        vec![("out", vm.midi_output.clone().unwrap_or_else(|| "-".into()))]
+    };
+    lines.push(("master", vm.master_pitch.to_string()));
+    lines
 }
 
 fn status_row(vm: &ViewModel) -> Element<'static, Message> {
     let scale = vm.scale.as_ref().map_or_else(|| "off".to_string(), |scale| scale.name.clone());
+    let mut midi = column![].spacing(2);
+    for (label, value) in midi_status_lines(vm) {
+        midi = midi.push(terminal::line(label, value));
+    }
     row![
-        keyboard_screen("KB1", &vm.primary_keyboard),
-        keyboard_screen("KB2", &vm.secondary_keyboard),
-        terminal::titled("MIDI", column![
-            terminal::line("out", vm.midi_output.clone().unwrap_or_else(|| "-".into())),
-            terminal::line("master", vm.master_pitch.to_string()),
-        ].spacing(2).into()),
+        keyboard_screen("KB1", vm, &vm.primary_keyboard),
+        keyboard_screen("KB2", vm, &vm.secondary_keyboard),
+        terminal::titled("MIDI", midi.into()),
         terminal::titled("MUSIC", column![
             terminal::line("scale", scale),
             terminal::line("last note", vm.last_note.map_or_else(|| "-".into(), |note| note.to_string())),
@@ -990,6 +1021,32 @@ mod tests {
     use computharp_core::color::RgbaColor;
     use computharp_core::keyboard::KKeyType;
     use computharp_core::music::AbsNotes;
+
+    #[test]
+    fn keyboard_status_shows_its_player_channel_only_in_multiplayer() {
+        let mut view = ViewModel::empty();
+        assert!(keyboard_status_lines(&view, &view.primary_keyboard).iter().all(|(label, _)| *label != "MIDI ch"));
+        assert!(keyboard_status_lines(&view, &view.secondary_keyboard).iter().all(|(label, _)| *label != "MIDI ch"));
+        view.players = Some([(BowModeView::Pad, 16), (BowModeView::Off, 2)]);
+        assert!(keyboard_status_lines(&view, &view.primary_keyboard).contains(&("MIDI ch", "16".into())));
+        assert!(keyboard_status_lines(&view, &view.secondary_keyboard).contains(&("MIDI ch", "2".into())));
+        view.players = Some([(BowModeView::Pad, 4), (BowModeView::Off, 7)]);
+        assert!(keyboard_status_lines(&view, &view.primary_keyboard).contains(&("MIDI ch", "4".into())));
+        assert!(keyboard_status_lines(&view, &view.secondary_keyboard).contains(&("MIDI ch", "7".into())));
+    }
+
+    #[test]
+    fn midi_status_shows_both_player_outputs_and_restores_shared_view() {
+        let mut view = ViewModel::empty();
+        view.midi_output = Some("shared".into());
+        assert_eq!(midi_status_lines(&view)[0], ("out", "shared".into()));
+        view.player_outputs = Some([Some("KB1 destination".into()), Some("KB2 destination".into())]);
+        let lines = midi_status_lines(&view);
+        assert_eq!(lines[0], ("KB1 out", "KB1 destination".into()));
+        assert_eq!(lines[1], ("KB2 out", "KB2 destination".into()));
+        view.player_outputs = None;
+        assert_eq!(midi_status_lines(&view)[0], ("out", "shared".into()));
+    }
 
     #[test]
     fn progress_levels_exclude_raw_pmp_inputs_but_keep_processed_output_values() {

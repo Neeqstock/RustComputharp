@@ -394,6 +394,13 @@ impl Instrument {
 
     pub(crate) fn selected_surface(&self) -> ControlSource { self.pfp.source }
 
+    pub(crate) fn output_controllers_active(&self) -> bool {
+        ControlSource::ALL.into_iter().any(|source| {
+            let surface = self.surface(source);
+            surface.active || surface.started_at.is_some()
+        }) || !self.pfp.virtual_touches.is_empty()
+    }
+
     fn touchpad_surface(&self) -> &SurfaceState {
         self.surface(ControlSource::Touchpad)
     }

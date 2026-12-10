@@ -9,8 +9,8 @@ MIDI controller. A keyboard-driven terminal keeps settings out of the way.
 - Independent keyboard assignments, octave and transpose; one device cannot
   occupy both KB1 and KB2.
 - Four play modes: **Keyboard**, **Bow**, **Pad**, **Guitar**.
-- Optional multiplayer: KB1/touchpad and KB2/PMP have independent play modes
-  and distinct MIDI channels; scale and H/V remain shared.
+- Optional multiplayer: KB1/touchpad and KB2/PMP have independent play modes,
+  MIDI outputs and channels; scale and H/V remain shared.
 - Keyboard: fixed velocity 127 and full Volume/Expression on entry.
 - Touchpad and **PMP (Poor Man's Pedal)** work simultaneously with separate
   per-mode mappings. Shared MIDI destinations follow the last touch.
@@ -30,8 +30,8 @@ MIDI controller. A keyboard-driven terminal keeps settings out of the way.
 
 ## Getting started
 
-Connect or start a MIDI destination before launching Computharp. It sends MIDI;
-it does not synthesize audio itself.
+Computharp sends MIDI; it does not synthesize audio itself. Connect a MIDI
+destination or route its Linux virtual output to an instrument.
 
 Portable x86_64 packages need no Rust installation. Extract the Linux `.tar.gz`
 or Windows `.zip` and use the included launcher. Optional installers create a
@@ -112,6 +112,11 @@ MIDI**, select KB1 or KB2, switch Scale/MIDI, and configure each digit's
 action, number, velocity or CC values, and momentary/toggle behavior. Numpad
 settings are saved in mapping presets; multiplayer channels and modes are not.
 Conflicting CC assignments on a shared channel are rejected.
+
+On Linux, multiplayer creates two virtual outputs for KB1 and KB2; connect
+them to instruments in your MIDI patchbay. On Windows, select two existing
+destinations (for example loopback ports), then use each keyboard's Page
+Up/Down to change its destination while all notes and controllers are released.
 
 For routing, PMP input semantics and capture details, see the
 [complete user guide](RustComputharp/release/README.md).

@@ -2,7 +2,10 @@
 //! Implements the MidiPort trait for sending MIDI note on/off, pressure, modulation, etc.
 
 use computharp_core::midi::MidiPort;
+use computharp_core::view_model::ControlSource;
 use midir::{MidiOutput, MidiOutputConnection, MidiOutputPort};
+#[cfg(target_os = "linux")]
+use midir::os::unix::VirtualOutput;
 #[cfg(not(target_os = "linux"))]
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Duration;
@@ -99,6 +102,10 @@ pub struct MidirPort {
     ports: Vec<(MidiOutputPort, String)>,
     current_port_name: Option<String>,
     channel: u8,
+    source: ControlSource,
+    player_connections: Option<[MidiOutputConnection; 2]>,
+    player_names: [Option<String>; 2],
+    multiplayer_output_enabled: bool,
 }
 
 impl MidirPort {
@@ -108,6 +115,10 @@ impl MidirPort {
             ports: Vec::new(),
             current_port_name: None,
             channel: 1,
+            source: ControlSource::Touchpad,
+            player_connections: None,
+            player_names: [None, None],
+            multiplayer_output_enabled: false,
         };
         this.refresh_ports()?;
         Ok(this)
@@ -130,7 +141,12 @@ impl MidirPort {
     }
 
     fn send(&mut self, message: &[u8]) {
-        match &mut self.connection {
+        let connection = if self.multiplayer_output_enabled {
+            self.player_connections.as_mut().map(|players| &mut players[self.source.index()])
+        } else {
+            self.connection.as_mut()
+        };
+        match connection {
             Some(connection) => {
                 if let Err(error) = connection.send(message) {
                     eprintln!("MIDI send failed: {error}");
@@ -158,9 +174,57 @@ impl MidirPort {
         self.current_port_name = Some(name.clone());
         Ok(())
     }
+
+    #[cfg(target_os = "linux")]
+    pub fn connect_virtual_fallback(&mut self) -> Result<(), String> {
+        let output = MidiOutput::new("Computharp").map_err(|error| error.to_string())?;
+        let connection = output.create_virtual("MIDI output").map_err(|error| error.to_string())?;
+        self.connection = Some(connection);
+        self.current_port_name = Some("Computharp: MIDI output".into());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn create_player_outputs(&self) -> Result<([MidiOutputConnection; 2], [Option<String>; 2]), String> {
+        let create = |client, port| -> Result<MidiOutputConnection, String> {
+            MidiOutput::new(client).map_err(|error| error.to_string())?
+                .create_virtual(port).map_err(|error| error.to_string())
+        };
+        let first = create("Computharp KB1", "KB1 output")?;
+        let second = create("Computharp KB2", "KB2 output")?;
+        Ok(([first, second], [Some("Computharp KB1: KB1 output".into()), Some("Computharp KB2: KB2 output".into())]))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn create_player_outputs(&self) -> Result<([MidiOutputConnection; 2], [Option<String>; 2]), String> {
+        let first = self.ports.iter().position(|(_, name)| Some(name) == self.current_port_name.as_ref())
+            .ok_or("The current MIDI output is no longer available")?;
+        let second = self.ports.iter().position(|(_, name)| name != &self.ports[first].1)
+            .ok_or("Multiplayer needs two MIDI destinations; create two loopback ports and restart or refresh outputs")?;
+        let connect = |index: usize| -> Result<MidiOutputConnection, String> {
+            MidiOutput::new("Computharp").map_err(|error| error.to_string())?
+                .connect(&self.ports[index].0, "Computharp").map_err(|error| error.to_string())
+        };
+        Ok(([connect(first)?, connect(second)?],
+            [Some(self.ports[first].1.clone()), Some(self.ports[second].1.clone())]))
+    }
 }
 
 impl MidiPort for MidirPort {
+    fn set_control_source(&mut self, source: ControlSource) { self.source = source; }
+
+    fn set_multiplayer_outputs(&mut self, enabled: bool) -> Result<(), String> {
+        if enabled == self.multiplayer_output_enabled { return Ok(()); }
+        if enabled && self.player_connections.is_none() {
+            #[cfg(not(target_os = "linux"))]
+            self.refresh_ports().map_err(|error| error.to_string())?;
+            let (connections, names) = self.create_player_outputs()?;
+            self.player_connections = Some(connections);
+            self.player_names = names;
+        }
+        self.multiplayer_output_enabled = enabled;
+        Ok(())
+    }
     fn set_output_channel(&mut self, channel: u8) -> Result<(), String> {
         if !(1..=16).contains(&channel) {
             return Err("MIDI output channel must be between 1 and 16".into());
@@ -221,13 +285,49 @@ impl MidiPort for MidirPort {
     }
 
     fn get_current_device_name(&self) -> Option<String> {
-        self.current_port_name.clone()
+        self.get_device_name_for_source(self.source)
+    }
+
+    fn get_device_name_for_source(&self, source: ControlSource) -> Option<String> {
+        if self.multiplayer_output_enabled { self.player_names[source.index()].clone() }
+        else { self.current_port_name.clone() }
     }
 
     fn set_output_device(&mut self, index: usize) -> bool {
         if index >= self.ports.len() {
             eprintln!("MIDI output index {index} is out of range");
             return false;
+        }
+        if self.multiplayer_output_enabled {
+            #[cfg(target_os = "linux")]
+            {
+                eprintln!("Route the two Computharp virtual outputs in your MIDI patchbay");
+                return false;
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let player = self.source.index();
+                if self.player_names[1 - player].as_ref() == Some(&self.ports[index].1) {
+                    if let Some(players) = &mut self.player_connections { players.swap(0, 1); }
+                    self.player_names.swap(0, 1);
+                    return true;
+                }
+                let result = MidiOutput::new("Computharp")
+                    .map_err(|error| error.to_string())
+                    .and_then(|output| output.connect(&self.ports[index].0, "Computharp")
+                        .map_err(|error| error.to_string()));
+                match result {
+                    Ok(connection) => {
+                        if let Some(players) = &mut self.player_connections { players[player] = connection; }
+                        self.player_names[player] = Some(self.ports[index].1.clone());
+                        return true;
+                    }
+                    Err(error) => {
+                        eprintln!("Could not connect to MIDI output '{}': {error}", self.ports[index].1);
+                        return false;
+                    }
+                }
+            }
         }
         match self.connect_port(index) {
             Ok(()) => true,
@@ -260,10 +360,8 @@ impl MidirPort {
 
     pub fn all_notes_off(&mut self) {
         let status = self.note_status();
-        if let Some(conn) = &mut self.connection {
-            for note in 0..128 {
-                let _ = conn.send(&[status, note, 0]);
-            }
+        for note in 0..128 {
+            self.send(&[status, note, 0]);
         }
     }
 }
@@ -282,6 +380,36 @@ mod tests {
     use midir::MidiInput;
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
+
+    #[test]
+    #[ignore = "requires an ALSA sequencer"]
+    fn multiplayer_virtual_outputs_deliver_each_players_notes_separately() {
+        use computharp_core::output_guard::OutputGuard;
+        let mut output = MidirPort::new().unwrap();
+        output.connect_virtual_fallback().unwrap();
+        let mut instrument = Instrument::new(Box::new(OutputGuard::new(Box::new(output))));
+        instrument.set_primary_device("first".into());
+        instrument.set_secondary_device("second".into());
+        instrument.set_multiplayer_enabled(true).unwrap();
+        let connect = |client: &str, name: &str| {
+            let input = MidiInput::new(client).unwrap();
+            let port = input.ports().into_iter()
+                .find(|port| input.port_name(port).unwrap().contains(name))
+                .expect("virtual player output is visible");
+            let (sender, receiver) = mpsc::channel();
+            let connection = input.connect(&port, client, move |_, message, _| {
+                sender.send(message.to_vec()).unwrap();
+            }, ()).unwrap();
+            (connection, receiver)
+        };
+        let (_first, first) = connect("Computharp test KB1", "Computharp KB1:KB1 output");
+        let (_second, second) = connect("Computharp test KB2", "Computharp KB2:KB2 output");
+        instrument.process_key_event("first", 0x5A, KeyPressState::Down);
+        instrument.process_key_event("second", 0x5A, KeyPressState::Down);
+        assert_eq!(first.recv_timeout(Duration::from_secs(3)).unwrap(), [0x90, 60, 127]);
+        assert_eq!(second.recv_timeout(Duration::from_secs(3)).unwrap(), [0x91, 60, 127]);
+        assert!(first.try_recv().is_err() && second.try_recv().is_err());
+    }
 
     #[test]
     #[ignore = "requires an ALSA sequencer"]

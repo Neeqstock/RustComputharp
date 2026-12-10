@@ -85,9 +85,11 @@ impl ComputharpApp {
         let result = (|| -> Result<_, String> {
             let mut midi = MidirPort::new().map_err(|error| format!("MIDI: {error}"))?;
             if midi.port_count() == 0 {
+                #[cfg(target_os = "linux")]
+                midi.connect_virtual_fallback().map_err(|error| format!("Could not create MIDI output: {error}"))?;
+                #[cfg(not(target_os = "linux"))]
                 return Err("No MIDI output found. Connect a MIDI output and restart Computharp.".into());
-            }
-            if !midi.set_output_device(0) {
+            } else if !midi.set_output_device(0) {
                 return Err("Could not connect to the first MIDI output; see the terminal for details.".into());
             }
             let input = PlatformInput::new().map_err(|error| format!("Keyboard input: {error}"))?;

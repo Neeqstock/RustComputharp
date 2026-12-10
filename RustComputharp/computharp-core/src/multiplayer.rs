@@ -84,6 +84,7 @@ impl Instrument {
         if self.multiplayer.enabled == enabled { return Ok(()); }
         crate::numpad::validate_numpad_configurations(self.numpad_configs(), self.output_mappings(), enabled)?;
         self.midi_panic();
+        self.midi_port.set_multiplayer_outputs(enabled)?;
         if enabled && !self.multiplayer.initialized {
             for player in &mut self.multiplayer.players { player.mode = self.bow_mode; }
             self.multiplayer.initialized = true;
@@ -92,16 +93,22 @@ impl Instrument {
             self.select_surface(Self::player_source(index));
             let channel = if enabled { self.multiplayer.players[index].channel } else { 1 };
             if let Err(error) = self.midi_port.set_output_channel(channel) {
+                let mut rollback_errors = Vec::new();
+                if let Err(err) = self.midi_port.set_multiplayer_outputs(!enabled) {
+                    rollback_errors.push(err);
+                }
                 for rollback in 0..index {
                     self.select_surface(Self::player_source(rollback));
                     let old = if self.multiplayer.enabled {
                         self.multiplayer.players[rollback].channel
                     } else { 1 };
-                    if let Err(rollback_error) = self.midi_port.set_output_channel(old) {
-                        eprintln!("Could not restore MIDI channel {old}: {rollback_error}");
+                    if let Err(err) = self.midi_port.set_output_channel(old) {
+                        rollback_errors.push(err);
                     }
                 }
-                return Err(error);
+                return Err(if rollback_errors.is_empty() { error } else {
+                    format!("{error}; rollback failed: {}", rollback_errors.join("; "))
+                });
             }
         }
         for player in 0..2 {
@@ -110,6 +117,9 @@ impl Instrument {
             let mode = if enabled { self.multiplayer.players[player].mode } else { self.bow_mode };
             if let Err(error) = self.midi_port.set_output_mapping(self.source_output_mapping(mode, source)) {
                 let mut rollback_errors = Vec::new();
+                if let Err(err) = self.midi_port.set_multiplayer_outputs(!enabled) {
+                    rollback_errors.push(err);
+                }
                 for rollback in 0..2 {
                     let old_source = Self::player_source(rollback);
                     self.select_surface(old_source);

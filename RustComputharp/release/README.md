@@ -11,7 +11,8 @@ packages, not static bundles of every operating-system library.
 1. Extract the archive.
 2. Ensure the system has ALSA runtime libraries and a desktop session.
 3. Make sure your user can read the keyboard devices under `/dev/input/event*`. Access through the `input` group grants broad access to keystrokes; use the device-permission method recommended by your distribution.
-4. Connect or start a MIDI output before launching the application.
+4. Connect or start a MIDI destination, or route Computharp's virtual output
+   to an instrument after launching.
 5. Run `./launch-computharp.sh` from the extracted folder. It also works when
    called by an absolute path from another directory.
 
@@ -128,6 +129,23 @@ the touchpad and KB2 uses PMP. Choose Keyboard, Bow, Pad or Guitar and a MIDI
 channel for each; channels must be different. Space, TOUCH, Drone and
 Enter + BOW affect their own player. Scale and H/V remain shared. With
 multiplayer off, both keyboards and controllers retain their shared behavior.
+Each keyboard's status panel shows its MIDI output channel while multiplayer is on.
+
+On Linux, enabling multiplayer creates **Computharp KB1: KB1 output** and
+**Computharp KB2: KB2 output** as separate virtual ALSA MIDI sources. Connect
+each to its instrument using an ALSA MIDI patchbay; PipeWire must bridge ALSA
+MIDI if routing through PipeWire. The sources remain visible until the app
+closes, but only carry player messages while multiplayer is enabled. If no
+destination exists at startup, Linux creates a shared virtual MIDI output for
+single-player use.
+
+On Windows, the MIDI backend cannot create virtual outputs. Create two distinct
+loopback destinations before enabling multiplayer. The first is the current
+output and the second is another available destination. Each keyboard's
+Page Up/Down cycles its own destination while all notes and controller contacts
+are released; selecting the other player's destination swaps the two. The MIDI
+panel shows both output names. The original shared output is restored when
+multiplayer is off.
 
 In **Keyboard > Numpad MIDI**, select KB1 or KB2, choose Scale or MIDI, then
 select a digit 0-9. Set its action to Disabled, Note or CC, adjust the note/CC

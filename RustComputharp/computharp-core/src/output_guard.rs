@@ -40,6 +40,7 @@ impl OutputGuard {
     }
 
     fn select_inner_channel(&mut self) -> bool {
+        self.inner.set_control_source(self.source);
         let channel = self.channels[self.source.index()];
         match self.inner.set_output_channel(channel) {
             Ok(()) => true,
@@ -51,9 +52,15 @@ impl OutputGuard {
     }
 
     fn send(&mut self, kind: usize, value: i16, at: Duration) {
+        let source = if kind == 0 { ControlSource::Touchpad }
+            else if kind == 9 { ControlSource::Pmp }
+            else if (kind - 1) / 4 == 0 { ControlSource::Touchpad }
+            else { ControlSource::Pmp };
+        self.inner.set_control_source(source);
         let channel = self.stream_channel(kind);
         if let Err(error) = self.inner.set_output_channel(channel) {
             eprintln!("Could not select MIDI channel {channel}: {error}");
+            self.inner.set_control_source(self.source);
             return;
         }
         let level = value.max(0) as u8;
@@ -80,6 +87,7 @@ impl OutputGuard {
             }
         }
         self.sent[kind] = Some(value);
+        self.inner.set_control_source(self.source);
         self.last_sent = Some(at);
         self.next = (kind + 1) % self.pending.len();
     }
@@ -190,7 +198,13 @@ impl MidiPort for OutputGuard {
         if self.select_inner_channel() { self.inner.restore_keyboard_controls(); }
         self.last_sent = Some(self.clock.elapsed());
     }
-    fn set_control_source(&mut self, source: ControlSource) { self.source = source; }
+    fn set_control_source(&mut self, source: ControlSource) {
+        self.source = source;
+        self.inner.set_control_source(source);
+    }
+    fn set_multiplayer_outputs(&mut self, enabled: bool) -> Result<(), String> {
+        self.inner.set_multiplayer_outputs(enabled)
+    }
     fn set_output_channel(&mut self, channel: u8) -> Result<(), String> {
         if !(1..=16).contains(&channel) {
             return Err("MIDI output channel must be between 1 and 16".into());
@@ -201,6 +215,7 @@ impl MidiPort for OutputGuard {
         if self.touches[source].is_some() || (start..start + 4).any(|kind| self.values[kind].is_some()) {
             return Err("Release the controller before changing its MIDI channel".into());
         }
+        self.inner.set_control_source(self.source);
         self.inner.set_output_channel(channel)?;
         for kind in start..start + 4 {
             self.pending[kind] = None;
@@ -287,11 +302,17 @@ impl MidiPort for OutputGuard {
     fn set_pitch_no_bend(&mut self) {
         if self.select_inner_channel() { self.inner.set_pitch_no_bend(); }
     }
-    fn send_message(&mut self, a: u8, b: u8, c: u8) { self.inner.send_message(a, b, c); }
+    fn send_message(&mut self, a: u8, b: u8, c: u8) {
+        self.inner.set_control_source(self.source);
+        self.inner.send_message(a, b, c);
+    }
     fn set_expression(&mut self, value: u8) { self.request(self.kind(2), value, self.clock.elapsed()); }
     fn get_interfaces(&self) -> Vec<String> { self.inner.get_interfaces() }
     fn refresh_interfaces(&mut self) -> Result<(), String> { self.inner.refresh_interfaces() }
     fn get_current_device_name(&self) -> Option<String> { self.inner.get_current_device_name() }
+    fn get_device_name_for_source(&self, source: ControlSource) -> Option<String> {
+        self.inner.get_device_name_for_source(source)
+    }
     fn set_output_device(&mut self, index: usize) -> bool {
         if !self.inner.set_output_device(index) { return false; }
         self.pending = [None; 10];
@@ -308,12 +329,188 @@ mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
 
+    struct RouteRecorder {
+        source: ControlSource,
+        channel: u8,
+        separated: bool,
+        reject_channel: Option<u8>,
+        messages: Arc<Mutex<Vec<(Option<ControlSource>, Vec<u8>)>>>,
+    }
+
+    impl RouteRecorder {
+        fn record(&self, bytes: Vec<u8>) {
+            self.messages.lock().unwrap().push((self.separated.then_some(self.source), bytes));
+        }
+    }
+
+    impl MidiPort for RouteRecorder {
+        fn set_control_source(&mut self, source: ControlSource) { self.source = source; }
+        fn set_multiplayer_outputs(&mut self, enabled: bool) -> Result<(), String> {
+            self.separated = enabled;
+            Ok(())
+        }
+        fn set_output_channel(&mut self, channel: u8) -> Result<(), String> {
+            if self.reject_channel == Some(channel) { return Err("channel unavailable".into()); }
+            self.channel = channel;
+            Ok(())
+        }
+        fn note_on(&mut self, note: u8, velocity: u8) {
+            self.record(vec![0x90 | (self.channel - 1), note, velocity]);
+        }
+        fn note_off(&mut self, note: u8) { self.note_on(note, 0); }
+        fn set_pressure(&mut self, value: u8) { self.record(vec![0xD0 | (self.channel - 1), value]); }
+        fn set_modulation(&mut self, value: u8) { self.set_control_change(1, value); }
+        fn set_expression(&mut self, value: u8) { self.set_control_change(11, value); }
+        fn set_pitch_bend(&mut self, _: i16) {}
+        fn set_pitch_no_bend(&mut self) {}
+        fn send_message(&mut self, a: u8, b: u8, c: u8) { self.record(vec![a, b, c]); }
+        fn set_control_change(&mut self, cc: u8, value: u8) {
+            self.record(vec![0xB0 | (self.channel - 1), cc, value]);
+        }
+        fn get_interfaces(&self) -> Vec<String> { vec!["player1".into(), "player2".into()] }
+        fn refresh_interfaces(&mut self) -> Result<(), String> { Ok(()) }
+        fn get_current_device_name(&self) -> Option<String> { self.get_device_name_for_source(self.source) }
+        fn get_device_name_for_source(&self, source: ControlSource) -> Option<String> {
+            Some(if self.separated && source == ControlSource::Pmp { "player2" }
+                else if self.separated { "player1" } else { "shared" }.into())
+        }
+        fn set_output_device(&mut self, _: usize) -> bool { true }
+    }
+
+    #[test]
+    fn multiplayer_routes_notes_and_resets_to_separate_outputs() {
+        use crate::keyboard::KeyPressState::{Down, Up};
+        use crate::Instrument;
+        let messages = Arc::new(Mutex::new(Vec::new()));
+        let port = RouteRecorder { source: ControlSource::Touchpad, channel: 1, separated: false,
+            reject_channel: None, messages: messages.clone() };
+        let mut instrument = Instrument::new(Box::new(OutputGuard::new(Box::new(port))));
+        instrument.set_primary_device("first".into());
+        instrument.set_secondary_device("second".into());
+        instrument.set_multiplayer_enabled(true).unwrap();
+        assert_eq!(instrument.view_model().player_outputs, Some([Some("player1".into()), Some("player2".into())]));
+        messages.lock().unwrap().clear();
+        instrument.process_key_event("first", 0x5A, Down);
+        instrument.process_key_event("second", 0x5A, Down);
+        assert!(messages.lock().unwrap().contains(&(Some(ControlSource::Touchpad), vec![0x90, 60, 127])));
+        assert!(messages.lock().unwrap().contains(&(Some(ControlSource::Pmp), vec![0x91, 60, 127])));
+        messages.lock().unwrap().clear();
+        instrument.set_multiplayer_enabled(false).unwrap();
+        let wire = messages.lock().unwrap().clone();
+        assert!(wire.contains(&(Some(ControlSource::Touchpad), vec![0x90, 60, 0])));
+        assert!(wire.contains(&(Some(ControlSource::Pmp), vec![0x91, 60, 0])));
+        instrument.process_key_event("first", 0x5A, Up);
+        instrument.process_key_event("second", 0x5A, Up);
+        messages.lock().unwrap().clear();
+        instrument.process_key_event("second", 0x5A, Down);
+        assert!(messages.lock().unwrap().contains(&(None, vec![0x90, 60, 127])));
+        assert_eq!(instrument.view_model().player_outputs, None);
+    }
+
+    #[test]
+    fn delayed_controls_follow_their_original_output_not_the_current_source() {
+        let messages = Arc::new(Mutex::new(Vec::new()));
+        let port = RouteRecorder { source: ControlSource::Touchpad, channel: 1, separated: true,
+            reject_channel: None, messages: messages.clone() };
+        let mut guard = OutputGuard::new(Box::new(port));
+        guard.set_control_source(ControlSource::Pmp);
+        guard.set_output_channel(2).unwrap();
+        guard.set_control_touch(Some(Duration::from_secs(1)));
+        guard.request_value(6, 70, Duration::from_secs(1));
+        guard.request_value(6, 80, Duration::from_millis(1001));
+        guard.set_control_source(ControlSource::Touchpad);
+        guard.flush_at(Duration::from_millis(1100));
+        assert!(messages.lock().unwrap().contains(&(Some(ControlSource::Pmp), vec![0xB1, 11, 80])));
+        guard.note_on(60, 127);
+        assert!(messages.lock().unwrap().contains(&(Some(ControlSource::Touchpad), vec![0x90, 60, 127])));
+    }
+
+    #[test]
+    fn multiplayer_routes_touch_surfaces_and_numpad_cc_to_each_output() {
+        use crate::input::TouchpadFrame;
+        use crate::keyboard::KeyPressState::Down;
+        use crate::numpad::{NumpadBinding, NumpadConfig};
+        use crate::view_model::BowModeView;
+        use crate::Instrument;
+        let messages = Arc::new(Mutex::new(Vec::new()));
+        let port = RouteRecorder { source: ControlSource::Touchpad, channel: 1, separated: false,
+            reject_channel: None, messages: messages.clone() };
+        let mut instrument = Instrument::new(Box::new(OutputGuard::new(Box::new(port))));
+        instrument.set_primary_device("first".into());
+        instrument.set_secondary_device("second".into());
+        instrument.set_multiplayer_enabled(true).unwrap();
+        instrument.set_player_mode(0, BowModeView::Pad).unwrap();
+        instrument.set_player_mode(1, BowModeView::Pad).unwrap();
+        let mut configs = [NumpadConfig::default(); 2];
+        for config in &mut configs {
+            config.midi = true;
+            config.keys[1] = NumpadBinding::Cc { controller: 30, on: 100, off: 0, toggle: false };
+        }
+        instrument.set_numpad_configs(configs).unwrap();
+        messages.lock().unwrap().clear();
+        instrument.process_key_event("first", 0x5A, Down);
+        instrument.process_key_event("second", 0x5A, Down);
+        instrument.process_key_event("first", 0x61, Down);
+        instrument.process_key_event("second", 0x61, Down);
+        instrument.process_touchpad(TouchpadFrame {
+            position: Some((0.5, 0.5)), contacts: vec![(0.5, 0.5)], at: Duration::from_secs(1),
+        }).unwrap();
+        instrument.process_pfp_midi(&[0x90, 36, 100], Duration::from_secs(1));
+        instrument.process_pfp_midi(&[0xB0, 40, 0], Duration::from_millis(1001));
+        instrument.process_pfp_midi(&[0xB0, 41, 64], Duration::from_millis(1002));
+        let wire = messages.lock().unwrap().clone();
+        for (source, channel) in [(ControlSource::Touchpad, 0), (ControlSource::Pmp, 1)] {
+            assert!(wire.contains(&(Some(source), vec![0xB0 | channel, 30, 100])));
+            assert!(wire.contains(&(Some(source), vec![0x90 | channel, 60, 64])));
+        }
+    }
+
+    #[test]
+    fn failed_multiplayer_transition_restores_shared_output() {
+        use crate::keyboard::KeyPressState::Down;
+        use crate::Instrument;
+        let messages = Arc::new(Mutex::new(Vec::new()));
+        let port = RouteRecorder { source: ControlSource::Touchpad, channel: 1, separated: false,
+            reject_channel: Some(2), messages: messages.clone() };
+        let mut instrument = Instrument::new(Box::new(OutputGuard::new(Box::new(port))));
+        instrument.set_primary_device("first".into());
+        assert!(instrument.set_multiplayer_enabled(true).unwrap_err().contains("channel unavailable"));
+        assert!(!instrument.multiplayer_enabled());
+        messages.lock().unwrap().clear();
+        instrument.process_key_event("first", 0x5A, Down);
+        assert!(messages.lock().unwrap().contains(&(None, vec![0x90, 60, 127])));
+    }
+
+    #[test]
+    fn cycling_player_outputs_restores_each_players_controller_state() {
+        use crate::keyboard::KeyPressState::{Down, Up};
+        use crate::view_model::BowModeView;
+        use crate::Instrument;
+        let messages = Arc::new(Mutex::new(Vec::new()));
+        let port = RouteRecorder { source: ControlSource::Touchpad, channel: 1, separated: false,
+            reject_channel: None, messages: messages.clone() };
+        let mut instrument = Instrument::new(Box::new(OutputGuard::new(Box::new(port))));
+        instrument.set_primary_device("first".into());
+        instrument.set_secondary_device("second".into());
+        instrument.set_multiplayer_enabled(true).unwrap();
+        instrument.set_player_mode(1, BowModeView::Pad).unwrap();
+        for keyboard in ["first", "second"] {
+            messages.lock().unwrap().clear();
+            instrument.process_key_event(keyboard, 0x21, Down);
+            let wire = messages.lock().unwrap().clone();
+            assert!(wire.contains(&(Some(ControlSource::Touchpad), vec![0xB0, 11, 127])));
+            assert!(wire.contains(&(Some(ControlSource::Pmp), vec![0xB1, 11, 0])));
+            instrument.process_key_event(keyboard, 0x21, Up);
+        }
+    }
+
     struct ChannelRecorder {
         channel: u8,
         messages: Arc<Mutex<Vec<Vec<u8>>>>,
     }
 
     impl MidiPort for ChannelRecorder {
+        fn set_multiplayer_outputs(&mut self, _: bool) -> Result<(), String> { Ok(()) }
         fn set_output_channel(&mut self, channel: u8) -> Result<(), String> {
             if !(1..=16).contains(&channel) { return Err("Invalid channel".into()); }
             self.channel = channel;

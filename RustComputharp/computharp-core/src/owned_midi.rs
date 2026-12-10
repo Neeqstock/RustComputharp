@@ -35,6 +35,9 @@ impl MidiPort for OwnedMidi {
         self.source = source;
         self.inner.set_control_source(source);
     }
+    fn set_multiplayer_outputs(&mut self, enabled: bool) -> Result<(), String> {
+        self.inner.set_multiplayer_outputs(enabled)
+    }
     fn set_control_touch(&mut self, started_at: Option<Duration>) { self.inner.set_control_touch(started_at); }
     fn set_output_channel(&mut self, channel: u8) -> Result<(), String> {
         self.inner.set_output_channel(channel)?;
@@ -71,6 +74,9 @@ impl MidiPort for OwnedMidi {
     fn get_interfaces(&self) -> Vec<String> { self.inner.get_interfaces() }
     fn refresh_interfaces(&mut self) -> Result<(), String> { self.inner.refresh_interfaces() }
     fn get_current_device_name(&self) -> Option<String> { self.inner.get_current_device_name() }
+    fn get_device_name_for_source(&self, source: ControlSource) -> Option<String> {
+        self.inner.get_device_name_for_source(source)
+    }
     fn set_output_device(&mut self, index: usize) -> bool {
         if !self.inner.set_output_device(index) { return false; }
         self.notes = [[0; 128]; 16];

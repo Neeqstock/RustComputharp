@@ -2,6 +2,10 @@
 /// Converted from NITHdmis.Modules.MIDI.IMidiModule.
 pub trait MidiPort: Send + 'static {
     fn set_control_source(&mut self, _source: crate::view_model::ControlSource) {}
+    fn set_multiplayer_outputs(&mut self, enabled: bool) -> Result<(), String> {
+        if enabled { Err("This MIDI backend does not support separate multiplayer outputs".into()) }
+        else { Ok(()) }
+    }
     fn set_control_touch(&mut self, _started_at: Option<std::time::Duration>) {}
     fn set_output_channel(&mut self, channel: u8) -> Result<(), String> {
         if channel == 1 { Ok(()) } else {
@@ -50,6 +54,9 @@ pub trait MidiPort: Send + 'static {
     fn get_interfaces(&self) -> Vec<String>;
     fn refresh_interfaces(&mut self) -> Result<(), String>;
     fn get_current_device_name(&self) -> Option<String>;
+    fn get_device_name_for_source(&self, _source: crate::view_model::ControlSource) -> Option<String> {
+        self.get_current_device_name()
+    }
     fn set_output_device(&mut self, index: usize) -> bool;
 }
 

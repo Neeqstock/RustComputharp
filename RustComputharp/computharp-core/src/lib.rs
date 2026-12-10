@@ -18,7 +18,7 @@ use keyboard::{Keyboard, KeyboardId, KeyPressState, KKeyType};
 use layout::{LayoutPreset, validate_rules};
 use midi::{MidiPort, OutputMapping};
 use music::{AbsNotes, MidiNotes, Scale, ScaleCodes};
-use view_model::{BowModeView, KeyboardDisplay, KeyboardView, KeyView, ScaleView, ViewModel};
+use view_model::{BowModeView, ControlSource, KeyboardDisplay, KeyboardView, KeyView, ScaleView, ViewModel};
 
 /// The core instrument — converted from Computharp.Modules.ComputharpDmiBox.
 ///
@@ -628,8 +628,9 @@ impl Instrument {
 
     fn cycle_midi_output(&mut self, forward: bool) {
         if !self.notes_on.is_empty() || !self.drone_notes.is_empty()
-            || self.multiplayer_has_notes() || self.numpad_has_active() {
-            eprintln!("Release all notes before changing MIDI output");
+            || self.multiplayer_has_notes() || self.numpad_has_active()
+            || (self.multiplayer.enabled && self.output_controllers_active()) {
+            eprintln!("Release all notes and controllers before changing MIDI output");
             return;
         }
         if let Err(error) = self.midi_port.refresh_interfaces() {
@@ -652,12 +653,29 @@ impl Instrument {
             (None, true) => 0,
             (None, false) => ports.len() - 1,
         };
-        if self.bow_mode.is_touch_gated() {
+        if !self.multiplayer.enabled && self.bow_mode.is_touch_gated() {
             self.reset_pfp_touch();
         }
         if self.midi_port.set_output_device(next) {
             self.current_port_index = next;
-            if self.bow_mode == BowModeView::Off {
+            if self.multiplayer.enabled {
+                let current = self.selected_surface();
+                for source in ControlSource::ALL {
+                    self.select_surface(source);
+                    let mode = if self.multiplayer.active_player.is_some() && source == current {
+                        self.bow_mode
+                    } else { self.mode_for_source(source) };
+                    if mode == BowModeView::Off {
+                        self.midi_port.restore_keyboard_controls();
+                    } else {
+                        self.midi_port.reset_expression();
+                        self.midi_port.reset_modulation();
+                        self.midi_port.reset_multitouch_distance();
+                        self.midi_port.reset_multitouch_area();
+                    }
+                }
+                self.select_surface(current);
+            } else if self.bow_mode == BowModeView::Off {
                 self.midi_port.restore_keyboard_controls();
             }
         }
@@ -883,6 +901,10 @@ impl Instrument {
             output_source: self.playing_source(),
             pfp_input: self.pfp.input,
             midi_output: self.midi_port.get_current_device_name(),
+            player_outputs: self.multiplayer_enabled().then(|| [
+                self.midi_port.get_device_name_for_source(ControlSource::Touchpad),
+                self.midi_port.get_device_name_for_source(ControlSource::Pmp),
+            ]),
             master_pitch: self.master_pitch,
             h_rule: self.h_rule,
             v_rule: self.v_rule,
