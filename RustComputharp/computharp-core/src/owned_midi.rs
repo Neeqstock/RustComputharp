@@ -1,4 +1,4 @@
-use crate::midi::{MidiPort, OutputMapping};
+use crate::midi::{MidiOutputSelections, MidiPort, OutputMapping};
 use crate::view_model::ControlSource;
 use std::time::Duration;
 
@@ -76,6 +76,12 @@ impl MidiPort for OwnedMidi {
     fn get_current_device_name(&self) -> Option<String> { self.inner.get_current_device_name() }
     fn get_device_name_for_source(&self, source: ControlSource) -> Option<String> {
         self.inner.get_device_name_for_source(source)
+    }
+    fn output_selections(&self) -> Result<MidiOutputSelections, String> { self.inner.output_selections() }
+    fn restore_output_selections(&mut self, selections: &MidiOutputSelections) -> Result<(), String> {
+        self.inner.restore_output_selections(selections)?;
+        self.notes = [[0; 128]; 16];
+        Ok(())
     }
     fn set_output_device(&mut self, index: usize) -> bool {
         if !self.inner.set_output_device(index) { return false; }

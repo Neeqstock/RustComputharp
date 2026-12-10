@@ -143,12 +143,12 @@ impl ComputharpApp {
                 }
             }
         };
-        app.load_settings();
         if app.instrument.is_some() {
             app.refresh_inputs();
             #[cfg(target_os = "linux")]
             app.connect_input(MidiInputSelection::Virtual);
         }
+        app.load_settings();
         app
     }
 
@@ -185,18 +185,37 @@ impl ComputharpApp {
 
     /// Applies a complete settings snapshot to the instrument and the controls.
     fn apply_settings(&mut self, settings: settings::Settings) -> Result<(), String> {
-        computharp_core::numpad::validate_numpad_configurations(
-            settings.numpads, settings.output_mappings, settings.multiplayer_enabled,
-        )?;
+        settings::validate(&settings)?;
+        let previous = if self.instrument.is_some() { Some(self.current_settings()?) } else { None };
+        if let Err(error) = self.apply_settings_inner(settings) {
+            if let Some(previous) = previous {
+                if let Err(rollback) = self.apply_settings_inner(previous) {
+                    return Err(format!("{error}; could not restore previous configuration: {rollback}"));
+                }
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn apply_settings_inner(&mut self, settings: settings::Settings) -> Result<(), String> {
         if let Some(instrument) = &mut self.instrument {
             instrument.set_numpad_configs(Default::default())?;
             instrument.set_multiplayer_enabled(false)?;
+            if let Some(outputs) = settings.midi_outputs.clone() {
+                instrument.restore_midi_output_selections(&outputs.into())?;
+            }
             instrument.set_guitar_voicing(settings.guitar_voicing);
+            instrument.set_pfp_vibrato(settings.x_output);
             instrument.set_keyboard_display(settings.keyboard_display);
             instrument.set_keyboard_devices(
                 settings.primary_keyboard_device.clone(),
                 settings.secondary_keyboard_device.clone(),
             );
+            instrument.primary_keyboard.octave = settings.keyboard_octaves[0];
+            instrument.secondary_keyboard.octave = settings.keyboard_octaves[1];
+            instrument.primary_keyboard.transp = settings.keyboard_transposes[0];
+            instrument.secondary_keyboard.transp = settings.keyboard_transposes[1];
             instrument.set_scale_selection(settings.scale_root, settings.scale_mode);
             instrument.set_rules(settings.h_rule, settings.v_rule)?;
             instrument.configure_touchpad(settings.touchpad)?;
@@ -206,6 +225,10 @@ impl ComputharpApp {
             }
             for source in ControlSource::ALL {
                 instrument.set_axis_inversion(source, settings.axis_inversions[source.index()]);
+            }
+            instrument.set_bow_mode(settings.solo_mode);
+            if instrument.bow_mode != settings.solo_mode {
+                return Err("Could not restore the solo play mode".into());
             }
             instrument.set_player_channels(settings.player_channels)?;
             for (index, mode) in settings.player_modes.into_iter().enumerate() {
@@ -219,15 +242,26 @@ impl ComputharpApp {
         self.touchpad_controls.border_deadzone_percent = settings.touchpad.border_deadzone_percent;
         self.touchpad_controls.expression_hz = settings.expression_hz;
         self.pfp_mappings = settings.pfp_mappings;
+        self.pfp.vibrato = settings.x_output;
         self.load_mode_mapping();
+        match settings.midi_input {
+            settings::MidiInputSetting::Keep => {}
+            settings::MidiInputSetting::Disconnected => self.disconnect_input(),
+            #[cfg(target_os = "linux")]
+            settings::MidiInputSetting::Virtual => self.try_connect_input(MidiInputSelection::Virtual)?,
+            #[cfg(not(target_os = "linux"))]
+            settings::MidiInputSetting::Virtual => return Err("Virtual PMP input requires Linux".into()),
+            settings::MidiInputSetting::Port(name) => self.try_connect_input(MidiInputSelection::Port(name))?,
+        }
         Ok(())
     }
 
-    fn current_settings(&self) -> Option<settings::Settings> {
-        let instrument = self.instrument.as_ref()?;
+    fn current_settings(&self) -> Result<settings::Settings, String> {
+        let instrument = self.instrument.as_ref().ok_or("No instrument")?;
         let (scale_root, scale_mode) = instrument.scale_selection();
-        Some(settings::Settings {
+        Ok(settings::Settings {
             guitar_voicing: instrument.guitar_voicing(),
+            x_output: instrument.pfp_vibrato(),
             keyboard_display: instrument.keyboard_display(),
             scale_root,
             scale_mode,
@@ -241,9 +275,19 @@ impl ComputharpApp {
             output_mappings: instrument.output_mappings(),
             axis_inversions: ControlSource::ALL.map(|source| instrument.axis_inversion(source)),
             multiplayer_enabled: instrument.multiplayer_enabled(),
-            player_modes: [instrument.player_mode(0)?, instrument.player_mode(1)?],
-            player_channels: [instrument.player_channel(0)?, instrument.player_channel(1)?],
+            player_modes: [instrument.player_mode(0).ok_or("Missing player 1")?, instrument.player_mode(1).ok_or("Missing player 2")?],
+            player_channels: [instrument.player_channel(0).ok_or("Missing player 1")?, instrument.player_channel(1).ok_or("Missing player 2")?],
             numpads: instrument.numpad_configs(),
+            solo_mode: instrument.bow_mode,
+            keyboard_octaves: [instrument.primary_keyboard.octave, instrument.secondary_keyboard.octave],
+            keyboard_transposes: [instrument.primary_keyboard.transp, instrument.secondary_keyboard.transp],
+            midi_input: match &self.pfp.selected_port {
+                None => settings::MidiInputSetting::Disconnected,
+                #[cfg(target_os = "linux")]
+                Some(MidiInputSelection::Virtual) => settings::MidiInputSetting::Virtual,
+                Some(MidiInputSelection::Port(name)) => settings::MidiInputSetting::Port(name.clone()),
+            },
+            midi_outputs: Some(instrument.midi_output_selections()?.into()),
         })
     }
 
@@ -257,28 +301,35 @@ impl ComputharpApp {
         };
         let outcome: Result<(Option<String>, Option<String>), String> = match event {
             ConsoleEvent::MappingSave(name) => self.current_settings()
-                .ok_or_else(|| "No instrument".to_string())
                 .and_then(|settings| mappings::save(&directory, &name, &settings))
                 .map(|()| (Some(format!("Saved '{}'", name.trim())), Some(name.trim().to_string()))),
-            ConsoleEvent::MappingLoad(name) => mappings::load(&directory, &name)
-                .and_then(|mut settings| {
-                    let current = self.current_settings().ok_or_else(|| "No instrument".to_string())?;
-                    settings.keyboard_display = current.keyboard_display;
-                    settings.scale_root = current.scale_root;
-                    settings.scale_mode = current.scale_mode;
-                    settings.h_rule = current.h_rule;
-                    settings.v_rule = current.v_rule;
-                    settings.primary_keyboard_device = current.primary_keyboard_device;
-                    settings.secondary_keyboard_device = current.secondary_keyboard_device;
-                    settings.multiplayer_enabled = current.multiplayer_enabled;
-                    settings.player_modes = current.player_modes;
-                    settings.player_channels = current.player_channels;
-                    self.apply_settings(settings)
+            ConsoleEvent::MappingLoad(name) => mappings::load_for_apply(&directory, &name)
+                .and_then(|(mut settings, complete)| {
+                    let current = self.current_settings()?;
+                    if !complete {
+                        settings.keyboard_display = current.keyboard_display;
+                        settings.scale_root = current.scale_root;
+                        settings.scale_mode = current.scale_mode;
+                        settings.h_rule = current.h_rule;
+                        settings.v_rule = current.v_rule;
+                        settings.primary_keyboard_device = current.primary_keyboard_device;
+                        settings.secondary_keyboard_device = current.secondary_keyboard_device;
+                        settings.multiplayer_enabled = current.multiplayer_enabled;
+                        settings.player_modes = current.player_modes;
+                        settings.player_channels = current.player_channels;
+                        settings.solo_mode = current.solo_mode;
+                        settings.x_output = current.x_output;
+                        settings.midi_input = settings::MidiInputSetting::Keep;
+                        settings.midi_outputs = None;
+                        settings.keyboard_octaves = current.keyboard_octaves;
+                        settings.keyboard_transposes = current.keyboard_transposes;
+                    }
+                    self.apply_settings(settings)?;
+                    self.persist_settings().map_err(|error| {
+                        format!("Configuration applied but could not be saved: {error}")
+                    })
                 })
-                .map(|()| {
-                    self.save_settings();
-                    (Some(format!("Loaded '{name}'")), Some(name))
-                }),
+                .map(|()| (Some(format!("Loaded '{name}'")), Some(name))),
             ConsoleEvent::MappingDelete(name) => mappings::delete(&directory, &name)
                 .map(|()| (Some(format!("Deleted '{name}'")), None)),
             ConsoleEvent::MappingRename { from, to } => mappings::rename(&directory, &from, &to)
@@ -309,14 +360,22 @@ impl ComputharpApp {
     }
 
     fn save_settings(&mut self) {
+        if let Err(error) = self.persist_settings() {
+            self.settings_error(error);
+        }
+    }
+
+    fn persist_settings(&mut self) -> Result<(), String> {
         let Some(path) = &self.settings_path else {
-            self.settings_error("Cannot save Computharp settings: configuration path is unavailable".into());
-            return;
+            return Err("Cannot save Computharp settings: configuration path is unavailable".into());
         };
-        let Some(settings) = self.current_settings() else { return };
+        let settings = self.current_settings()?;
         match settings::save(path, settings) {
-            Ok(()) => self.touchpad_controls.settings_error = None,
-            Err(error) => self.settings_error(error),
+            Ok(()) => {
+                self.touchpad_controls.settings_error = None;
+                Ok(())
+            }
+            Err(error) => Err(error),
         }
     }
 
@@ -545,10 +604,16 @@ impl ComputharpApp {
                 }
                 ConsoleEvent::InputRequested(Some(index)) => {
                     if let Some(port) = self.pfp.ports.get(index).cloned() {
-                        self.connect_input(port);
+                        match self.try_connect_input(port) {
+                            Ok(()) => save = true,
+                            Err(error) => self.input_error(error),
+                        }
                     }
                 }
-                ConsoleEvent::InputRequested(None) => self.disconnect_input(),
+                ConsoleEvent::InputRequested(None) => {
+                    self.disconnect_input();
+                    save = true;
+                }
                 ConsoleEvent::RefreshInputs => self.refresh_inputs(),
                 ConsoleEvent::InputConfigRequested(config) => {
                     self.pfp.channel = config.channel.to_string();
@@ -697,8 +762,14 @@ impl ComputharpApp {
     }
 
     fn connect_input(&mut self, selection: MidiInputSelection) {
+        if let Err(error) = self.try_connect_input(selection) {
+            self.input_error(error);
+        }
+    }
+
+    fn try_connect_input(&mut self, selection: MidiInputSelection) -> Result<(), String> {
         if self.midi_input.is_some() && self.pfp.selected_port.as_ref() == Some(&selection) {
-            return;
+            return Ok(());
         }
         self.disconnect_input();
         let connection = match &selection {
@@ -715,8 +786,9 @@ impl ComputharpApp {
                 if let Some(instrument) = &mut self.instrument {
                     instrument.pfp.error = None;
                 }
+                Ok(())
             }
-            Err(error) => self.input_error(format!("Could not connect PMP input: {error}")),
+            Err(error) => Err(format!("Could not connect PMP input: {error}")),
         }
     }
 }
@@ -728,6 +800,10 @@ fn process_input(instrument: &mut Instrument, input: &mut impl KeyboardSource) -
         instrument.scale_selection(),
         (instrument.h_rule, instrument.v_rule),
         (instrument.player_mode(0), instrument.player_mode(1)),
+        instrument.bow_mode,
+        (instrument.primary_keyboard.octave, instrument.secondary_keyboard.octave),
+        (instrument.primary_keyboard.transp, instrument.secondary_keyboard.transp),
+        instrument.midi_output_selections(),
     );
     for event in input.poll_events() {
         instrument.process_key_event(&event.device_name, event.key_code, event.state);
@@ -738,6 +814,10 @@ fn process_input(instrument: &mut Instrument, input: &mut impl KeyboardSource) -
         instrument.scale_selection(),
         (instrument.h_rule, instrument.v_rule),
         (instrument.player_mode(0), instrument.player_mode(1)),
+        instrument.bow_mode,
+        (instrument.primary_keyboard.octave, instrument.secondary_keyboard.octave),
+        (instrument.primary_keyboard.transp, instrument.secondary_keyboard.transp),
+        instrument.midi_output_selections(),
     )
 }
 
@@ -843,8 +923,16 @@ fn update(state: &mut ComputharpApp, message: Message) -> Task<Message> {
         Message::Gui(GuiMessage::LearnStart(target)) => state.pfp.learning = Some(target),
         Message::Gui(GuiMessage::LearnCancel) => state.pfp.learning = None,
         Message::Gui(GuiMessage::RefreshInputs) => state.refresh_inputs(),
-        Message::Gui(GuiMessage::InputSelected(name)) => state.connect_input(name),
-        Message::Gui(GuiMessage::DisconnectInput) => state.disconnect_input(),
+        Message::Gui(GuiMessage::InputSelected(name)) => {
+            match state.try_connect_input(name) {
+                Ok(()) => state.save_settings(),
+                Err(error) => state.input_error(error),
+            }
+        }
+        Message::Gui(GuiMessage::DisconnectInput) => {
+            state.disconnect_input();
+            state.save_settings();
+        }
         Message::Gui(GuiMessage::ChannelChanged(value)) => state.pfp.channel = value,
         Message::Gui(GuiMessage::XccChanged(value)) => state.pfp.x_cc = value,
         Message::Gui(GuiMessage::YccChanged(value)) => state.pfp.y_cc = value,
@@ -861,6 +949,7 @@ fn update(state: &mut ComputharpApp, message: Message) -> Task<Message> {
             if let Some(instrument) = &mut state.instrument {
                 instrument.set_pfp_vibrato(enabled);
             }
+            state.save_settings();
         }
         Message::Gui(GuiMessage::TouchpadSensitivityChanged(sensitivity)) => {
             if let Some(instrument) = &mut state.instrument {
@@ -1087,10 +1176,151 @@ mod tests {
         fn get_interfaces(&self) -> Vec<String> { vec!["first".into(), "second".into()] }
         fn refresh_interfaces(&mut self) -> Result<(), String> { Ok(()) }
         fn get_current_device_name(&self) -> Option<String> { Some("first".into()) }
+        fn output_selections(&self) -> Result<computharp_core::midi::MidiOutputSelections, String> {
+            Ok(computharp_core::midi::MidiOutputSelections { shared: Some("first".into()), players: None })
+        }
         fn set_output_device(&mut self, index: usize) -> bool {
             self.switches.lock().unwrap().push(index);
             false
         }
+    }
+
+    struct MultiplayerMidi {
+        fail_enable: Arc<std::sync::atomic::AtomicBool>,
+        outputs: computharp_core::midi::MidiOutputSelections,
+    }
+
+    impl MidiPort for MultiplayerMidi {
+        fn set_multiplayer_outputs(&mut self, enabled: bool) -> Result<(), String> {
+            if enabled && self.fail_enable.load(std::sync::atomic::Ordering::SeqCst) {
+                Err("player output unavailable".into())
+            } else { Ok(()) }
+        }
+        fn set_output_channel(&mut self, _: u8) -> Result<(), String> { Ok(()) }
+        fn note_on(&mut self, _: u8, _: u8) {}
+        fn note_off(&mut self, _: u8) {}
+        fn set_pressure(&mut self, _: u8) {}
+        fn set_modulation(&mut self, _: u8) {}
+        fn set_pitch_bend(&mut self, _: i16) {}
+        fn set_pitch_no_bend(&mut self) {}
+        fn send_message(&mut self, _: u8, _: u8, _: u8) {}
+        fn set_expression(&mut self, _: u8) {}
+        fn get_interfaces(&self) -> Vec<String> { vec![] }
+        fn refresh_interfaces(&mut self) -> Result<(), String> { Ok(()) }
+        fn get_current_device_name(&self) -> Option<String> { None }
+        fn output_selections(&self) -> Result<computharp_core::midi::MidiOutputSelections, String> {
+            Ok(self.outputs.clone())
+        }
+        fn restore_output_selections(&mut self, outputs: &computharp_core::midi::MidiOutputSelections) -> Result<(), String> {
+            if outputs.shared.as_deref() == Some("missing") {
+                return Err("MIDI output missing".into());
+            }
+            self.outputs = outputs.clone();
+            Ok(())
+        }
+        fn set_output_device(&mut self, _: usize) -> bool { false }
+    }
+
+    #[test]
+    fn configuration_presets_restore_multiplayer_and_roll_back_if_outputs_fail() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let directory = std::env::temp_dir().join(format!("computharp-config-multiplayer-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("touchpad.conf");
+        let failure = Arc::new(AtomicBool::new(false));
+        let instrument = Instrument::new(Box::new(OutputGuard::new(Box::new(MultiplayerMidi {
+            fail_enable: failure.clone(),
+            outputs: computharp_core::midi::MidiOutputSelections { shared: None, players: None },
+        }))));
+        let mut app = test_app(instrument);
+        app.restore_settings(path.clone());
+        let wanted = settings::Settings {
+            solo_mode: Mode::Bow,
+            x_output: false,
+            multiplayer_enabled: true,
+            player_modes: [Mode::Pad, Mode::Guitar],
+            player_channels: [4, 9],
+            keyboard_octaves: [1, -2],
+            keyboard_transposes: [-3, 5],
+            primary_keyboard_device: Some("first".into()),
+            secondary_keyboard_device: Some("second".into()),
+            midi_outputs: Some(settings::MidiOutputs {
+                shared: Some("main".into()), players: Some(["synth 1".into(), "synth 2".into()]),
+            }),
+            ..Default::default()
+        };
+        app.apply_settings(wanted.clone()).unwrap();
+        app.mapping_event(ConsoleEvent::MappingSave("duet".into()));
+        let reset = settings::Settings {
+            midi_outputs: Some(settings::MidiOutputs { shared: None, players: None }),
+            ..Default::default()
+        };
+        app.apply_settings(reset.clone()).unwrap();
+        app.mapping_event(ConsoleEvent::MappingLoad("duet".into()));
+        let actual = app.current_settings().unwrap();
+        assert!(actual.multiplayer_enabled);
+        assert_eq!(actual.player_modes, wanted.player_modes);
+        assert_eq!(actual.player_channels, wanted.player_channels);
+        assert_eq!(actual.solo_mode, wanted.solo_mode);
+        assert_eq!(actual.x_output, wanted.x_output);
+        assert_eq!(actual.keyboard_octaves, wanted.keyboard_octaves);
+        assert_eq!(actual.keyboard_transposes, wanted.keyboard_transposes);
+        assert_eq!(actual.primary_keyboard_device, wanted.primary_keyboard_device);
+        assert_eq!(actual.secondary_keyboard_device, wanted.secondary_keyboard_device);
+        assert_eq!(actual.midi_outputs, wanted.midi_outputs);
+        assert!(settings::load(&path).unwrap().unwrap().multiplayer_enabled);
+        assert!(!settings::load(&path).unwrap().unwrap().x_output);
+
+        app.apply_settings(reset).unwrap();
+        failure.store(true, Ordering::SeqCst);
+        app.mapping_event(ConsoleEvent::MappingLoad("duet".into()));
+        let after = app.current_settings().unwrap();
+        assert!(!after.multiplayer_enabled);
+        assert_eq!(after.solo_mode, Mode::Off);
+        assert_eq!(after.keyboard_octaves, [0, 0]);
+        assert_eq!(after.midi_outputs, Some(settings::MidiOutputs { shared: None, players: None }));
+        assert!(app.instrument.as_ref().unwrap().console_view().message.unwrap().contains("player output unavailable"));
+        let mut missing = wanted.clone();
+        missing.midi_outputs.as_mut().unwrap().shared = Some("missing".into());
+        mappings::save(app.mappings_dir.as_ref().unwrap(), "missing", &missing).unwrap();
+        app.mapping_event(ConsoleEvent::MappingLoad("missing".into()));
+        assert!(app.instrument.as_ref().unwrap().console_view().message.unwrap().contains("MIDI output missing"));
+        assert_eq!(app.current_settings().unwrap().midi_outputs, after.midi_outputs);
+        std::fs::remove_file(directory.join("mappings/duet.json")).unwrap();
+        std::fs::remove_file(directory.join("mappings/missing.json")).unwrap();
+        std::fs::remove_dir(directory.join("mappings")).unwrap();
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn legacy_mapping_presets_keep_non_mapping_configuration() {
+        let directory = std::env::temp_dir().join(format!("computharp-config-legacy-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("touchpad.conf");
+        let mut app = test_app(sounding_touchpad(Arc::default()));
+        app.restore_settings(path.clone());
+        app.mapping_event(ConsoleEvent::MappingSave("legacy".into()));
+        let preset = directory.join("mappings/legacy.json");
+        let mut json: serde_json::Value = serde_json::from_slice(&std::fs::read(&preset).unwrap()).unwrap();
+        json["version"] = 1.into();
+        json.as_object_mut().unwrap().remove("configuration");
+        std::fs::write(&preset, serde_json::to_vec(&json).unwrap()).unwrap();
+        let instrument = app.instrument.as_mut().unwrap();
+        instrument.set_scale_selection(Some(computharp_core::music::AbsNotes::D),
+            computharp_core::music::ScaleCodes::Dorian);
+        instrument.primary_keyboard.octave = 2;
+        instrument.set_bow_mode(Mode::Pad);
+        app.mapping_event(ConsoleEvent::MappingLoad("legacy".into()));
+        let current = app.current_settings().unwrap();
+        assert_eq!(current.solo_mode, Mode::Pad);
+        assert_eq!(current.keyboard_octaves, [2, 0]);
+        assert_eq!(current.scale_root, Some(computharp_core::music::AbsNotes::D));
+        assert_eq!(current.scale_mode, computharp_core::music::ScaleCodes::Dorian);
+        std::fs::remove_file(preset).unwrap();
+        std::fs::remove_dir(directory.join("mappings")).unwrap();
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(directory).unwrap();
     }
 
     fn event(device: &str, key_code: u16, state: KeyPressState) -> RawKeyEvent {
@@ -1751,7 +1981,7 @@ mod tests {
 
         app.instrument.as_mut().unwrap().set_console_active(true);
         press(&mut app, digit(7));
-        assert_eq!(view(&app).breadcrumb, "computharp > mappings");
+        assert_eq!(view(&app).breadcrumb, "computharp > configurations/presets");
         assert_eq!(view(&app).entries[0].value.as_deref(), Some("(none saved)"));
         press(&mut app, digit(2));
         assert!(view(&app).message.is_some_and(|message| message.contains("No saved")));
@@ -2093,7 +2323,7 @@ mod tests {
     }
 
     #[test]
-    fn terminal_keyboard_preferences_persist_and_are_not_part_of_mapping_presets() {
+    fn terminal_keyboard_preferences_persist_in_configuration_presets() {
         use computharp_core::music::{AbsNotes, ScaleCodes};
         use computharp_core::view_model::KeyboardDisplay;
         let directory = std::env::temp_dir().join(format!("computharp-keyboard-display-{}", std::process::id()));
@@ -2152,14 +2382,14 @@ mod tests {
         reopened.instrument.as_mut().unwrap().set_keyboard_display(KeyboardDisplay::default());
         reopened.instrument.as_mut().unwrap().set_rules(-1, 7).unwrap();
         reopened.mapping_event(ConsoleEvent::MappingLoad("test".into()));
-        assert_eq!(reopened.instrument.as_ref().unwrap().keyboard_display(), KeyboardDisplay::default());
+        assert_eq!(reopened.instrument.as_ref().unwrap().keyboard_display(), display);
         assert_eq!(reopened.instrument.as_ref().unwrap().scale_selection(),
             (Some(AbsNotes::C), ScaleCodes::Dorian));
         assert_eq!(reopened.instrument.as_ref().unwrap().secondary_keyboard.raw_device_name.as_deref(),
             Some("keyboard2"));
-        assert_eq!(settings::load(&path).unwrap().unwrap().keyboard_display, KeyboardDisplay::default());
+        assert_eq!(settings::load(&path).unwrap().unwrap().keyboard_display, display);
         let saved = settings::load(&path).unwrap().unwrap();
-        assert_eq!((saved.h_rule, saved.v_rule), (-1, 7));
+        assert_eq!((saved.h_rule, saved.v_rule), (3, -1));
         std::fs::remove_file(directory.join("mappings/test.json")).unwrap();
         std::fs::remove_dir(directory.join("mappings")).unwrap();
         std::fs::remove_file(path).unwrap();

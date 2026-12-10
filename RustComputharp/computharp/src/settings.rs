@@ -14,6 +14,16 @@ pub(crate) const OUTPUT_KEYS: [&str; 6] = [
     "output_pfp_bow", "output_pfp_pad", "output_pfp_guitar",
     "output_touchpad_bow", "output_touchpad_pad", "output_touchpad_guitar",
 ];
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
+#[serde(tag = "kind", content = "name", rename_all = "snake_case")]
+pub enum MidiInputSetting {
+    #[default]
+    Keep,
+    Disconnected,
+    Virtual,
+    Port(String),
+}
 const INVERSION_KEYS: [&str; 4] = [
     "touchpad_invert_x", "touchpad_invert_y", "pmp_invert_x", "pmp_invert_y",
 ];
@@ -26,6 +36,7 @@ pub struct Settings {
     pub output_mappings: [OutputMapping; 6],
     pub axis_inversions: [AxisInversion; 2],
     pub guitar_voicing: GuitarVoicing,
+    pub x_output: bool,
     pub keyboard_display: KeyboardDisplay,
     pub scale_root: Option<AbsNotes>,
     pub scale_mode: ScaleCodes,
@@ -37,6 +48,29 @@ pub struct Settings {
     pub player_modes: [BowModeView; 2],
     pub player_channels: [u8; 2],
     pub numpads: [NumpadConfig; 2],
+    pub solo_mode: BowModeView,
+    pub keyboard_octaves: [i32; 2],
+    pub keyboard_transposes: [i32; 2],
+    pub midi_input: MidiInputSetting,
+    pub midi_outputs: Option<MidiOutputs>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MidiOutputs {
+    pub shared: Option<String>,
+    pub players: Option<[String; 2]>,
+}
+
+impl From<computharp_core::midi::MidiOutputSelections> for MidiOutputs {
+    fn from(value: computharp_core::midi::MidiOutputSelections) -> Self {
+        Self { shared: value.shared, players: value.players }
+    }
+}
+
+impl From<MidiOutputs> for computharp_core::midi::MidiOutputSelections {
+    fn from(value: MidiOutputs) -> Self {
+        Self { shared: value.shared, players: value.players }
+    }
 }
 
 impl Default for Settings {
@@ -48,6 +82,7 @@ impl Default for Settings {
             output_mappings: [OutputMapping::default(); 6],
             axis_inversions: [AxisInversion::default(); 2],
             guitar_voicing: GuitarVoicing::default(),
+            x_output: true,
             keyboard_display: KeyboardDisplay::default(),
             scale_root: None,
             scale_mode: ScaleCodes::Maj,
@@ -59,6 +94,11 @@ impl Default for Settings {
             player_modes: [BowModeView::Off; 2],
             player_channels: [1, 2],
             numpads: [NumpadConfig::default(); 2],
+            solo_mode: BowModeView::Off,
+            keyboard_octaves: [0; 2],
+            keyboard_transposes: [0; 2],
+            midi_input: MidiInputSetting::Keep,
+            midi_outputs: None,
         }
     }
 }
@@ -91,6 +131,7 @@ pub fn load(path: &Path) -> Result<Option<Settings>, String> {
         let mut axis_inversions = [AxisInversion::default(); 2];
         let mut inversion_seen = [false; 4];
         let mut guitar_voicing = None;
+        let mut x_output = None;
         let mut note_labels = None;
         let mut centered = None;
         let mut color_saturation = None;
@@ -109,6 +150,11 @@ pub fn load(path: &Path) -> Result<Option<Settings>, String> {
         let mut player_modes = [None; 2];
         let mut player_channels = [None; 2];
         let mut numpads = [None; 2];
+        let mut solo_mode = None;
+        let mut octaves = [None; 2];
+        let mut transposes = [None; 2];
+        let mut midi_input = None;
+        let mut midi_outputs = None;
         for line in text.lines().filter(|line| !line.trim().is_empty()) {
             let (key, value) = line.split_once('=').ok_or("Expected key=value")?;
             match key.trim() {
@@ -130,6 +176,9 @@ pub fn load(path: &Path) -> Result<Option<Settings>, String> {
                         "per_row" => GuitarVoicing::RowMonophony,
                         value => return Err(format!("Invalid guitar voicing: {value}")),
                     });
+                }
+                "x_output" if x_output.is_none() => {
+                    x_output = Some(value.trim().parse::<bool>().map_err(|_| "Invalid X output")?);
                 }
                 "keyboard_note_labels" if note_labels.is_none() => {
                     note_labels = Some(value.trim().parse::<bool>().map_err(|_| "Invalid keyboard note labels")?);
@@ -205,6 +254,23 @@ pub fn load(path: &Path) -> Result<Option<Settings>, String> {
                     if numpads[index].is_some() { return Err(format!("Duplicate setting: {key}")); }
                     numpads[index] = Some(value.trim().parse::<NumpadConfig>()?);
                 }
+                "solo_mode" if solo_mode.is_none() => {
+                    solo_mode = Some(BowModeView::from_key(value.trim()).ok_or("Invalid solo mode")?);
+                }
+                "midi_input" if midi_input.is_none() => {
+                    midi_input = Some(serde_json::from_str::<MidiInputSetting>(value.trim())
+                        .map_err(|error| format!("Invalid MIDI input: {error}"))?);
+                }
+                "midi_outputs" if midi_outputs.is_none() => {
+                    midi_outputs = Some(serde_json::from_str::<Option<MidiOutputs>>(value.trim())
+                        .map_err(|error| format!("Invalid MIDI outputs: {error}"))?);
+                }
+                "keyboard1_octave" | "keyboard2_octave" | "keyboard1_transpose" | "keyboard2_transpose" => {
+                    let index = usize::from(key.starts_with("keyboard2"));
+                    let values = if key.ends_with("octave") { &mut octaves } else { &mut transposes };
+                    if values[index].is_some() { return Err(format!("Duplicate setting: {key}")); }
+                    values[index] = Some(value.trim().parse::<i32>().map_err(|_| format!("Invalid {key}"))?);
+                }
                 key => {
                     if let Some(slot) = INVERSION_KEYS.iter().position(|name| *name == key) {
                         if inversion_seen[slot] { return Err(format!("Duplicate setting: {key}")); }
@@ -276,12 +342,13 @@ pub fn load(path: &Path) -> Result<Option<Settings>, String> {
         let numpads = numpads.map(|config| config.unwrap_or_default());
         let output_mappings = output_mappings.map(|mapping| mapping.unwrap_or_default());
         validate_numpad_configurations(numpads, output_mappings, multiplayer_enabled.unwrap_or(false))?;
-        Ok(Settings {
+        let result = Settings {
             touchpad: settings, expression_hz: hz,
             pfp_mappings: mappings.map(|mapping| mapping.unwrap_or_default()),
             output_mappings,
             axis_inversions,
             guitar_voicing: guitar_voicing.unwrap_or_default(),
+            x_output: x_output.unwrap_or(true),
             keyboard_display: KeyboardDisplay {
                 note_labels: note_labels.unwrap_or_default(),
                 centered: centered.unwrap_or_default(),
@@ -300,12 +367,19 @@ pub fn load(path: &Path) -> Result<Option<Settings>, String> {
             player_modes: player_modes.map(|mode| mode.unwrap_or(BowModeView::Off)),
             player_channels: channels,
             numpads,
-        })
+            solo_mode: solo_mode.unwrap_or(BowModeView::Off),
+            keyboard_octaves: octaves.map(|value| value.unwrap_or(0)),
+            keyboard_transposes: transposes.map(|value| value.unwrap_or(0)),
+            midi_input: midi_input.unwrap_or_default(),
+            midi_outputs: midi_outputs.unwrap_or(None),
+        };
+        validate(&result)?;
+        Ok(result)
     };
     parse().map(Some).map_err(|error| format!("Invalid settings in {}: {error}", path.display()))
 }
 
-pub fn save(path: &Path, settings: Settings) -> Result<(), String> {
+pub(crate) fn validate(settings: &Settings) -> Result<(), String> {
     settings.touchpad.validate()?;
     validate_rate(settings.expression_hz)?;
     validate_rules(settings.h_rule, settings.v_rule)?;
@@ -341,6 +415,28 @@ pub fn save(path: &Path, settings: Settings) -> Result<(), String> {
     {
         mapping.validate_for_source(source)?;
     }
+    for (octave, transpose) in settings.keyboard_octaves.into_iter().zip(settings.keyboard_transposes) {
+        if !(-1_000_000..=1_000_000).contains(&octave) || !(-1_000_000..=1_000_000).contains(&transpose) {
+            return Err("Keyboard octave or transpose is out of range".into());
+        }
+        if matches!(&settings.midi_input, MidiInputSetting::Port(name) if name.trim().is_empty()) {
+            return Err("MIDI input port name cannot be empty".into());
+        }
+        if let Some(outputs) = &settings.midi_outputs {
+            if outputs.shared.as_ref().is_some_and(|name| name.trim().is_empty())
+                || outputs.players.as_ref().is_some_and(|players| {
+                    players.iter().any(|name| name.trim().is_empty()) || players[0] == players[1]
+                })
+            {
+                return Err("Invalid MIDI output names".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn save(path: &Path, settings: Settings) -> Result<(), String> {
+    validate(&settings)?;
     let parent = path.parent().ok_or("Settings path has no parent directory")?;
     let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
     let write = || -> io::Result<()> {
@@ -364,6 +460,7 @@ pub fn save(path: &Path, settings: Settings) -> Result<(), String> {
                 GuitarVoicing::FullPolyphony => "polyphonic",
                 GuitarVoicing::RowMonophony => "per_row",
             })?;
+            writeln!(file, "x_output={}", settings.x_output)?;
             writeln!(file, "keyboard_note_labels={}\nkeyboard_centered={}\nkeyboard_color_saturation={}\nkeyboard_profile={}\nkeyboard_legends={}",
                 settings.keyboard_display.note_labels, settings.keyboard_display.centered,
                 settings.keyboard_display.color_saturation, settings.keyboard_display.profile.key(),
@@ -380,6 +477,13 @@ pub fn save(path: &Path, settings: Settings) -> Result<(), String> {
                 settings.multiplayer_enabled, settings.player_modes[0].key(), settings.player_modes[1].key(),
                 settings.player_channels[0], settings.player_channels[1])?;
             writeln!(file, "numpad1={}\nnumpad2={}", settings.numpads[0], settings.numpads[1])?;
+            writeln!(file, "solo_mode={}\nkeyboard1_octave={}\nkeyboard2_octave={}\nkeyboard1_transpose={}\nkeyboard2_transpose={}",
+                settings.solo_mode.key(), settings.keyboard_octaves[0], settings.keyboard_octaves[1],
+                settings.keyboard_transposes[0], settings.keyboard_transposes[1])?;
+            writeln!(file, "midi_input={}", serde_json::to_string(&settings.midi_input)
+                .map_err(io::Error::other)?)?;
+            writeln!(file, "midi_outputs={}", serde_json::to_string(&settings.midi_outputs)
+                .map_err(io::Error::other)?)?;
             file.sync_all()?;
             drop(file);
             std::fs::rename(&temporary, path)
@@ -415,6 +519,7 @@ mod tests {
             multiplayer_enabled: true,
             player_modes: [BowModeView::Pad, BowModeView::Guitar],
             player_channels: [3, 5],
+            midi_input: MidiInputSetting::Port("PMP = port".into()),
             guitar_voicing: GuitarVoicing::FullPolyphony,
             keyboard_display: KeyboardDisplay {
                 note_labels: true,
@@ -464,6 +569,7 @@ mod tests {
         assert_eq!(loaded.keyboard_display, settings.keyboard_display);
         assert_eq!(loaded.output_mappings, settings.output_mappings);
         assert_eq!(loaded.axis_inversions, settings.axis_inversions);
+        assert_eq!(loaded.midi_input, settings.midi_input);
         assert_eq!(loaded.numpads, settings.numpads);
         assert_eq!((loaded.multiplayer_enabled, loaded.player_modes, loaded.player_channels),
             (true, settings.player_modes, settings.player_channels));

@@ -19,14 +19,14 @@ MIDI controller. A keyboard-driven terminal keeps settings out of the way.
   independent MIDI output bindings and white XY geometry.
 - 24 musical scales/modes, independent root selection and interval presets.
 - Per-play-mode MIDI output mapping to CC, channel pressure or pitch bend.
-- Saved MIDI mapping presets with import/export, duplication and renaming.
+- Saved configuration presets with import/export, duplication and renaming.
 - Separate per-keyboard numpad mappings for momentary or toggle MIDI notes
   and CCs, with scale selection retained as the default.
 - Physical keyboard profiles and national legends, optional note names,
   adjustable color intensity and a neutral gray/black scheme.
 - Live levels, XY plots, contextual menu previews and the last note pressed.
 - Autosaved display preferences, keyboard assignments, scale and H/V rules;
-  a confirmed general reset keeps saved mapping presets.
+  a confirmed general reset keeps saved configuration presets.
 
 ## Getting started
 
@@ -97,9 +97,11 @@ hexagonal button geometry. Guitar/Bass uses regular fourths.
 
 Linux settings: `$XDG_CONFIG_HOME/computharp/touchpad.conf`, or
 `~/.config/computharp/touchpad.conf`. Windows: `%APPDATA%\computharp\touchpad.conf`.
-Named MIDI mappings live in the adjacent `mappings` directory.
-Display, physical assignments, scale and musical interval presets are not part
-of MIDI mapping JSON files.
+Named configurations live in the adjacent `mappings` directory. They include
+play modes, multiplayer channels, mappings, MIDI device selections, keyboard
+assignments and display, scale, intervals, octave and transpose. External
+patchbay wiring is not stored. Devices must be available when restoring a
+preset. Older mapping-only presets remain compatible.
 
 In **MIDI out > Controller mapping**, select Touchpad or PMP to edit its bank.
 In **Surface**, the same controller choice selects independent **Invert X/Y**
@@ -110,7 +112,7 @@ In **Keyboard > Multiplayer**, enable the two-player routing and choose
 different output channels and a mode for each player. In **Keyboard > Numpad
 MIDI**, select KB1 or KB2, switch Scale/MIDI, and configure each digit's
 action, number, velocity or CC values, and momentary/toggle behavior. Numpad
-settings are saved in mapping presets; multiplayer channels and modes are not.
+settings, multiplayer channels and modes are saved in configuration presets.
 Conflicting CC assignments on a shared channel are rejected.
 
 On Linux, multiplayer creates two virtual outputs for KB1 and KB2; connect

@@ -91,7 +91,7 @@ above Down. Left/Down are in the main block and Right is beside numpad zero.
 Its Fn key is visual only.
 These settings describe the displayed keyboard; they do not change the
 operating system's keyboard layout or the instrument's note mapping. Display
-preferences are saved separately from mapping presets. Note names follow each
+preferences are included in configuration presets. Note names follow each
 keyboard's note layout, octave, transpose and octave pedal, but show only the
 note name (for example `C` or `D#`), without the octave number. If both assigned
 keyboards have different note names, KB1 is the upper note and KB2 the lower; `-` means no playable
@@ -100,9 +100,9 @@ note. Function-key legends remain unchanged.
 The terminal uses numpad **1-9** to select and immediately open/apply an entry, arrow keys to navigate or
 edit, numpad **+/-** for larger steps, **Enter** to confirm, numpad **0** or
 **Backspace** to go back, and **Esc** to return to play. **9 General reset**
-restores active settings after a confirmation; it keeps saved mapping presets.
+restores active settings after a confirmation; it keeps saved presets.
 Keyboard assignments and the current musical scale/root are restored on the
-next launch. They are stored in the application settings, not in mapping presets.
+next launch and are included in configuration presets.
 
 While playing, **Enter + note key** and the default numpad note selectors change only
 the scale root, preserving the chosen scale type even when the same root is
@@ -156,9 +156,8 @@ mode CC120-127. In MIDI mode unmapped digits do nothing; numpad +/- still
 change scale type and * is always global PANIC. The terminal retains its
 normal navigation regardless of these assignments.
 
-Mappings and Scale/MIDI choices are autosaved and included in MIDI mapping
-presets. Multiplayer modes and channels are personal settings, not part of a
-preset. Safety resets release active numpad controls; held keys must be released
+Mappings, Scale/MIDI choices, multiplayer modes and channels are autosaved
+and included in configuration presets. Safety resets release active numpad controls; held keys must be released
 before they can trigger again.
 
 ## Drone
@@ -197,7 +196,7 @@ column in the next row upwards (Z, A, Q, numbers, F keys). Both keyboards use
 **H rule** supports -7 to 7 and **V rule** -12 to 12, excluding zero.
 Left/Right skip zero. A combination outside the named presets displays
 **Customized**; returning to a known combination restores its name.
-H/V are saved across restarts and are not changed by loading MIDI mapping presets.
+H/V are saved across restarts and included in configuration presets.
 
 These are **interval adaptations**, not replicas of the original button geometry.
 Real [chromatic button accordions](https://en.wikipedia.org/wiki/Chromatic_button_accordion)
@@ -559,15 +558,16 @@ The MUSIC screen also shows the last note key pressed, including its octave
 and the originating keyboard's transpose/octave and octave pedal. It remains
 visible after release; scale selectors and menu keys do not replace it.
 
-## Mapping presets
+## Configuration presets
 
-The terminal's **Mappings** menu (**Esc**, then numpad **7**) saves the
-whole control setup under a name and loads it back: surface response, guard rate,
-axis inversions, the three PMP input mappings and the six output mappings. Presets
+The terminal's **Configurations/Presets** menu (**Esc**, then numpad **7**) saves
+the current configuration: solo and multiplayer modes and channels, surface
+response, sound controls, mappings, MIDI input and output selections, numpad settings, scale and H/V, keyboard
+display and assignments, octave and transpose. Presets
 are plain JSON files in `computharp/mappings/` inside your configuration folder
 (`~/.config` on Linux, `%APPDATA%` on Windows), so you can copy or share them.
 
-- **Mapping** (Left/Right) picks a saved preset; **Load** applies it.
+- **Configuration/Preset** (Left/Right) picks a saved preset; **Load** applies it.
 - **Save as...** asks for a name (letters, digits, space, `-`, `_`; up to 40
   characters) and replaces a preset of the same name.
 - **Duplicate...** and **Rename...** ask for a new name and refuse existing ones.
@@ -583,3 +583,11 @@ are plain JSON files in `computharp/mappings/` inside your configuration folder
 
 Loading a preset also becomes the working setup that is restored at the next
 launch. Invalid or hand-edited files are rejected with a message naming the file.
+Older version 1 mapping-only files remain supported and preserve settings they
+do not contain. A saved keyboard assignment identifies a specific device and
+may need reassignment on another computer. Saved MIDI ports must be available
+when loading; Windows multiplayer presets include both destinations.
+Linux multiplayer uses fixed virtual sources: external ALSA/PipeWire patchbay
+connections are not stored and may need reconnecting. Loading stops active
+notes before changing routing. If restoration fails, the previous configuration
+is restored where possible and any rollback failure is reported.

@@ -16,7 +16,7 @@ pub mod numpad;
 use color::RgbaColor;
 use keyboard::{Keyboard, KeyboardId, KeyPressState, KKeyType};
 use layout::{LayoutPreset, validate_rules};
-use midi::{MidiPort, OutputMapping};
+use midi::{MidiOutputSelections, MidiPort, OutputMapping};
 use music::{AbsNotes, MidiNotes, Scale, ScaleCodes};
 use view_model::{BowModeView, ControlSource, KeyboardDisplay, KeyboardView, KeyView, ScaleView, ViewModel};
 
@@ -57,6 +57,44 @@ pub struct Instrument {
 }
 
 impl Instrument {
+    /// Captures internal MIDI destinations, including inactive retained destinations.
+    pub fn midi_output_selections(&self) -> Result<MidiOutputSelections, String> {
+        self.midi_port.output_selections()
+    }
+
+    /// Silences the old routes before atomically restoring the named destinations.
+    pub fn restore_midi_output_selections(&mut self, selections: &MidiOutputSelections) -> Result<(), String> {
+        if self.midi_output_selections()? == *selections { return Ok(()); }
+        let source = self.selected_surface();
+        self.midi_panic();
+        let result = self.midi_port.restore_output_selections(selections);
+        if result.is_ok() {
+            if self.multiplayer.enabled {
+                for player_source in ControlSource::ALL {
+                    self.select_surface(player_source);
+                    self.midi_port.restore_keyboard_controls();
+                    if self.mode_for_source(player_source) != BowModeView::Off {
+                        self.midi_port.reset_expression();
+                        self.midi_port.reset_modulation();
+                        self.midi_port.reset_multitouch_distance();
+                        self.midi_port.reset_multitouch_area();
+                    }
+                }
+            } else {
+                self.select_surface(source);
+                self.midi_port.restore_keyboard_controls();
+                if self.bow_mode != BowModeView::Off {
+                    self.midi_port.reset_expression();
+                    self.midi_port.reset_modulation();
+                    self.midi_port.reset_multitouch_distance();
+                    self.midi_port.reset_multitouch_area();
+                }
+            }
+        }
+        self.select_surface(source);
+        result
+    }
+
     pub fn new(midi_port: Box<dyn MidiPort>) -> Self {
         let mut primary = Keyboard::new();
         let mut secondary = Keyboard::new();

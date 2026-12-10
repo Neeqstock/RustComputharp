@@ -1,7 +1,7 @@
 //! MIDI input and output adapters using midir for Computharp.
 //! Implements the MidiPort trait for sending MIDI note on/off, pressure, modulation, etc.
 
-use computharp_core::midi::MidiPort;
+use computharp_core::midi::{MidiOutputSelections, MidiPort};
 use computharp_core::view_model::ControlSource;
 use midir::{MidiOutput, MidiOutputConnection, MidiOutputPort};
 #[cfg(target_os = "linux")]
@@ -16,6 +16,37 @@ use std::time::Instant;
 mod alsa_input;
 #[cfg(target_os = "linux")]
 pub use alsa_input::AlsaInput as MidirInput;
+
+#[cfg(target_os = "linux")]
+const SHARED_VIRTUAL_NAME: &str = "Computharp: MIDI output";
+
+#[cfg(target_os = "linux")]
+fn ensure_shared_virtual<T>(
+    connection: &mut Option<T>,
+    current_name: &mut Option<String>,
+    create: impl FnOnce() -> Result<T, String>,
+) -> Result<(), String> {
+    if current_name.as_deref() == Some(SHARED_VIRTUAL_NAME) && connection.is_some() {
+        return Ok(());
+    }
+    let replacement = create()?;
+    *connection = Some(replacement);
+    *current_name = Some(SHARED_VIRTUAL_NAME.into());
+    Ok(())
+}
+
+#[cfg(any(test, not(target_os = "linux")))]
+fn validate_player_selections(enabled: bool, players: &Option<[String; 2]>) -> Result<(), String> {
+    if enabled && players.is_none() {
+        return Err("Cannot remove active multiplayer MIDI destinations; disable multiplayer before restoring this snapshot".into());
+    }
+    if let Some(players) = players {
+        if players[0] == players[1] {
+            return Err("Multiplayer MIDI destinations must be different".into());
+        }
+    }
+    Ok(())
+}
 
 pub struct MidiInputEvent {
     message: [u8; 3],
@@ -177,11 +208,14 @@ impl MidirPort {
 
     #[cfg(target_os = "linux")]
     pub fn connect_virtual_fallback(&mut self) -> Result<(), String> {
+        ensure_shared_virtual(&mut self.connection, &mut self.current_port_name, Self::create_virtual_fallback)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn create_virtual_fallback() -> Result<MidiOutputConnection, String> {
         let output = MidiOutput::new("Computharp").map_err(|error| error.to_string())?;
-        let connection = output.create_virtual("MIDI output").map_err(|error| error.to_string())?;
-        self.connection = Some(connection);
-        self.current_port_name = Some("Computharp: MIDI output".into());
-        Ok(())
+        output.create_virtual("MIDI output")
+            .map_err(|error| format!("Could not create shared virtual MIDI output: {error}"))
     }
 
     #[cfg(target_os = "linux")]
@@ -293,6 +327,94 @@ impl MidiPort for MidirPort {
         else { self.current_port_name.clone() }
     }
 
+    fn output_selections(&self) -> Result<MidiOutputSelections, String> {
+        #[cfg(target_os = "linux")]
+        let players = None;
+        #[cfg(not(target_os = "linux"))]
+        let players = match (&self.player_names[0], &self.player_names[1]) {
+            (Some(first), Some(second)) => Some([first.clone(), second.clone()]),
+            (None, None) => None,
+            _ => return Err("Incomplete multiplayer MIDI destinations".into()),
+        };
+        Ok(MidiOutputSelections { shared: self.current_port_name.clone(), players })
+    }
+
+    fn restore_output_selections(&mut self, selections: &MidiOutputSelections) -> Result<(), String> {
+        #[cfg(target_os = "linux")]
+        if selections.players.is_some() {
+            return Err("Linux multiplayer outputs are fixed virtual sources; use a MIDI patchbay".into());
+        }
+        #[cfg(target_os = "linux")]
+        if selections.shared.as_deref() == Some(SHARED_VIRTUAL_NAME) {
+            return self.connect_virtual_fallback();
+        }
+        #[cfg(not(target_os = "linux"))]
+        validate_player_selections(self.multiplayer_output_enabled, &selections.players)?;
+
+        let shared_changed = self.current_port_name != selections.shared;
+        #[cfg(not(target_os = "linux"))]
+        let swap = selections.players.as_ref().is_some_and(|players| {
+            self.player_connections.is_some()
+                && self.player_names[0].as_ref() == Some(&players[1])
+                && self.player_names[1].as_ref() == Some(&players[0])
+        });
+        #[cfg(not(target_os = "linux"))]
+        let player_changed = selections.players.as_ref().map(|players| [
+            !swap && self.player_names[0].as_ref() != Some(&players[0]),
+            !swap && self.player_names[1].as_ref() != Some(&players[1]),
+        ]).unwrap_or([false; 2]);
+
+        // Resolve against one fresh enumeration, and keep old connections until every
+        // replacement has connected successfully.
+        let ports = Self::enumerate_ports().map_err(|error| error.to_string())?;
+        let connect = |name: &str| -> Result<MidiOutputConnection, String> {
+            let mut matches = ports.iter().filter(|(_, port_name)| port_name == name);
+            let (port, _) = matches.next().ok_or_else(|| format!("MIDI output '{name}' was not found"))?;
+            if matches.next().is_some() {
+                return Err(format!("MIDI output name '{name}' is ambiguous"));
+            }
+            MidiOutput::new("Computharp").map_err(|error| error.to_string())?
+                .connect(port, "Computharp").map_err(|error| format!("Could not connect MIDI output '{name}': {error}"))
+        };
+        let shared = if shared_changed {
+            selections.shared.as_deref().map(&connect).transpose()?
+        } else { None };
+        #[cfg(not(target_os = "linux"))]
+        let mut replacements = [None, None];
+        #[cfg(not(target_os = "linux"))]
+        if let Some(players) = &selections.players {
+            for index in 0..2 {
+                if player_changed[index] { replacements[index] = Some(connect(&players[index])?); }
+            }
+        }
+
+        if shared_changed {
+            self.connection = shared;
+            self.current_port_name = selections.shared.clone();
+        }
+        #[cfg(not(target_os = "linux"))]
+        if let Some(names) = &selections.players {
+            if swap {
+                self.player_connections.as_mut().expect("swap requires connections").swap(0, 1);
+            } else if let Some(players) = &mut self.player_connections {
+                for index in 0..2 {
+                    if let Some(connection) = replacements[index].take() { players[index] = connection; }
+                }
+            } else {
+                self.player_connections = Some([
+                    replacements[0].take().expect("first player was connected"),
+                    replacements[1].take().expect("second player was connected"),
+                ]);
+            }
+            self.player_names = [Some(names[0].clone()), Some(names[1].clone())];
+        } else {
+            self.player_connections = None;
+            self.player_names = [None, None];
+        }
+        self.ports = ports;
+        Ok(())
+    }
+
     fn set_output_device(&mut self, index: usize) -> bool {
         if index >= self.ports.len() {
             eprintln!("MIDI output index {index} is out of range");
@@ -375,11 +497,59 @@ impl Drop for MidirPort {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+    use std::cell::Cell;
     use computharp_core::{Instrument, keyboard::KeyPressState, view_model::BowModeView};
     use midir::os::unix::{VirtualInput, VirtualOutput};
     use midir::MidiInput;
+    use std::rc::Rc;
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn shared_virtual_restore_creates_atomically_and_keeps_existing_connection() {
+        struct Connection {
+            id: u8,
+            drops: Rc<Cell<usize>>,
+        }
+        impl Drop for Connection {
+            fn drop(&mut self) { self.drops.set(self.drops.get() + 1); }
+        }
+
+        let drops = Rc::new(Cell::new(0));
+        let mut connection = Some(Connection { id: 1, drops: drops.clone() });
+        let mut name = Some("physical".to_string());
+        let failed = ensure_shared_virtual(&mut connection, &mut name, || {
+            assert_eq!(drops.get(), 0);
+            Err("virtual output unavailable".into())
+        });
+        assert_eq!(failed.unwrap_err(), "virtual output unavailable");
+        assert_eq!(connection.as_ref().unwrap().id, 1);
+        assert_eq!(name.as_deref(), Some("physical"));
+        assert_eq!(drops.get(), 0);
+
+        ensure_shared_virtual(&mut connection, &mut name, || {
+            assert_eq!(drops.get(), 0);
+            Ok(Connection { id: 2, drops: drops.clone() })
+        }).unwrap();
+        assert_eq!(connection.as_ref().unwrap().id, 2);
+        assert_eq!(name.as_deref(), Some(SHARED_VIRTUAL_NAME));
+        assert_eq!(drops.get(), 1);
+
+        ensure_shared_virtual(&mut connection, &mut name, || -> Result<Connection, String> {
+            panic!("an active virtual source must not be recreated");
+        }).unwrap();
+        assert_eq!(connection.as_ref().unwrap().id, 2);
+        assert_eq!(drops.get(), 1);
+    }
+
+    #[test]
+    fn selectable_player_snapshot_cannot_clear_active_routes() {
+        let error = validate_player_selections(true, &None).unwrap_err();
+        assert!(error.contains("disable multiplayer"));
+        assert!(validate_player_selections(false, &None).is_ok());
+        assert!(validate_player_selections(true, &Some(["one".into(), "two".into()])).is_ok());
+        assert!(validate_player_selections(true, &Some(["one".into(), "one".into()])).is_err());
+    }
 
     #[test]
     #[ignore = "requires an ALSA sequencer"]

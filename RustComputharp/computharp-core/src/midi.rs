@@ -1,3 +1,13 @@
+/// Internal output selections, independent of the currently active control source.
+/// `shared` is absent when disconnected. `players` is absent when player
+/// destinations are fixed or not yet configured; restoring it removes retained
+/// selectable player connections and is rejected while those routes are active.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MidiOutputSelections {
+    pub shared: Option<String>,
+    pub players: Option<[String; 2]>,
+}
+
 /// Trait for MIDI output ports.
 /// Converted from NITHdmis.Modules.MIDI.IMidiModule.
 pub trait MidiPort: Send + 'static {
@@ -56,6 +66,15 @@ pub trait MidiPort: Send + 'static {
     fn get_current_device_name(&self) -> Option<String>;
     fn get_device_name_for_source(&self, _source: crate::view_model::ControlSource) -> Option<String> {
         self.get_current_device_name()
+    }
+    /// Returns the retained shared and selectable player destinations.
+    fn output_selections(&self) -> Result<MidiOutputSelections, String> {
+        Err("This MIDI backend does not support output snapshots".into())
+    }
+    /// Atomically replaces selections; an error must leave all connections unchanged.
+    /// Backends must not change the active control source.
+    fn restore_output_selections(&mut self, _selections: &MidiOutputSelections) -> Result<(), String> {
+        Err("This MIDI backend does not support restoring output snapshots".into())
     }
     fn set_output_device(&mut self, index: usize) -> bool;
 }

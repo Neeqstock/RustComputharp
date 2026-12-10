@@ -1,17 +1,17 @@
 //! Named mapping presets: the whole control setup stored as one JSON file each.
 
-use crate::settings::{Settings, MAPPING_KEYS, OUTPUT_KEYS};
+use crate::settings::{self, Settings, MAPPING_KEYS, OUTPUT_KEYS};
 use computharp_core::midi::OutputMapping;
-use computharp_core::output_guard::validate_rate;
 use computharp_core::pfp::{AxisInversion, PfpConfig, TouchpadSettings};
-use computharp_core::view_model::GuitarVoicing;
+use computharp_core::view_model::{BowModeView, GuitarVoicing, KeyboardDisplay, KeyboardLegends, KeyboardProfile, KeyColorScheme};
+use computharp_core::music::{AbsNotes, ScaleCodes};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 const FORMAT: &str = "computharp-mapping";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const MAX_NAME_CHARS: usize = 40;
 
 #[derive(Serialize, Deserialize)]
@@ -34,6 +34,32 @@ struct MappingFile {
     pmp_invert_y: bool,
     #[serde(default)]
     numpads: Option<[String; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    configuration: Option<Configuration>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Configuration {
+    solo_mode: String,
+    x_output: bool,
+    midi_input: settings::MidiInputSetting,
+    midi_outputs: Option<settings::MidiOutputs>,
+    keyboard_octaves: [i32; 2],
+    keyboard_transposes: [i32; 2],
+    keyboard_devices: [Option<String>; 2],
+    note_labels: bool,
+    centered: bool,
+    color_saturation: u8,
+    color_scheme: String,
+    keyboard_profile: String,
+    keyboard_legends: String,
+    scale_root: Option<u8>,
+    scale_mode: String,
+    h_rule: i32,
+    v_rule: i32,
+    multiplayer_enabled: bool,
+    player_modes: [String; 2],
+    player_channels: [u8; 2],
 }
 
 #[derive(Serialize, Deserialize)]
@@ -103,7 +129,7 @@ pub fn list(directory: &Path) -> Result<Vec<String>, String> {
 
 pub fn save(directory: &Path, name: &str, settings: &Settings) -> Result<(), String> {
     let name = validate_name(name)?;
-    let text = encode(&name, settings)?;
+    let text = encode(&name, settings, true)?;
     let target = file(directory, &name)?;
     let temporary = target.with_extension(format!("json.{}.tmp", std::process::id()));
     let write = || -> io::Result<()> {
@@ -124,11 +150,13 @@ pub fn save(directory: &Path, name: &str, settings: &Settings) -> Result<(), Str
     write().map_err(|error| format!("Could not save {}: {error}", target.display()))
 }
 
-fn encode(name: &str, settings: &Settings) -> Result<String, String> {
-    validate(settings)?;
+fn encode(name: &str, settings: &Settings, complete: bool) -> Result<String, String> {
+    let mut checked = settings.clone();
+    if !complete { checked.multiplayer_enabled = true; }
+    settings::validate(&checked)?;
     let contents = MappingFile {
         format: FORMAT.into(),
-        version: VERSION,
+        version: if complete { VERSION } else { 1 },
         name: name.to_string(),
         surface: Surface {
             sensitivity: settings.touchpad.sensitivity,
@@ -155,26 +183,43 @@ fn encode(name: &str, settings: &Settings) -> Result<String, String> {
         pmp_invert_x: settings.axis_inversions[1].invert_x,
         pmp_invert_y: settings.axis_inversions[1].invert_y,
         numpads: Some(settings.numpads.map(|config| config.to_string())),
+        configuration: complete.then(|| Configuration {
+            solo_mode: settings.solo_mode.key().into(),
+            x_output: settings.x_output,
+            midi_input: settings.midi_input.clone(),
+            midi_outputs: settings.midi_outputs.clone(),
+            keyboard_octaves: settings.keyboard_octaves,
+            keyboard_transposes: settings.keyboard_transposes,
+            keyboard_devices: [settings.primary_keyboard_device.clone(), settings.secondary_keyboard_device.clone()],
+            note_labels: settings.keyboard_display.note_labels,
+            centered: settings.keyboard_display.centered,
+            color_saturation: settings.keyboard_display.color_saturation,
+            color_scheme: settings.keyboard_display.color_scheme.key().into(),
+            keyboard_profile: settings.keyboard_display.profile.key().into(),
+            keyboard_legends: settings.keyboard_display.legends.key().into(),
+            scale_root: settings.scale_root.map(|root| root as u8),
+            scale_mode: settings.scale_mode.key().into(),
+            h_rule: settings.h_rule,
+            v_rule: settings.v_rule,
+            multiplayer_enabled: settings.multiplayer_enabled,
+            player_modes: settings.player_modes.map(|mode| mode.key().into()),
+            player_channels: settings.player_channels,
+        }),
     };
     serde_json::to_string_pretty(&contents).map_err(|error| error.to_string())
 }
 
-fn validate(settings: &Settings) -> Result<(), String> {
-    settings.touchpad.validate()?;
-    validate_rate(settings.expression_hz)?;
-    settings.pfp_mappings.iter().try_for_each(|config| config.validate())?;
-    computharp_core::numpad::validate_numpad_configurations(settings.numpads, settings.output_mappings, settings.multiplayer_enabled)?;
-    settings.output_mappings.iter()
-        .zip(computharp_core::view_model::BowModeView::MAPPING_SLOTS)
-        .try_for_each(|(mapping, (_, source))| mapping.validate_for_source(source))
-}
-
+#[cfg(test)]
 pub fn load(directory: &Path, name: &str) -> Result<Settings, String> {
     let path = file(directory, name)?;
-    read_mapping(&path).map(|(_, settings)| settings)
+    read_mapping(&path).map(|(_, settings, _)| settings)
 }
 
-fn read_mapping(path: &Path) -> Result<(String, Settings), String> {
+pub fn load_for_apply(directory: &Path, name: &str) -> Result<(Settings, bool), String> {
+    read_mapping(&file(directory, name)?).map(|(_, settings, complete)| (settings, complete))
+}
+
+fn read_mapping(path: &Path) -> Result<(String, Settings, bool), String> {
     let text = std::fs::read_to_string(&path)
         .map_err(|error| format!("Could not read {}: {error}", path.display()))?;
     let invalid = |error: String| format!("Invalid mapping {}: {error}", path.display());
@@ -182,8 +227,12 @@ fn read_mapping(path: &Path) -> Result<(String, Settings), String> {
     if contents.format != FORMAT {
         return Err(invalid(format!("not a {FORMAT} file")));
     }
-    if contents.version != VERSION {
+    if contents.version != 1 && contents.version != VERSION {
         return Err(invalid(format!("unsupported version {}", contents.version)));
+    }
+    let complete = contents.version == VERSION;
+    if complete != contents.configuration.is_some() {
+        return Err(invalid("configuration does not match the file version".into()));
     }
     let name = validate_name(&contents.name).map_err(&invalid)?;
     let take_input = |key: &str| contents.inputs.get(key).map(|input| PfpConfig {
@@ -216,7 +265,6 @@ fn read_mapping(path: &Path) -> Result<(String, Settings), String> {
             Some(values) => [values[0].parse().map_err(&invalid)?, values[1].parse().map_err(&invalid)?],
             None => Default::default(),
         },
-        multiplayer_enabled: true,
         axis_inversions: [
             AxisInversion { invert_x: contents.touchpad_invert_x, invert_y: contents.touchpad_invert_y },
             AxisInversion { invert_x: contents.pmp_invert_x, invert_y: contents.pmp_invert_y },
@@ -229,9 +277,40 @@ fn read_mapping(path: &Path) -> Result<(String, Settings), String> {
         },
         ..Settings::default()
     };
-    validate(&settings).map_err(invalid)?;
-    settings.multiplayer_enabled = false;
-    Ok((name, settings))
+    if let Some(config) = contents.configuration {
+        settings.solo_mode = BowModeView::from_key(&config.solo_mode).ok_or_else(|| invalid("invalid solo mode".into()))?;
+        settings.x_output = config.x_output;
+        settings.midi_input = config.midi_input;
+        settings.midi_outputs = config.midi_outputs;
+        settings.keyboard_octaves = config.keyboard_octaves;
+        settings.keyboard_transposes = config.keyboard_transposes;
+        [settings.primary_keyboard_device, settings.secondary_keyboard_device] = config.keyboard_devices;
+        settings.keyboard_display = KeyboardDisplay {
+            note_labels: config.note_labels,
+            centered: config.centered,
+            color_saturation: config.color_saturation,
+            color_scheme: KeyColorScheme::from_key(&config.color_scheme).ok_or_else(|| invalid("invalid color scheme".into()))?,
+            profile: KeyboardProfile::from_key(&config.keyboard_profile).ok_or_else(|| invalid("invalid keyboard profile".into()))?,
+            legends: KeyboardLegends::from_key(&config.keyboard_legends).ok_or_else(|| invalid("invalid keyboard legends".into()))?,
+        };
+        settings.scale_root = match config.scale_root {
+            Some(root) if root < AbsNotes::COUNT as u8 => Some(AbsNotes::from_index(root)),
+            Some(_) => return Err(invalid("invalid scale root".into())),
+            None => None,
+        };
+        settings.scale_mode = ScaleCodes::from_key(&config.scale_mode).ok_or_else(|| invalid("invalid scale mode".into()))?;
+        settings.h_rule = config.h_rule;
+        settings.v_rule = config.v_rule;
+        settings.multiplayer_enabled = config.multiplayer_enabled;
+        for (index, mode) in config.player_modes.iter().enumerate() {
+            settings.player_modes[index] = BowModeView::from_key(mode).ok_or_else(|| invalid("invalid player mode".into()))?;
+        }
+        settings.player_channels = config.player_channels;
+    }
+    let mut checked = settings.clone();
+    if !complete { checked.multiplayer_enabled = true; }
+    settings::validate(&checked).map_err(invalid)?;
+    Ok((name, settings, complete))
 }
 
 fn write_new(path: &Path, contents: &[u8], create_parent: bool) -> Result<(), String> {
@@ -273,9 +352,9 @@ fn write_new(path: &Path, contents: &[u8], create_parent: bool) -> Result<(), St
 
 /// Imports and validates a mapping file, refusing to replace an existing preset.
 pub fn import_file(directory: &Path, source: &Path) -> Result<String, String> {
-    let (name, settings) = read_mapping(source)?;
+    let (name, settings, complete) = read_mapping(source)?;
     let target = file(directory, &name)?;
-    let contents = encode(&name, &settings).map_err(|error| format!("Invalid mapping {}: {error}", source.display()))?;
+    let contents = encode(&name, &settings, complete).map_err(|error| format!("Invalid mapping {}: {error}", source.display()))?;
     write_new(&target, contents.as_bytes(), true)?;
     Ok(name)
 }
@@ -283,8 +362,8 @@ pub fn import_file(directory: &Path, source: &Path) -> Result<String, String> {
 /// Exports a saved preset without overwriting an existing file.
 pub fn export_file(directory: &Path, name: &str, target: &Path) -> Result<(), String> {
     let name = validate_name(name)?;
-    let settings = load(directory, &name)?;
-    let contents = encode(&name, &settings)?;
+    let (_, settings, complete) = read_mapping(&file(directory, &name)?)?;
+    let contents = encode(&name, &settings, complete)?;
     write_new(target, contents.as_bytes(), false)
 }
 
@@ -302,9 +381,10 @@ pub fn rename(directory: &Path, from: &str, to: &str) -> Result<String, String> 
         return Err(format!("A mapping named '{}' already exists", validate_name(to)?));
     }
     // Rewrite through load/save so the name stored inside the file follows the file name.
-    let settings = load(directory, from)?;
+    let (_, settings, complete) = read_mapping(&source)?;
     let name = validate_name(to)?;
-    save(directory, &name, &settings)?;
+    let contents = encode(&name, &settings, complete)?;
+    write_new(&target, contents.as_bytes(), true)?;
     delete(directory, from)?;
     Ok(name)
 }
@@ -314,9 +394,10 @@ pub fn duplicate(directory: &Path, from: &str, to: &str) -> Result<String, Strin
     if target.exists() {
         return Err(format!("A mapping named '{}' already exists", validate_name(to)?));
     }
-    let settings = load(directory, from)?;
+    let (_, settings, complete) = read_mapping(&file(directory, from)?)?;
     let name = validate_name(to)?;
-    save(directory, &name, &settings)?;
+    let contents = encode(&name, &settings, complete)?;
+    write_new(&target, contents.as_bytes(), true)?;
     Ok(name)
 }
 
@@ -333,7 +414,26 @@ mod tests {
         numpads[1].keys[4] = NumpadBinding::Note { note: 0, velocity: 60, toggle: false };
         Settings {
             numpads,
-            keyboard_display: Default::default(),
+            multiplayer_enabled: true,
+            player_modes: [BowModeView::Pad, BowModeView::Guitar],
+            player_channels: [4, 9],
+            solo_mode: BowModeView::Bow,
+            x_output: false,
+            midi_input: settings::MidiInputSetting::Port("PMP loopback".into()),
+            midi_outputs: Some(settings::MidiOutputs {
+                shared: Some("main synth".into()), players: Some(["synth 1".into(), "synth 2".into()]),
+            }),
+            keyboard_octaves: [1, -2],
+            keyboard_transposes: [-3, 5],
+            primary_keyboard_device: Some("keyboard 1".into()),
+            secondary_keyboard_device: Some("keyboard 2".into()),
+            scale_root: Some(AbsNotes::D),
+            scale_mode: ScaleCodes::Dorian,
+            h_rule: -2,
+            v_rule: 4,
+            keyboard_display: KeyboardDisplay { note_labels: true, centered: true,
+                color_saturation: 42, color_scheme: KeyColorScheme::Neutral,
+                profile: KeyboardProfile::Tkl, legends: KeyboardLegends::Us },
             guitar_voicing: GuitarVoicing::FullPolyphony,
             touchpad: TouchpadSettings { sensitivity: 2.4, smoothing_ms: 300, border_deadzone_percent: 10 },
             expression_hz: 45,
@@ -378,6 +478,17 @@ mod tests {
         assert_eq!(loaded.output_mappings, settings.output_mappings);
         assert_eq!(loaded.axis_inversions, settings.axis_inversions);
         assert_eq!(loaded.numpads, settings.numpads);
+        assert_eq!((loaded.multiplayer_enabled, loaded.player_modes, loaded.player_channels),
+            (settings.multiplayer_enabled, settings.player_modes, settings.player_channels));
+        assert_eq!((loaded.solo_mode, loaded.keyboard_octaves, loaded.keyboard_transposes),
+            (settings.solo_mode, settings.keyboard_octaves, settings.keyboard_transposes));
+        assert_eq!(loaded.x_output, settings.x_output);
+        assert_eq!(loaded.midi_input, settings.midi_input);
+        assert_eq!(loaded.midi_outputs, settings.midi_outputs);
+        assert_eq!((loaded.keyboard_display, loaded.scale_root, loaded.scale_mode, loaded.h_rule, loaded.v_rule),
+            (settings.keyboard_display, settings.scale_root, settings.scale_mode, settings.h_rule, settings.v_rule));
+        assert_eq!((loaded.primary_keyboard_device, loaded.secondary_keyboard_device),
+            (settings.primary_keyboard_device.clone(), settings.secondary_keyboard_device.clone()));
         let text = std::fs::read_to_string(dir.join("Live set.json")).unwrap();
         assert!(text.contains("\"format\": \"computharp-mapping\"") && text.contains("\"name\": \"Live set\""));
 
@@ -402,6 +513,8 @@ mod tests {
         save(&dir, "legacy", &sample()).unwrap();
         let path = dir.join("legacy.json");
         let mut contents: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        contents["version"] = 1.into();
+        contents.as_object_mut().unwrap().remove("configuration");
         for key in ["touchpad_invert_x", "touchpad_invert_y", "pmp_invert_x", "pmp_invert_y"] {
             contents.as_object_mut().unwrap().remove(key);
         }
@@ -413,6 +526,9 @@ mod tests {
         }
         std::fs::write(&path, serde_json::to_string(&contents).unwrap()).unwrap();
         let loaded = load(&dir, "legacy").unwrap();
+        assert!(!load_for_apply(&dir, "legacy").unwrap().1);
+        duplicate(&dir, "legacy", "copy").unwrap();
+        assert!(!load_for_apply(&dir, "copy").unwrap().1);
         assert_eq!(loaded.axis_inversions, [AxisInversion::default(); 2]);
         assert_eq!(loaded.numpads, [NumpadConfig::default(); 2]);
         for (old, actual) in sample().output_mappings.into_iter().zip(loaded.output_mappings) {
@@ -446,7 +562,7 @@ mod tests {
         for (label, broken) in [
             ("not json", "{".to_string()),
             ("wrong format", good.replace("computharp-mapping", "other")),
-            ("future version", good.replace("\"version\": 1", "\"version\": 2")),
+            ("future version", good.replace("\"version\": 2", "\"version\": 3")),
             ("missing output", good.replace("output_touchpad_pad", "output_touchpad_padx")),
             ("bad destination", good.replace("cc:74", "cc:300")),
             ("bad voicing", good.replace("polyphonic", "chorus")),
@@ -495,7 +611,7 @@ mod tests {
         let future_file = source_folder.join("future.json");
         let future_json = String::from_utf8(external_contents)
             .unwrap()
-            .replace("\"version\": 1", "\"version\": 2");
+            .replace("\"version\": 2", "\"version\": 3");
         std::fs::write(&future_file, future_json).unwrap();
         assert!(import_file(&imported, &future_file).unwrap_err().contains("unsupported version"));
         assert_eq!(list(&imported).unwrap(), ["Portable"]);

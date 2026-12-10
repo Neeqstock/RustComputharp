@@ -86,14 +86,17 @@ repository or stage the ignored reference files.
 ## Persistence and errors
 
 Working preferences are in the user configuration's `computharp/touchpad.conf`.
-Mapping JSON v1 contains surface response, guard, legacy voicing, axis inversions,
-per-mode MIDI and numpad mappings, not display, physical assignments,
-multiplayer routing, scale or H/V preferences.
+Configuration JSON v2 includes working settings, solo and multiplayer modes and
+channels, mappings, keyboard display and assignments, scale, H/V, octave and
+transpose and MIDI input/output selections. External patchbay routes are not
+stored.
+Mapping JSON v1 remains mapping-only and preserves unrelated settings on load.
 General reset restores active defaults after confirmation and preserves presets.
 Unknown/duplicate/invalid settings and invalid mappings must be reported.
 Preserve atomic writes, no-overwrite import/export and explicit UI error messages.
 
-MIDI ports must exist before startup. Output cycling refreshes destinations only
+On Linux a virtual output is created if no MIDI destination exists at startup.
+Output cycling refreshes destinations only
 when notes are inactive. The shared output guard is 10-100 messages/sec; note
 events and reset values bypass it. Pitch bend returns to center on reset.
 PMP's internal `pfp` module/config keys remain for backward compatibility;

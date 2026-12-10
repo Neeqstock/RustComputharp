@@ -1,4 +1,4 @@
-use crate::midi::{MidiPort, OutputDestination, OutputMapping};
+use crate::midi::{MidiOutputSelections, MidiPort, OutputDestination, OutputMapping};
 use crate::view_model::ControlSource;
 use std::time::{Duration, Instant};
 
@@ -313,6 +313,16 @@ impl MidiPort for OutputGuard {
     fn get_device_name_for_source(&self, source: ControlSource) -> Option<String> {
         self.inner.get_device_name_for_source(source)
     }
+    fn output_selections(&self) -> Result<MidiOutputSelections, String> { self.inner.output_selections() }
+    fn restore_output_selections(&mut self, selections: &MidiOutputSelections) -> Result<(), String> {
+        self.inner.restore_output_selections(selections)?;
+        self.pending = [None; 10];
+        self.sent = [None; 10];
+        self.values = [None; 10];
+        self.touches = [None; 2];
+        self.last_sent = None;
+        Ok(())
+    }
     fn set_output_device(&mut self, index: usize) -> bool {
         if !self.inner.set_output_device(index) { return false; }
         self.pending = [None; 10];
@@ -328,6 +338,121 @@ impl MidiPort for OutputGuard {
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
+
+    struct SelectionState {
+        selections: MidiOutputSelections,
+        available: Vec<String>,
+        source: ControlSource,
+        separated: bool,
+        events: Vec<String>,
+    }
+
+    struct SelectionPort(Arc<Mutex<SelectionState>>);
+
+    impl MidiPort for SelectionPort {
+        fn set_control_source(&mut self, source: ControlSource) { self.0.lock().unwrap().source = source; }
+        fn set_multiplayer_outputs(&mut self, enabled: bool) -> Result<(), String> {
+            self.0.lock().unwrap().separated = enabled;
+            Ok(())
+        }
+        fn set_output_channel(&mut self, _: u8) -> Result<(), String> { Ok(()) }
+        fn note_on(&mut self, note: u8, velocity: u8) {
+            let mut state = self.0.lock().unwrap();
+            let source = state.source;
+            state.events.push(format!("{source:?}:note:{note}:{velocity}"));
+        }
+        fn note_off(&mut self, note: u8) { self.note_on(note, 0); }
+        fn set_pressure(&mut self, _: u8) {}
+        fn set_modulation(&mut self, _: u8) {}
+        fn set_pitch_bend(&mut self, _: i16) {}
+        fn set_pitch_no_bend(&mut self) {}
+        fn send_message(&mut self, _: u8, _: u8, _: u8) {}
+        fn set_expression(&mut self, _: u8) {}
+        fn get_interfaces(&self) -> Vec<String> { self.0.lock().unwrap().available.clone() }
+        fn refresh_interfaces(&mut self) -> Result<(), String> { Ok(()) }
+        fn get_current_device_name(&self) -> Option<String> { self.0.lock().unwrap().selections.shared.clone() }
+        fn set_output_device(&mut self, _: usize) -> bool { false }
+        fn output_selections(&self) -> Result<MidiOutputSelections, String> {
+            Ok(self.0.lock().unwrap().selections.clone())
+        }
+        fn restore_output_selections(&mut self, selections: &MidiOutputSelections) -> Result<(), String> {
+            let mut state = self.0.lock().unwrap();
+            for name in selections.shared.iter().chain(selections.players.iter().flatten()) {
+                if !state.available.contains(name) { return Err(format!("missing {name}")); }
+            }
+            state.events.push("restore".into());
+            state.selections = selections.clone();
+            Ok(())
+        }
+    }
+
+    fn selection_instrument() -> (crate::Instrument, Arc<Mutex<SelectionState>>) {
+        let state = Arc::new(Mutex::new(SelectionState {
+            selections: MidiOutputSelections {
+                shared: Some("shared".into()), players: Some(["one".into(), "two".into()]),
+            },
+            available: ["shared", "one", "two", "other"].into_iter().map(String::from).collect(),
+            source: ControlSource::Touchpad, separated: false, events: Vec::new(),
+        }));
+        let port = SelectionPort(state.clone());
+        let mut instrument = crate::Instrument::new(Box::new(OutputGuard::new(Box::new(port))));
+        instrument.set_primary_device("first".into());
+        instrument.set_secondary_device("second".into());
+        (instrument, state)
+    }
+
+    #[test]
+    fn restore_selections_panics_both_routes_before_switch_and_preserves_source() {
+        use crate::keyboard::KeyPressState::Down;
+        let (mut instrument, state) = selection_instrument();
+        instrument.set_multiplayer_enabled(true).unwrap();
+        let old = instrument.midi_output_selections().unwrap();
+        instrument.process_key_event("first", 0x5A, Down);
+        instrument.process_key_event("second", 0x5A, Down);
+        instrument.select_surface(ControlSource::Touchpad);
+        state.lock().unwrap().events.clear();
+        let new = MidiOutputSelections { shared: Some("other".into()), players: Some(["two".into(), "one".into()]) };
+        instrument.restore_midi_output_selections(&new).unwrap();
+        let state_lock = state.lock().unwrap();
+        let events = &state_lock.events;
+        let switched = events.iter().position(|event| event == "restore").unwrap();
+        assert!(events[..switched].contains(&"Touchpad:note:60:0".to_string()));
+        assert!(events[..switched].contains(&"Pmp:note:60:0".to_string()));
+        assert_eq!(state_lock.source, ControlSource::Touchpad);
+        drop(state_lock);
+        assert_eq!(instrument.midi_output_selections().unwrap(), new);
+        instrument.restore_midi_output_selections(&old).unwrap();
+        assert_eq!(instrument.midi_output_selections().unwrap(), old);
+    }
+
+    #[test]
+    fn missing_destination_leaves_selections_unchanged_after_panic() {
+        use crate::keyboard::KeyPressState::Down;
+        let (mut instrument, state) = selection_instrument();
+        instrument.set_multiplayer_enabled(true).unwrap();
+        instrument.select_surface(ControlSource::Pmp);
+        let old = instrument.midi_output_selections().unwrap();
+        instrument.process_key_event("second", 0x5A, Down);
+        state.lock().unwrap().events.clear();
+        let missing = MidiOutputSelections { shared: Some("other".into()), players: Some(["one".into(), "missing".into()]) };
+        assert!(instrument.restore_midi_output_selections(&missing).unwrap_err().contains("missing"));
+        assert_eq!(instrument.midi_output_selections().unwrap(), old);
+        let state = state.lock().unwrap();
+        assert!(state.events.contains(&"Pmp:note:60:0".into()));
+        assert!(!state.events.contains(&"restore".into()));
+        assert_eq!(state.source, ControlSource::Pmp);
+    }
+
+    #[test]
+    fn rollback_reports_a_missing_original_destination_without_changing_current_selection() {
+        let (mut instrument, state) = selection_instrument();
+        let original = instrument.midi_output_selections().unwrap();
+        let changed = MidiOutputSelections { shared: Some("other".into()), players: original.players.clone() };
+        instrument.restore_midi_output_selections(&changed).unwrap();
+        state.lock().unwrap().available.retain(|name| name != "shared");
+        assert!(instrument.restore_midi_output_selections(&original).unwrap_err().contains("shared"));
+        assert_eq!(instrument.midi_output_selections().unwrap(), changed);
+    }
 
     struct RouteRecorder {
         source: ControlSource,

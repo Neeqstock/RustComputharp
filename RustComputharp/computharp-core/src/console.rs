@@ -9,8 +9,51 @@ use crate::pfp::{PfpConfig, PfpInputMonitor};
 use crate::view_model::{BowModeView, ControlSource, KeyboardDisplay, KeyboardLegends, KeyboardProfile};
 use crate::Instrument;
 
-const ROOT_ENTRIES: [&str; 9] = [
-    "Play mode", "Sound", "Surface", "MIDI out", "MIDI in", "Music", "Mappings", "Keyboard", "General reset",
+struct RootEntry {
+    screen: ConsoleScreen,
+    label: &'static str,
+    path: &'static str,
+    help: &'static str,
+}
+
+// Keep numbered shortcuts stable; navigation and presentation share this order.
+const ROOT_ENTRIES: [RootEntry; 9] = [
+    RootEntry {
+        screen: ConsoleScreen::PlayMode, label: "Play mode", path: "play mode",
+        help: "Performance: Keyboard, Bow, Pad or Guitar.",
+    },
+    RootEntry {
+        screen: ConsoleScreen::Sound, label: "Sound controls", path: "sound",
+        help: "Performance: enable or disable Pad/Guitar X output.",
+    },
+    RootEntry {
+        screen: ConsoleScreen::Surface, label: "Surface response", path: "surface",
+        help: "Controllers: Bow response, border deadzone and per-source axis inversions.",
+    },
+    RootEntry {
+        screen: ConsoleScreen::MidiOut, label: "MIDI output", path: "midi out",
+        help: "Routing: controller destinations per source/mode and shared output rate.",
+    },
+    RootEntry {
+        screen: ConsoleScreen::MidiIn, label: "MIDI input / PMP", path: "midi in",
+        help: "Routing: PMP connection, channel, X/Y CCs and MIDI learn.",
+    },
+    RootEntry {
+        screen: ConsoleScreen::Music, label: "Music: scale & layout", path: "music",
+        help: "Music: shared scale, note layout and horizontal/vertical intervals.",
+    },
+    RootEntry {
+        screen: ConsoleScreen::Mappings, label: "Configurations/Presets", path: "configurations/presets",
+        help: "Presets: load, save, organize, import or export saved configurations.",
+    },
+    RootEntry {
+        screen: ConsoleScreen::Keyboard, label: "Keyboard & players", path: "keyboard",
+        help: "Keyboard: display options, multiplayer and per-keyboard numpad MIDI.",
+    },
+    RootEntry {
+        screen: ConsoleScreen::ResetConfirm, label: "General reset", path: "general reset",
+        help: "Maintenance: reset active settings after confirmation; saved presets are kept.",
+    },
 ];
 const MAX_NAME_CHARS: usize = 40;
 const MAX_PATH_CHARS: usize = 1024;
@@ -48,6 +91,42 @@ pub enum ConsoleScreen {
     ResetConfirm,
 }
 
+impl ConsoleScreen {
+    fn parent(self) -> Option<(Self, usize)> {
+        match self {
+            Self::Root => None,
+            Self::Multiplayer => Some((Self::Keyboard, 6)),
+            Self::Numpad => Some((Self::Keyboard, 7)),
+            _ => ROOT_ENTRIES.iter().position(|entry| entry.screen == self)
+                .map(|cursor| (Self::Root, cursor)),
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Root => "computharp",
+            Self::Multiplayer => "Multiplayer",
+            Self::Numpad => "Numpad MIDI",
+            _ => ROOT_ENTRIES.iter().find(|entry| entry.screen == self)
+                .expect("root menu screen").label,
+        }
+    }
+
+    fn breadcrumb(self) -> String {
+        let segment = match self {
+            Self::Root => "computharp",
+            Self::Multiplayer => "multiplayer",
+            Self::Numpad => "numpad",
+            _ => ROOT_ENTRIES.iter().find(|entry| entry.screen == self)
+                .expect("root menu screen").path,
+        };
+        match self.parent() {
+            Some((parent, _)) => format!("{} > {segment}", parent.breadcrumb()),
+            None => segment.to_string(),
+        }
+    }
+}
+
 /// Something the application must persist or mirror after a console action.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConsoleEvent {
@@ -62,7 +141,7 @@ pub enum ConsoleEvent {
     /// Apply this channel/X/Y mapping to the current PMP mode.
     InputConfigRequested(PfpConfig),
     LearnRequested(LearnAxis),
-    /// The Mappings screen opened; the app should refresh the preset list.
+    /// The Configurations/Presets screen opened; refresh the preset list.
     MappingsOpened,
     MappingLoad(String),
     MappingSave(String),
@@ -463,27 +542,9 @@ impl Instrument {
     }
 
     fn console_back(&mut self) {
-        let Some(cursor) = (match self.console.screen {
-            ConsoleScreen::Root => None,
-            ConsoleScreen::PlayMode => Some(0),
-            ConsoleScreen::Sound => Some(1),
-            ConsoleScreen::Surface => Some(2),
-            ConsoleScreen::MidiOut => Some(3),
-            ConsoleScreen::MidiIn => Some(4),
-            ConsoleScreen::Music => Some(5),
-            ConsoleScreen::Mappings => Some(6),
-            ConsoleScreen::Keyboard => Some(7),
-            ConsoleScreen::Multiplayer => {
-                self.console_go(ConsoleScreen::Keyboard, 6);
-                return;
-            }
-            ConsoleScreen::Numpad => {
-                self.console_go(ConsoleScreen::Keyboard, 7);
-                return;
-            }
-            ConsoleScreen::ResetConfirm => Some(8),
-        }) else { return };
-        self.console_go(ConsoleScreen::Root, cursor);
+        if let Some((parent, cursor)) = self.console.screen.parent() {
+            self.console_go(parent, cursor);
+        }
     }
 
     fn pending_input_config(&self) -> PfpConfig {
@@ -507,24 +568,20 @@ impl Instrument {
 
     fn console_activate(&mut self) {
         match (self.console.screen, self.console.cursor) {
-            (ConsoleScreen::Root, 0) => {
-                let current = BowModeView::ALL.iter().position(|mode| *mode == self.editor_mode());
-                self.console_go(ConsoleScreen::PlayMode, current.unwrap_or(0));
+            (ConsoleScreen::Root, index) => {
+                let Some(entry) = ROOT_ENTRIES.get(index) else { return };
+                let screen = entry.screen;
+                let cursor = if screen == ConsoleScreen::PlayMode {
+                    BowModeView::ALL.iter().position(|mode| *mode == self.editor_mode()).unwrap_or(0)
+                } else { 0 };
+                self.console_go(screen, cursor);
+                if screen == ConsoleScreen::ResetConfirm {
+                    self.console.message = Some("Reset active settings? Saved configurations/presets will be kept.".into());
+                }
             }
-            (ConsoleScreen::Root, 1) => self.console_go(ConsoleScreen::Sound, 0),
-            (ConsoleScreen::Root, 2) => self.console_go(ConsoleScreen::Surface, 0),
-            (ConsoleScreen::Root, 3) => self.console_go(ConsoleScreen::MidiOut, 0),
-            (ConsoleScreen::Root, 4) => self.console_go(ConsoleScreen::MidiIn, 0),
-            (ConsoleScreen::Root, 5) => self.console_go(ConsoleScreen::Music, 0),
-            (ConsoleScreen::Root, 6) => self.console_go(ConsoleScreen::Mappings, 0),
-            (ConsoleScreen::Root, 7) => self.console_go(ConsoleScreen::Keyboard, 0),
-            (ConsoleScreen::Root, _) => {
-                self.console_go(ConsoleScreen::ResetConfirm, 0);
-                self.console.message = Some("Reset active settings? Saved mapping presets will be kept.".into());
-            }
-            (ConsoleScreen::ResetConfirm, 0) => self.console_go(ConsoleScreen::Root, 8),
+            (ConsoleScreen::ResetConfirm, 0) => self.console_back(),
             (ConsoleScreen::ResetConfirm, _) => {
-                self.console_go(ConsoleScreen::Root, 8);
+                self.console_back();
                 self.console.events.push(ConsoleEvent::ResetSettings);
             }
             (ConsoleScreen::PlayMode, index) => {
@@ -547,12 +604,12 @@ impl Instrument {
                 Some(Row::Reset) => self.apply_pending_output(OutputMapping::default()),
                 Some(Row::MappingLoad) => match self.selected_mapping() {
                     Some(name) => self.console.events.push(ConsoleEvent::MappingLoad(name)),
-                    None => self.console.message = Some("No saved mappings yet".into()),
+                    None => self.console.message = Some("No saved configurations/presets yet".into()),
                 },
                 Some(row @ (Row::MappingSaveAs | Row::MappingDuplicate | Row::MappingRename)) => {
                     let source = self.selected_mapping();
                     if row != Row::MappingSaveAs && source.is_none() {
-                        self.console.message = Some("No saved mappings yet".into());
+                        self.console.message = Some("No saved configurations/presets yet".into());
                     } else {
                         let (purpose, value) = match row {
                             Row::MappingSaveAs => (EditPurpose::SaveAs, source.clone().unwrap_or_default()),
@@ -565,7 +622,7 @@ impl Instrument {
                     }
                 }
                 Some(Row::MappingDelete) => match self.selected_mapping() {
-                    None => self.console.message = Some("No saved mappings yet".into()),
+                    None => self.console.message = Some("No saved configurations/presets yet".into()),
                     Some(name) if self.console.confirm_delete => {
                         self.console.confirm_delete = false;
                         self.console.events.push(ConsoleEvent::MappingDelete(name));
@@ -588,7 +645,7 @@ impl Instrument {
                         });
                         self.console.message = None;
                     }
-                    None => self.console.message = Some("Select a saved mapping to export".into()),
+                    None => self.console.message = Some("Select a saved configuration/preset to export".into()),
                 },
                 Some(Row::MappingPick) => {}
                 Some(Row::MultiplayerMenu) => self.console_go(ConsoleScreen::Multiplayer, 0),
@@ -1001,19 +1058,20 @@ impl Instrument {
         let entry = |label: &str, value: Option<String>, editable: bool, current: bool| ConsoleEntry {
             label: label.into(), value, editable, current,
         };
-        let (breadcrumb, entries) = match self.console.screen {
-            ConsoleScreen::Root => ("computharp".to_string(), ROOT_ENTRIES.iter().enumerate()
-                .map(|(index, label)| entry(label, (index == 0).then(|| self.editor_mode().to_string()), false, false))
-                .collect()),
-            ConsoleScreen::PlayMode => ("computharp > play mode".to_string(),
+        let entries = match self.console.screen {
+            ConsoleScreen::Root => ROOT_ENTRIES.iter()
+                .map(|item| entry(item.label, (item.screen == ConsoleScreen::PlayMode)
+                    .then(|| self.editor_mode().to_string()), false, false))
+                .collect(),
+            ConsoleScreen::PlayMode =>
                 BowModeView::ALL.iter()
                     .map(|mode| entry(&mode.to_string(), None, false, *mode == self.editor_mode()))
-                    .collect()),
-            ConsoleScreen::ResetConfirm => ("computharp > general reset".to_string(), vec![
+                    .collect(),
+            ConsoleScreen::ResetConfirm => vec![
                 entry("Cancel", None, false, false),
                 entry("Reset active settings", None, false, false),
-            ]),
-            screen => {
+            ],
+            _ => {
                 let applied = self.output_mapping(self.editor_mode());
                 let pending = self.console.pending.unwrap_or(applied);
                 let source = if self.editor_mode().is_touch_gated() { "Y" } else { "Expression" };
@@ -1021,18 +1079,6 @@ impl Instrument {
                     if pending == applied { pending.label() } else { format!("{} *", pending.label()) }
                 };
                 let settings = self.touchpad_settings();
-                let path = match screen {
-                    ConsoleScreen::Sound => "computharp > sound",
-                    ConsoleScreen::Surface => "computharp > surface",
-                    ConsoleScreen::MidiIn => "computharp > midi in",
-                    ConsoleScreen::Music => "computharp > music",
-                    ConsoleScreen::Mappings => "computharp > mappings",
-                    ConsoleScreen::Keyboard => "computharp > keyboard",
-                    ConsoleScreen::Multiplayer => "computharp > keyboard > multiplayer",
-                    ConsoleScreen::Numpad => "computharp > keyboard > numpad",
-                    ConsoleScreen::ResetConfirm => "computharp > general reset",
-                    _ => "computharp > midi out",
-                };
                 let input = self.pending_input_config();
                 let applied_input = self.pfp.input.config;
                 let port_name = |selected: Option<usize>| selected
@@ -1040,7 +1086,7 @@ impl Instrument {
                     .unwrap_or_else(|| "Disconnected".into());
                 let wanted_port = self.console.pending_port.unwrap_or(self.console.port_selected);
                 let number = |value: u8, applied: u8| if value == applied { value.to_string() } else { format!("{value} *") };
-                (path.to_string(), self.rows().iter().map(|row| match row {
+                self.rows().iter().map(|row| match row {
                     Row::MappingSource => entry("Controller mapping",
                         Some(self.console.mapping_source.to_string()), true, false),
                     Row::InvertX | Row::InvertY => {
@@ -1083,7 +1129,7 @@ impl Instrument {
                     Row::Layout => entry("Layout preset", Some(self.layout_preset().name().to_string()), true, false),
                     Row::HRule => entry("H rule (semitones)", Some(self.h_rule.to_string()), true, false),
                     Row::VRule => entry("V rule (semitones)", Some(self.v_rule.to_string()), true, false),
-                    Row::MappingPick => entry("Mapping", Some(self.selected_mapping()
+                    Row::MappingPick => entry("Configuration/Preset", Some(self.selected_mapping()
                         .unwrap_or_else(|| "(none saved)".into())), true, false),
                     Row::MappingLoad => entry("Load", None, false, false),
                     Row::MappingSaveAs => entry("Save as...", None, false, false),
@@ -1140,7 +1186,7 @@ impl Instrument {
                         entry(if player == 0 { "KB1 channel" } else { "KB2 channel" },
                             self.player_channel(player).map(|channel| channel.to_string()), true, false)
                     }
-                }).collect())
+                }).collect()
             }
         };
         let message = self.console.message.clone().or_else(|| match self.console.screen {
@@ -1150,20 +1196,38 @@ impl Instrument {
                 Some("Select Bow, Pad or Guitar to map PMP input".to_string()),
             _ => None,
         });
-        let footer = if self.console.screen == ConsoleScreen::MidiIn {
+        let mut footer = match self.console.screen {
+            ConsoleScreen::Root => ROOT_ENTRIES.get(self.console.cursor)
+                .map(|entry| vec![entry.help.to_string()]).unwrap_or_default(),
+            ConsoleScreen::Keyboard => vec![
+                "1-6 Display: labels, alignment, profile, legends and colors.".into(),
+                "7-8 Performance: multiplayer and numpad MIDI.".into(),
+            ],
+            ConsoleScreen::Surface => vec![
+                "1-3 Bow response / borders; 4-6 controller source / axis inversions.".into(),
+            ],
+            ConsoleScreen::MidiOut if self.console.pending.is_some() => vec![
+                format!("Editing {} / {}. * = pending; Enter applies the selected destination.",
+                    self.console.mapping_source, self.editor_mode()),
+            ],
+            ConsoleScreen::Mappings => vec![
+                "1-3 Select / load / save; 4-6 organize; 7-8 import / export.".into(),
+            ],
+            _ => Vec::new(),
+        };
+        if self.console.screen == ConsoleScreen::MidiIn {
             let input = &self.pfp.input;
             let level = |value: Option<u8>| value.map_or_else(|| "-".to_string(), |value| value.to_string());
-            vec![
+            footer.extend([
                 format!("messages {}", input.received_count),
                 midi_message_text(input),
                 format!("ch{} X {} Y {} vel {}", input.config.channel, level(input.x), level(input.y), level(input.velocity)),
                 input.note.map_or_else(|| "touch off".to_string(), |note| format!("touch on ({note})")),
-            ]
-        } else {
-            Vec::new()
-        };
+            ]);
+        }
         ConsoleView {
-            active: self.console.active, breadcrumb, entries, cursor: self.console.cursor, message, footer,
+            active: self.console.active, breadcrumb: self.console.screen.breadcrumb(),
+            entries, cursor: self.console.cursor, message, footer,
             edit: self.console.edit.as_ref().map(|edit| (match edit.purpose {
                 EditPurpose::SaveAs => "save as",
                 EditPurpose::Duplicate => "duplicate as",
@@ -1190,7 +1254,7 @@ impl Instrument {
                 "CONTROLLER MAPPING", ControlSource::ALL.iter().map(ToString::to_string).collect(),
                 self.console.mapping_source.index(),
             ),
-            ConsoleScreen::Root => ("MENU", ROOT_ENTRIES.iter().map(|entry| (*entry).to_string()).collect(), self.console.cursor),
+            ConsoleScreen::Root => ("MENU", ROOT_ENTRIES.iter().map(|entry| entry.label.to_string()).collect(), self.console.cursor),
             ConsoleScreen::PlayMode => ("PLAY MODE", BowModeView::ALL.iter().map(ToString::to_string).collect(),
                 BowModeView::ALL.iter().position(|mode| *mode == self.editor_mode()).unwrap_or(0)),
             ConsoleScreen::ResetConfirm => ("GENERAL RESET", vec![
@@ -1238,7 +1302,7 @@ impl Instrument {
                 } else {
                     self.console.mapping_names.clone()
                 };
-                ("SAVED MAPPINGS", entries, self.console.mapping_selected)
+                ("SAVED CONFIGURATIONS/PRESETS", entries, self.console.mapping_selected)
             }
             ConsoleScreen::Keyboard if selected_row == Some(Row::KeyLabels) => {
                 ("KEY LABELS", vec!["Physical keys".into(), "Note names".into()],
@@ -1267,21 +1331,11 @@ impl Instrument {
                 ("X OUTPUT", vec!["Off".into(), "On".into()], usize::from(self.pfp_vibrato()))
             }
             _ => {
-                let title = match self.console.screen {
-                    ConsoleScreen::Sound => "SOUND",
-                    ConsoleScreen::Surface => "SURFACE",
-                    ConsoleScreen::MidiOut => "MIDI OUT",
-                    ConsoleScreen::MidiIn => "MIDI IN",
-                    ConsoleScreen::Music => "MUSIC",
-                    ConsoleScreen::Mappings => "MAPPINGS",
-                    ConsoleScreen::Keyboard => "KEYBOARD",
-                    ConsoleScreen::Multiplayer => "MULTIPLAYER",
-                    ConsoleScreen::Numpad => "NUMPAD MIDI",
-                    ConsoleScreen::ResetConfirm => "GENERAL RESET",
-                    ConsoleScreen::Root => "MENU",
-                    ConsoleScreen::PlayMode => "PLAY MODE",
+                return ConsolePreview {
+                    title: self.console.screen.label().to_ascii_uppercase(),
+                    entries: rows.iter().map(|row| row.preview_label().to_string()).collect(),
+                    selected: self.console.cursor,
                 };
-                (title, rows.iter().map(|row| row.preview_label().to_string()).collect(), self.console.cursor)
             }
         };
         ConsolePreview { title: title.into(), entries, selected }
@@ -1315,7 +1369,7 @@ impl Row {
             Self::LearnX => "Learn X", Self::LearnY => "Learn Y",
             Self::ScaleRoot => "Scale root", Self::ScaleType => "Scale / mode",
             Self::Layout => "Layout preset", Self::HRule => "H rule", Self::VRule => "V rule",
-            Self::MappingPick => "Mapping", Self::MappingLoad => "Load",
+            Self::MappingPick => "Configuration/Preset", Self::MappingLoad => "Load",
             Self::MappingSaveAs => "Save as", Self::MappingDuplicate => "Duplicate",
             Self::MappingRename => "Rename", Self::MappingDelete => "Delete",
             Self::MappingImport => "Import file", Self::MappingExport => "Export file",
@@ -1345,6 +1399,117 @@ mod tests {
     use crate::Instrument;
 
     struct SilentMidi;
+
+    #[test]
+    fn root_shortcuts_and_back_paths_keep_their_original_destinations() {
+        let screens = [
+            ConsoleScreen::PlayMode, ConsoleScreen::Sound, ConsoleScreen::Surface,
+            ConsoleScreen::MidiOut, ConsoleScreen::MidiIn, ConsoleScreen::Music,
+            ConsoleScreen::Mappings, ConsoleScreen::Keyboard, ConsoleScreen::ResetConfirm,
+        ];
+        for mode in [BowModeView::Off, BowModeView::Bow] {
+            let mut instrument = Instrument::new(Box::new(SilentMidi));
+            instrument.set_bow_mode(mode);
+            instrument.set_console_active(true);
+            for back in [ConsoleKey::Back, ConsoleKey::Digit(0)] {
+                for (index, screen) in screens.iter().enumerate() {
+                    instrument.console_input(ConsoleKey::Digit(index as u8 + 1));
+                    assert_eq!(instrument.console.screen, *screen);
+                    assert_eq!(instrument.take_console_events(),
+                        if *screen == ConsoleScreen::Mappings {
+                            vec![ConsoleEvent::MappingsOpened]
+                        } else { Vec::new() });
+                    if *screen == ConsoleScreen::PlayMode {
+                        assert!(instrument.console_view().entries[instrument.console.cursor].current);
+                    }
+                    instrument.console_input(back);
+                    let view = instrument.console_view();
+                    assert_eq!(instrument.console.screen, ConsoleScreen::Root);
+                    assert_eq!(view.cursor, index);
+                    assert_eq!(view.preview.selected, index);
+                    assert_eq!(view.entries[index].label, view.preview.entries[index]);
+                    assert!(!view.footer.is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nested_keyboard_menus_return_to_their_entry_and_arrows_still_edit() {
+        let mut instrument = Instrument::new(Box::new(SilentMidi));
+        instrument.set_console_active(true);
+        for (digit, screen) in [(7, ConsoleScreen::Multiplayer), (8, ConsoleScreen::Numpad)] {
+            instrument.console_input(ConsoleKey::Digit(8));
+            instrument.console_input(ConsoleKey::Digit(digit));
+            assert_eq!(instrument.console.screen, screen);
+            instrument.console_input(ConsoleKey::Back);
+            assert_eq!(instrument.console.screen, ConsoleScreen::Keyboard);
+            assert_eq!(instrument.console.cursor, usize::from(digit - 1));
+            instrument.console_input(ConsoleKey::Left);
+            assert_eq!(instrument.console.screen, ConsoleScreen::Root);
+            assert_eq!(instrument.console.cursor, 7);
+        }
+        instrument.console_input(ConsoleKey::Right);
+        let original = instrument.keyboard_display().profile;
+        instrument.console_input(ConsoleKey::Down);
+        instrument.console_input(ConsoleKey::Down);
+        instrument.console_input(ConsoleKey::Right);
+        assert_ne!(instrument.keyboard_display().profile, original);
+        instrument.console_input(ConsoleKey::Left);
+        assert_eq!(instrument.keyboard_display().profile, original);
+        assert_eq!(instrument.console.screen, ConsoleScreen::Keyboard);
+    }
+
+    #[test]
+    fn configurations_presets_keep_selection_prompts_and_application_events() {
+        let mut instrument = Instrument::new(Box::new(SilentMidi));
+        instrument.set_console_mappings(vec!["Alpha".into(), "Beta".into()], Some("Beta"));
+        instrument.set_console_active(true);
+        assert_eq!(instrument.console_view().entries[6].label, "Configurations/Presets");
+        instrument.console_input(ConsoleKey::Digit(7));
+        assert_eq!(instrument.take_console_events(), vec![ConsoleEvent::MappingsOpened]);
+        let view = instrument.console_view();
+        assert_eq!(view.breadcrumb, "computharp > configurations/presets");
+        assert_eq!(view.entries[0].label, "Configuration/Preset");
+        assert_eq!(view.preview.title, "SAVED CONFIGURATIONS/PRESETS");
+        assert_eq!(view.preview.entries[view.preview.selected], "Beta");
+        instrument.set_console_mappings(vec!["Beta".into(), "Alpha".into()], None);
+        instrument.console_input(ConsoleKey::Digit(2));
+        assert_eq!(instrument.take_console_events(), vec![ConsoleEvent::MappingLoad("Beta".into())]);
+
+        for (digit, value, event) in [
+            (3, "Beta!", ConsoleEvent::MappingSave("Beta".into())),
+            (4, "Beta copy", ConsoleEvent::MappingDuplicate { from: "Beta".into(), to: "Beta copy".into() }),
+            (5, "Beta", ConsoleEvent::MappingRename { from: "Beta".into(), to: "Beta".into() }),
+            (7, "preset.json", ConsoleEvent::MappingImportFile("preset.json".into())),
+            (8, "preset.json", ConsoleEvent::MappingExportFile { name: "Beta".into(), path: "preset.json".into() }),
+        ] {
+            instrument.console_input(ConsoleKey::Digit(digit));
+            assert!(instrument.console_editing());
+            while !instrument.console.edit.as_ref().unwrap().value.is_empty() {
+                instrument.console_edit_key(EditKey::Backspace);
+            }
+            for character in value.chars() {
+                instrument.console_edit_key(EditKey::Char(character));
+            }
+            instrument.console_edit_key(EditKey::Enter);
+            assert!(!instrument.console_editing());
+            assert_eq!(instrument.take_console_events(), vec![event]);
+        }
+        instrument.console_input(ConsoleKey::Digit(5));
+        instrument.console_edit_key(EditKey::Cancel);
+        assert!(!instrument.console_editing());
+        assert!(instrument.take_console_events().is_empty());
+
+        instrument.console_input(ConsoleKey::Digit(6));
+        assert!(instrument.take_console_events().is_empty());
+        instrument.console_input(ConsoleKey::Up);
+        instrument.console_input(ConsoleKey::Down);
+        instrument.console_input(ConsoleKey::Enter);
+        assert!(instrument.take_console_events().is_empty(), "Moving must cancel delete confirmation");
+        instrument.console_input(ConsoleKey::Enter);
+        assert_eq!(instrument.take_console_events(), vec![ConsoleEvent::MappingDelete("Beta".into())]);
+    }
 
     #[test]
     fn numpad_menu_configures_each_keyboard_and_reports_conflicts() {
