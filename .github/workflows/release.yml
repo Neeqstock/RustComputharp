@@ -90,10 +90,23 @@ jobs:
           Copy-Item $env:ComSpec (Join-Path $testDir 'computharp.exe')
           $launcher = Join-Path $testDir 'Launch-Computharp.cmd'
           Copy-Item RustComputharp/release/Launch-Computharp.cmd $launcher
-          '' | & $launcher /d /c 'if not exist Launch-Computharp.cmd exit 11 & exit 23'
+          $marker = Join-Path $testDir 'launcher-probe-marker'
+          New-Item -ItemType File -Path $marker | Out-Null
+          @'
+          @echo off
+          if not exist launcher-probe-marker exit /b 11
+          if not "%~1"=="two words" exit /b 12
+          if "%~2"=="success" exit /b 0
+          if not "%~2"=="failure" exit /b 13
+          exit /b 23
+          '@ | Set-Content -Encoding ascii (Join-Path $testDir 'launcher-probe.cmd')
+          '' | & $launcher /d /c launcher-probe.cmd 'two words' failure
           if ($LASTEXITCODE -ne 23) { throw "Launcher did not preserve cwd, arguments and exit code: $LASTEXITCODE" }
-          '' | & $launcher /d /c 'exit 0'
+          '' | & $launcher /d /c launcher-probe.cmd 'two words' success
           if ($LASTEXITCODE -ne 0) { throw "Launcher failed the successful-exit case: $LASTEXITCODE" }
+          Remove-Item $marker
+          '' | & $launcher /d /c launcher-probe.cmd 'two words' failure
+          if ($LASTEXITCODE -ne 11) { throw "Launcher failed the missing-marker case: $LASTEXITCODE" }
 
       - name: Package Linux release
         if: runner.os == 'Linux'
