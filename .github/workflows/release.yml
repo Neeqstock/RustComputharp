@@ -107,6 +107,8 @@ jobs:
           Remove-Item $marker
           '' | & $launcher /d /c launcher-probe.cmd 'two words' failure
           if ($LASTEXITCODE -ne 11) { throw "Launcher failed the missing-marker case: $LASTEXITCODE" }
+          # The expected nonzero exit must not fail the GitHub Actions step.
+          $global:LASTEXITCODE = 0
 
       - name: Package Linux release
         if: runner.os == 'Linux'
