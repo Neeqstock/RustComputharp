@@ -89,6 +89,8 @@ pub enum ConsoleScreen {
     Keyboard,
     Multiplayer,
     Numpad,
+    NumpadCcBehavior,
+    NumpadRouting,
     ResetConfirm,
 }
 
@@ -98,6 +100,8 @@ impl ConsoleScreen {
             Self::Root => None,
             Self::Multiplayer => Some((Self::Keyboard, 6)),
             Self::Numpad => Some((Self::Keyboard, 7)),
+            Self::NumpadCcBehavior => Some((Self::Numpad, 6)),
+            Self::NumpadRouting => Some((Self::Keyboard, 8)),
             Self::RowOffsets => Some((Self::Music, 5)),
             _ => ROOT_ENTRIES.iter().position(|entry| entry.screen == self)
                 .map(|cursor| (Self::Root, cursor)),
@@ -109,6 +113,8 @@ impl ConsoleScreen {
             Self::Root => "computharp",
             Self::Multiplayer => "Multiplayer",
             Self::Numpad => "Numpad MIDI",
+            Self::NumpadCcBehavior => "CC behavior",
+            Self::NumpadRouting => "Numpad routing",
             Self::RowOffsets => "Row offsets",
             _ => ROOT_ENTRIES.iter().find(|entry| entry.screen == self)
                 .expect("root menu screen").label,
@@ -120,6 +126,8 @@ impl ConsoleScreen {
             Self::Root => "computharp",
             Self::Multiplayer => "multiplayer",
             Self::Numpad => "numpad",
+            Self::NumpadCcBehavior => "CC behavior",
+            Self::NumpadRouting => "numpad routing",
             Self::RowOffsets => "row offsets",
             _ => ROOT_ENTRIES.iter().find(|entry| entry.screen == self)
                 .expect("root menu screen").path,
@@ -243,6 +251,7 @@ enum Row {
     PlayerOneChannel,
     PlayerTwoChannel,
     NumpadMenu,
+    NumpadRoutingMenu,
     NumpadPlayer,
     NumpadDigit,
     NumpadKind,
@@ -250,8 +259,13 @@ enum Row {
     NumpadOn,
     NumpadOff,
     NumpadToggle,
+    NumpadCcBehaviorMenu,
+    NumpadSendOn,
+    NumpadSendOff,
     NumpadOnSource,
     NumpadOffSource,
+    NumpadChannel,
+    NumpadOutput,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -495,14 +509,19 @@ impl Instrument {
                 Row::KeyLabels, Row::KeyAlignment, Row::KeyProfile, Row::KeyLegends, Row::KeySaturation, Row::KeyColors,
                 Row::MultiplayerMenu,
                 Row::NumpadMenu,
+                Row::NumpadRoutingMenu,
             ],
             ConsoleScreen::Multiplayer => vec![
                 Row::MultiplayerEnabled, Row::PlayerOneMode, Row::PlayerOneChannel,
                 Row::PlayerTwoMode, Row::PlayerTwoChannel,
             ],
             ConsoleScreen::Numpad => vec![Row::NumpadPlayer, Row::NumpadDigit,
-                Row::NumpadKind, Row::NumpadNumber, Row::NumpadOn, Row::NumpadOff, Row::NumpadToggle,
+                Row::NumpadKind, Row::NumpadNumber, Row::NumpadOn, Row::NumpadOff,
+                if matches!(self.numpad_configs()[self.console.numpad_player].keys[self.console.numpad_digit],
+                    NumpadBinding::Cc { .. }) { Row::NumpadCcBehaviorMenu } else { Row::NumpadToggle },
                 Row::NumpadOnSource, Row::NumpadOffSource],
+            ConsoleScreen::NumpadCcBehavior => vec![Row::NumpadToggle, Row::NumpadSendOn, Row::NumpadSendOff],
+            ConsoleScreen::NumpadRouting => vec![Row::NumpadPlayer, Row::NumpadChannel, Row::NumpadOutput],
             ConsoleScreen::Mappings => vec![
                 Row::MappingPick, Row::MappingLoad, Row::MappingSaveAs, Row::MappingDuplicate,
                 Row::MappingRename, Row::MappingDelete, Row::MappingImport, Row::MappingExport,
@@ -661,13 +680,17 @@ impl Instrument {
                 Some(Row::MappingPick) => {}
                 Some(Row::MultiplayerMenu) => self.console_go(ConsoleScreen::Multiplayer, 0),
                 Some(Row::NumpadMenu) => self.console_go(ConsoleScreen::Numpad, 0),
+                Some(Row::NumpadCcBehaviorMenu) => self.console_go(ConsoleScreen::NumpadCcBehavior, 0),
+                Some(Row::NumpadRoutingMenu) => self.console_go(ConsoleScreen::NumpadRouting, 0),
                 Some(Row::RowOffsetsMenu) => self.console_go(ConsoleScreen::RowOffsets, 0),
                 Some(Row::ResetRowOffsets) => match self.set_layout(self.h_rule, self.v_rule, [0; ROW_COUNT]) {
                     Ok(()) => self.console.events.push(ConsoleEvent::SettingsChanged),
                     Err(error) => self.console.message = Some(error),
                 },
                 Some(Row::NumpadPlayer | Row::NumpadDigit | Row::NumpadKind
-                    | Row::NumpadToggle | Row::NumpadOnSource | Row::NumpadOffSource) => { self.console_adjust(1); }
+                    | Row::NumpadToggle | Row::NumpadOnSource | Row::NumpadOffSource
+                    | Row::NumpadSendOn | Row::NumpadSendOff
+                    | Row::NumpadChannel | Row::NumpadOutput) => { self.console_adjust(1); }
                 Some(Row::MultiplayerEnabled | Row::PlayerOneMode | Row::PlayerTwoMode) => {
                     self.console_adjust(1);
                 }
@@ -721,8 +744,33 @@ impl Instrument {
                     .rem_euclid(crate::numpad::NUMPAD_KEYS as i32) as usize;
                 true
             }
+            Row::NumpadChannel | Row::NumpadOutput => {
+                let player = self.console.numpad_player;
+                let mut route = self.numpad_routes()[player].clone();
+                if row == Row::NumpadChannel {
+                    let current = route.channel.map_or(0, i32::from);
+                    let next = (current + sign).rem_euclid(17);
+                    route.channel = (next != 0).then_some(next as u8);
+                } else {
+                    let choices = self.numpad_output_choices();
+                    let current = route.destination.as_ref()
+                        .and_then(|name| choices.iter().position(|choice| choice == name))
+                        .map_or(0, |index| index + 1);
+                    let next = (current as i32 + sign).rem_euclid((choices.len() + 1) as i32) as usize;
+                    route.destination = if next == 0 { None } else { Some(choices[next - 1].clone()) };
+                }
+                match self.set_numpad_route(player, route) {
+                    Ok(()) => {
+                        self.console.message = None;
+                        self.console.events.push(ConsoleEvent::SettingsChanged);
+                    }
+                    Err(error) => self.console.message = Some(error),
+                }
+                true
+            }
             Row::NumpadKind | Row::NumpadNumber | Row::NumpadOn
-            | Row::NumpadOff | Row::NumpadToggle | Row::NumpadOnSource | Row::NumpadOffSource => {
+            | Row::NumpadOff | Row::NumpadToggle | Row::NumpadOnSource | Row::NumpadOffSource
+            | Row::NumpadSendOn | Row::NumpadSendOff => {
                 let player = self.console.numpad_player;
                 let digit = self.console.numpad_digit;
                 let mut configs = self.numpad_configs();
@@ -738,13 +786,14 @@ impl Instrument {
                             _ => NumpadBinding::Disabled,
                         };
                         configs[player].sources[digit] = PadSources::default();
+                        configs[player].cc_events[digit] = Default::default();
                         if kind == 2 {
                             let available = (20..=127).chain(0..20).find(|cc| {
                                 let mut candidate = configs;
                                 candidate[player].keys[digit] = NumpadBinding::Cc {
                                     controller: *cc, on: 127, off: 0, toggle: false,
                                 };
-                                crate::numpad::validate_numpad_configurations(
+                                self.validate_numpad_routing(
                                     candidate, self.output_mappings(), self.multiplayer_enabled(),
                                 ).is_ok()
                             });
@@ -761,8 +810,36 @@ impl Instrument {
                     }
                     Row::NumpadNumber => match binding {
                         NumpadBinding::Note { note, .. } => *note = (i32::from(*note) + delta).clamp(0, 127) as u8,
-                        NumpadBinding::Cc { controller, .. } =>
-                            *controller = (i32::from(*controller) + delta).clamp(0, 127) as u8,
+                        NumpadBinding::Cc { controller, .. } => {
+                            let current = i32::from(*controller);
+                            let target = (current + delta).clamp(0, 127);
+                            if target == current { return true; }
+                            let mut candidate = configs;
+                            let mut value = target;
+                            let available = loop {
+                                if let NumpadBinding::Cc { controller, .. } = &mut candidate[player].keys[digit] {
+                                    *controller = value as u8;
+                                }
+                                if self.validate_numpad_routing(
+                                    candidate, self.output_mappings(), self.multiplayer_enabled(),
+                                ).is_ok() {
+                                    break Some(value as u8);
+                                }
+                                value += sign;
+                                if !(0..=127).contains(&value) { break None; }
+                            };
+                            match available {
+                                Some(value) => {
+                                    if let NumpadBinding::Cc { controller, .. } = &mut configs[player].keys[digit] {
+                                        *controller = value;
+                                    }
+                                }
+                                None => {
+                                    self.console.message = Some("No available CC in this direction".into());
+                                    return true;
+                                }
+                            }
+                        }
                         _ => {}
                     },
                     Row::NumpadOn => match binding {
@@ -777,6 +854,8 @@ impl Instrument {
                         NumpadBinding::Note { toggle, .. } | NumpadBinding::Cc { toggle, .. } => *toggle = !*toggle,
                         _ => {}
                     },
+                    Row::NumpadSendOn => configs[player].cc_events[digit].on = !configs[player].cc_events[digit].on,
+                    Row::NumpadSendOff => configs[player].cc_events[digit].off = !configs[player].cc_events[digit].off,
                     Row::NumpadOnSource if !matches!(binding, NumpadBinding::Disabled) => {
                         let source = &mut configs[player].sources[digit].on;
                         *source = source.stepped(sign);
@@ -1040,7 +1119,7 @@ impl Instrument {
                 }
                 true
             }
-            Row::RowOffsetsMenu | Row::ResetRowOffsets | Row::NumpadMenu | Row::MultiplayerMenu | Row::MappingLoad | Row::MappingSaveAs | Row::MappingDuplicate | Row::MappingRename
+            Row::RowOffsetsMenu | Row::ResetRowOffsets | Row::NumpadMenu | Row::NumpadCcBehaviorMenu | Row::NumpadRoutingMenu | Row::MultiplayerMenu | Row::MappingLoad | Row::MappingSaveAs | Row::MappingDuplicate | Row::MappingRename
             | Row::MappingDelete | Row::MappingImport | Row::MappingExport => false,
             Row::Apply | Row::Reset | Row::Refresh | Row::Disconnect | Row::ApplyInput
             | Row::ResetInput | Row::LearnX | Row::LearnY => false,
@@ -1190,8 +1269,30 @@ impl Instrument {
                         Some(self.keyboard_display.color_scheme.name().into()), true, false),
                     Row::MultiplayerMenu => entry("Multiplayer", None, false, false),
                     Row::NumpadMenu => entry("Numpad MIDI", None, false, false),
+                    Row::NumpadCcBehaviorMenu => entry("CC behavior", None, false, false),
+                    Row::NumpadRoutingMenu => entry("Numpad routing", None, false, false),
                     Row::NumpadPlayer => entry("Keyboard", Some(format!("KB{}", self.console.numpad_player + 1)), true, false),
                     Row::NumpadDigit => entry("Key", Some(crate::numpad::numpad_key_label(self.console.numpad_digit)), true, false),
+                    Row::NumpadChannel => entry("MIDI channel",
+                        Some(self.numpad_routes()[self.console.numpad_player].channel
+                            .map_or_else(|| "Keyboard".into(), |channel| channel.to_string())), true, false),
+                    Row::NumpadOutput => entry("MIDI output",
+                        Some(self.numpad_routes()[self.console.numpad_player].destination
+                            .clone().unwrap_or_else(|| "Keyboard".into())), true, false),
+                    Row::NumpadSendOn | Row::NumpadSendOff => {
+                        let config = self.numpad_configs()[self.console.numpad_player];
+                        let digit = self.console.numpad_digit;
+                        let toggle = matches!(config.keys[digit], NumpadBinding::Cc { toggle: true, .. });
+                        let on = *row == Row::NumpadSendOn;
+                        let label = match (toggle, on) {
+                            (false, true) => "Send on press",
+                            (false, false) => "Send on release",
+                            (true, true) => "Send on activate",
+                            (true, false) => "Send on deactivate",
+                        };
+                        let enabled = if on { config.cc_events[digit].on } else { config.cc_events[digit].off };
+                        entry(label, Some(if enabled { "on" } else { "off" }.into()), true, false)
+                    }
                     Row::NumpadOnSource | Row::NumpadOffSource => {
                         let config = self.numpad_configs()[self.console.numpad_player];
                         let digit = self.console.numpad_digit;
@@ -1256,6 +1357,8 @@ impl Instrument {
                 "1-6 Display: labels, alignment, profile, legends and colors.".into(),
                 "7-8 Performance: multiplayer and numpad MIDI.".into(),
             ],
+            ConsoleScreen::NumpadCcBehavior => vec![format!("KB{} / key {}",
+                self.console.numpad_player + 1, crate::numpad::numpad_key_label(self.console.numpad_digit))],
             ConsoleScreen::Surface => vec![
                 "1-3 Bow response / borders; 4-6 controller source / axis inversions.".into(),
             ],
@@ -1434,11 +1537,15 @@ impl Row {
             Self::KeyColors => "Color scheme",
             Self::MultiplayerMenu | Self::MultiplayerEnabled => "Multiplayer",
             Self::NumpadMenu => "Numpad MIDI", Self::NumpadPlayer => "Keyboard",
+            Self::NumpadRoutingMenu => "Numpad routing",
             Self::NumpadDigit => "Key",
             Self::NumpadKind => "Action", Self::NumpadNumber => "Number",
             Self::NumpadOn => "On value", Self::NumpadOff => "Off value",
             Self::NumpadToggle => "Behavior",
+            Self::NumpadCcBehaviorMenu => "CC behavior",
+            Self::NumpadSendOn => "Send on press", Self::NumpadSendOff => "Send on release",
             Self::NumpadOnSource => "On source", Self::NumpadOffSource => "Off source",
+            Self::NumpadChannel => "MIDI channel", Self::NumpadOutput => "MIDI output",
             Self::PlayerOneMode => "KB1 / Touchpad mode",
             Self::PlayerTwoMode => "KB2 / PMP mode",
             Self::PlayerOneChannel => "KB1 channel",
@@ -1494,7 +1601,8 @@ mod tests {
     fn nested_keyboard_menus_return_to_their_entry_and_arrows_still_edit() {
         let mut instrument = Instrument::new(Box::new(SilentMidi));
         instrument.set_console_active(true);
-        for (digit, screen) in [(7, ConsoleScreen::Multiplayer), (8, ConsoleScreen::Numpad)] {
+        for (digit, screen) in [(7, ConsoleScreen::Multiplayer), (8, ConsoleScreen::Numpad),
+            (9, ConsoleScreen::NumpadRouting)] {
             instrument.console_input(ConsoleKey::Digit(8));
             instrument.console_input(ConsoleKey::Digit(digit));
             assert_eq!(instrument.console.screen, screen);
@@ -1584,6 +1692,47 @@ mod tests {
     }
 
     #[test]
+    fn numpad_cc_number_skips_conflicts_in_both_directions() {
+        let mut instrument = Instrument::new(Box::new(SilentMidi));
+        let mut configs = [crate::numpad::NumpadConfig::default(); 2];
+        configs[0].keys[0] = NumpadBinding::Cc { controller: 20, on: 100, off: 0, toggle: false };
+        configs[0].keys[1] = NumpadBinding::Cc { controller: 21, on: 90, off: 5, toggle: true };
+        configs[1].keys[0] = NumpadBinding::Cc { controller: 19, on: 100, off: 0, toggle: false };
+        instrument.set_numpad_configs(configs).unwrap();
+        instrument.set_console_active(true);
+        instrument.console_input(ConsoleKey::Digit(8));
+        instrument.console_input(ConsoleKey::Digit(8));
+        instrument.console_input(ConsoleKey::Digit(2));
+        instrument.console_input(ConsoleKey::Digit(4));
+        instrument.console_input(ConsoleKey::Left);
+        assert_eq!(instrument.numpad_configs()[0].keys[1],
+            NumpadBinding::Cc { controller: 18, on: 90, off: 5, toggle: true });
+        instrument.console_input(ConsoleKey::Right);
+        assert_eq!(instrument.numpad_configs()[0].keys[1],
+            NumpadBinding::Cc { controller: 21, on: 90, off: 5, toggle: true });
+    }
+
+    #[test]
+    fn numpad_cc_number_reports_when_direction_has_no_available_values() {
+        let mut instrument = Instrument::new(Box::new(SilentMidi));
+        let mut configs = [crate::numpad::NumpadConfig::default(); 2];
+        configs[0].keys[0] = NumpadBinding::Cc { controller: 0, on: 127, off: 0, toggle: false };
+        configs[0].keys[1] = NumpadBinding::Cc { controller: 3, on: 127, off: 0, toggle: false };
+        configs[1].keys[0] = NumpadBinding::Cc { controller: 2, on: 127, off: 0, toggle: false };
+        instrument.set_numpad_configs(configs).unwrap();
+        instrument.set_console_active(true);
+        instrument.console_input(ConsoleKey::Digit(8));
+        instrument.console_input(ConsoleKey::Digit(8));
+        instrument.console_input(ConsoleKey::Digit(2));
+        instrument.console_input(ConsoleKey::Digit(4));
+        instrument.console_input(ConsoleKey::Left);
+        assert_eq!(instrument.numpad_configs()[0].keys[1], configs[0].keys[1]);
+        assert_eq!(instrument.console.message.as_deref(), Some("No available CC in this direction"));
+        instrument.console_input(ConsoleKey::Right);
+        assert!(instrument.console.message.is_none());
+    }
+
+    #[test]
     fn numpad_menu_edits_sources_and_resets_them_on_kind_change() {
         use crate::numpad::ValueSource;
         let mut instrument = Instrument::new(Box::new(SilentMidi));
@@ -1600,7 +1749,49 @@ mod tests {
         assert_eq!(instrument.numpad_configs()[0].sources[0].off, ValueSource::X);
     }
 
+    #[test]
+    fn cc_behavior_menu_edits_edges_and_preserves_note_behavior() {
+        let mut instrument = Instrument::new(Box::new(SilentMidi));
+        instrument.set_console_active(true);
+        instrument.console_input(ConsoleKey::Digit(8));
+        instrument.console_input(ConsoleKey::Digit(8));
+        instrument.console_input(ConsoleKey::Digit(3));
+        instrument.console_input(ConsoleKey::Digit(3));
+        assert_eq!(instrument.console_view().entries[6].label, "CC behavior");
+        instrument.console_input(ConsoleKey::Digit(7));
+        assert_eq!(instrument.console.screen, ConsoleScreen::NumpadCcBehavior);
+        assert_eq!(instrument.console_view().entries[2].label, "Send on release");
+        instrument.console_input(ConsoleKey::Digit(3));
+        assert!(!instrument.numpad_configs()[0].cc_events[0].off);
+        assert!(instrument.take_console_events().contains(&ConsoleEvent::SettingsChanged));
+        instrument.console_input(ConsoleKey::Digit(1));
+        assert_eq!(instrument.console_view().entries[2].label, "Send on deactivate");
+        instrument.console_input(ConsoleKey::Back);
+        assert_eq!(instrument.console.cursor, 6);
+        instrument.console_input(ConsoleKey::Digit(3));
+        assert_eq!(instrument.numpad_configs()[0].cc_events[0], Default::default());
+    }
+
+    #[test]
+    fn numpad_routing_menu_edits_each_keyboard_independently() {
+        let mut instrument = Instrument::new(Box::new(SilentMidi));
+        instrument.set_console_active(true);
+        instrument.console_input(ConsoleKey::Digit(8));
+        instrument.console_input(ConsoleKey::Digit(9));
+        instrument.console_input(ConsoleKey::Digit(2));
+        instrument.console_input(ConsoleKey::Digit(3));
+        assert_eq!(instrument.numpad_routes()[0].channel, Some(1));
+        assert_eq!(instrument.numpad_routes()[0].destination.as_deref(), Some("Test output"));
+        instrument.console_input(ConsoleKey::Digit(1));
+        instrument.console_input(ConsoleKey::Digit(2));
+        assert_eq!(instrument.numpad_routes()[1].channel, Some(1));
+        assert_eq!(instrument.numpad_routes()[1].destination, None);
+        assert!(instrument.take_console_events().contains(&ConsoleEvent::SettingsChanged));
+    }
+
     impl MidiPort for SilentMidi {
+        fn numpad_output_choices(&self) -> Vec<String> { vec!["Test output".into()] }
+        fn configure_numpad_output(&mut self, _: usize, _: Option<&str>) -> Result<(), String> { Ok(()) }
         fn note_on(&mut self, _: u8, _: u8) {}
         fn note_off(&mut self, _: u8) {}
         fn set_pressure(&mut self, _: u8) {}

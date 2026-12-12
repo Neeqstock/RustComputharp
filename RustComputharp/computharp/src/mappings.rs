@@ -44,6 +44,8 @@ struct Configuration {
     x_output: bool,
     midi_input: settings::MidiInputSetting,
     midi_outputs: Option<settings::MidiOutputs>,
+    #[serde(default)]
+    numpad_routes: [settings::NumpadRouteSetting; 2],
     keyboard_octaves: [i32; 2],
     keyboard_transposes: [i32; 2],
     keyboard_devices: [Option<String>; 2],
@@ -190,6 +192,7 @@ fn encode(name: &str, settings: &Settings, complete: bool) -> Result<String, Str
             x_output: settings.x_output,
             midi_input: settings.midi_input.clone(),
             midi_outputs: settings.midi_outputs.clone(),
+            numpad_routes: settings.numpad_routes.clone(),
             keyboard_octaves: settings.keyboard_octaves,
             keyboard_transposes: settings.keyboard_transposes,
             keyboard_devices: [settings.primary_keyboard_device.clone(), settings.secondary_keyboard_device.clone()],
@@ -285,6 +288,7 @@ fn read_mapping(path: &Path) -> Result<(String, Settings, bool), String> {
         settings.x_output = config.x_output;
         settings.midi_input = config.midi_input;
         settings.midi_outputs = config.midi_outputs;
+        settings.numpad_routes = config.numpad_routes;
         settings.keyboard_octaves = config.keyboard_octaves;
         settings.keyboard_transposes = config.keyboard_transposes;
         [settings.primary_keyboard_device, settings.secondary_keyboard_device] = config.keyboard_devices;
@@ -418,9 +422,14 @@ mod tests {
         numpads[0].keys[10] = NumpadBinding::Note { note: 127, velocity: 127, toggle: false };
         numpads[1].keys[11] = NumpadBinding::Cc { controller: 31, on: 127, off: 0, toggle: true };
         numpads[0].sources[3] = PadSources { on: ValueSource::X, off: ValueSource::Y };
+        numpads[0].cc_events[3].on = false;
         numpads[1].sources[4].on = ValueSource::Y;
         Settings {
             numpads,
+            numpad_routes: [
+                settings::NumpadRouteSetting { channel: Some(10), destination: Some("Dedicated virtual output".into()) },
+                settings::NumpadRouteSetting { channel: Some(3), destination: Some("Synth two".into()) },
+            ],
             multiplayer_enabled: true,
             player_modes: [BowModeView::Pad, BowModeView::Guitar],
             player_channels: [4, 9],
@@ -486,6 +495,7 @@ mod tests {
         assert_eq!(loaded.output_mappings, settings.output_mappings);
         assert_eq!(loaded.axis_inversions, settings.axis_inversions);
         assert_eq!(loaded.numpads, settings.numpads);
+        assert_eq!(loaded.numpad_routes, settings.numpad_routes);
         assert_eq!((loaded.multiplayer_enabled, loaded.player_modes, loaded.player_channels),
             (settings.multiplayer_enabled, settings.player_modes, settings.player_channels));
         assert_eq!((loaded.solo_mode, loaded.keyboard_octaves, loaded.keyboard_transposes),

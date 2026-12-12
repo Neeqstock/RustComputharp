@@ -230,7 +230,7 @@ impl Instrument {
             .ok_or("Select Bow, Pad or Guitar to map MIDI output")?;
         let mut proposed = self.output_mappings;
         proposed[index] = mapping;
-        crate::numpad::validate_numpad_configurations(
+        self.validate_numpad_routing(
             self.numpad_configs(), proposed, self.multiplayer_enabled(),
         )?;
         if self.output_mappings[index] != mapping {

@@ -6,24 +6,27 @@ pub(crate) struct OwnedMidi {
     inner: Box<dyn MidiPort>,
     source: ControlSource,
     channels: [u8; 2],
-    notes: [[u32; 128]; 16],
+    notes: [[[u32; 128]; 16]; 5],
+    multiplayer: bool,
 }
 
 impl OwnedMidi {
     pub(crate) fn new(inner: Box<dyn MidiPort>) -> Self {
-        Self { inner, source: ControlSource::Touchpad, channels: [1, 1], notes: [[0; 128]; 16] }
+        Self { inner, source: ControlSource::Touchpad, channels: [1, 1], notes: [[[0; 128]; 16]; 5], multiplayer: false }
     }
 
     fn on(&mut self, owner: u32, note: u8, velocity: u8) {
         let channel = usize::from(self.channels[self.source.index()] - 1);
-        let mask = &mut self.notes[channel][usize::from(note)];
+        let bank = if self.multiplayer { self.source.index() + 1 } else { 0 };
+        let mask = &mut self.notes[bank][channel][usize::from(note)];
         if *mask == 0 { self.inner.note_on(note, velocity); }
         *mask |= owner;
     }
 
     fn off(&mut self, owner: u32, note: u8) {
         let channel = usize::from(self.channels[self.source.index()] - 1);
-        let mask = &mut self.notes[channel][usize::from(note)];
+        let bank = if self.multiplayer { self.source.index() + 1 } else { 0 };
+        let mask = &mut self.notes[bank][channel][usize::from(note)];
         if *mask & owner == 0 { return; }
         *mask &= !owner;
         if *mask == 0 { self.inner.note_off(note); }
@@ -31,12 +34,42 @@ impl OwnedMidi {
 }
 
 impl MidiPort for OwnedMidi {
+    fn numpad_output_choices(&self) -> Vec<String> { self.inner.numpad_output_choices() }
+    fn configure_numpad_output(&mut self, player: usize, destination: Option<&str>) -> Result<(), String> {
+        self.inner.configure_numpad_output(player, destination)
+    }
+    fn send_numpad_message(&mut self, player: usize, dedicated: bool, message: [u8; 3]) {
+        self.inner.send_numpad_message(player, dedicated, message);
+    }
+    fn numpad_note_on(&mut self, owner: u8, note: u8, velocity: u8, channel: u8, dedicated: bool) {
+        let player = usize::from(owner) / crate::numpad::NUMPAD_KEYS;
+        let bank = if dedicated { player + 3 } else if self.multiplayer { player + 1 } else { 0 };
+        let mask = &mut self.notes[bank][usize::from(channel - 1)][usize::from(note)];
+        if *mask == 0 { self.inner.numpad_note_on(owner, note, velocity, channel, dedicated); }
+        *mask |= 1u32 << (owner + 1);
+    }
+    fn numpad_note_off(&mut self, owner: u8, note: u8, channel: u8, dedicated: bool) {
+        let player = usize::from(owner) / crate::numpad::NUMPAD_KEYS;
+        let bank = if dedicated { player + 3 } else if self.multiplayer { player + 1 } else { 0 };
+        let mask = &mut self.notes[bank][usize::from(channel - 1)][usize::from(note)];
+        let owner = 1u32 << (owner + 1);
+        if *mask & owner == 0 { return; }
+        *mask &= !owner;
+        if *mask == 0 {
+            self.inner.send_numpad_message(player, dedicated, [0x90 | (channel - 1), note, 0]);
+        }
+    }
+    fn numpad_cc_live(&mut self, owner: u8, controller: u8, value: u8, channel: u8, dedicated: bool) {
+        self.inner.numpad_cc_live(owner, controller, value, channel, dedicated);
+    }
     fn set_control_source(&mut self, source: ControlSource) {
         self.source = source;
         self.inner.set_control_source(source);
     }
     fn set_multiplayer_outputs(&mut self, enabled: bool) -> Result<(), String> {
-        self.inner.set_multiplayer_outputs(enabled)
+        self.inner.set_multiplayer_outputs(enabled)?;
+        self.multiplayer = enabled;
+        Ok(())
     }
     fn set_control_touch(&mut self, started_at: Option<Duration>) { self.inner.set_control_touch(started_at); }
     fn set_output_channel(&mut self, channel: u8) -> Result<(), String> {
@@ -84,12 +117,12 @@ impl MidiPort for OwnedMidi {
     fn output_selections(&self) -> Result<MidiOutputSelections, String> { self.inner.output_selections() }
     fn restore_output_selections(&mut self, selections: &MidiOutputSelections) -> Result<(), String> {
         self.inner.restore_output_selections(selections)?;
-        self.notes = [[0; 128]; 16];
+        self.notes = [[[0; 128]; 16]; 5];
         Ok(())
     }
     fn set_output_device(&mut self, index: usize) -> bool {
         if !self.inner.set_output_device(index) { return false; }
-        self.notes = [[0; 128]; 16];
+        self.notes = [[[0; 128]; 16]; 5];
         true
     }
 }

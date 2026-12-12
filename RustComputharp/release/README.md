@@ -149,10 +149,22 @@ multiplayer is off.
 
 In **Keyboard > Numpad MIDI**, select KB1 or KB2, then
 select a pad (0-9, . or /). Set its action to Disabled, Note or CC, adjust the note/CC
-number and velocity or on/off values, and choose Momentary or Toggle.
+number and velocity or on/off values, and choose Momentary or Toggle. For CC
+pads, open **CC behavior** (row 7) to set the behavior and independently turn
+**Send on press** and **Send on release** on or off. For a loopstation that
+triggers on every CC message, choose **Momentary**, enable press, disable
+release, and use a Fixed on source. Both messages are enabled by default,
+including for older settings and presets.
+
+In Toggle mode, the options are **Send on activate** and **Send on deactivate**:
+successive presses change the state, while physical releases send nothing.
+Safety resets send a CC off value only when both events are enabled; disabling
+the release/deactivate message also suppresses it on resets and route changes.
+Note pads always send the note-off needed to prevent stuck notes.
 Note-on velocity is 1-127; CC values and note numbers are 0-127. The menu
 rejects conflicting CC mappings on the same channel and warns about channel
-mode CC120-127. Unmapped pads do nothing; numpad +/- still
+mode CC120-127. When changing a CC number, arrows skip conflicting assignments.
+Unmapped pads do nothing; numpad +/- still
 change scale type and * is always global PANIC. The terminal retains its
 normal navigation regardless of these assignments.
 
@@ -163,6 +175,22 @@ Older ten-pad Scale/MIDI settings and presets are imported with their bindings
 intact and . and / disabled. Newly saved twelve-pad configurations require
 this version or later.
 
+In **Keyboard > Numpad routing** (Esc, numpad 8, then 9), select KB1 or KB2
+and choose its MIDI channel (1-16) and output independently. **Keyboard** on
+either row follows that keyboard's channel or output; this is the default for
+older settings and presets. In single-player its channel is 1. Routes are
+autosaved and included in complete configuration presets. Changing a route
+releases that numpad's active controls; release held keys before playing again.
+CC conflicts are rejected only when the output and channel are shared.
+
+On Linux, choose **Dedicated virtual output** to create
+**Computharp Keypad KB1: Keypad output** or **Computharp Keypad KB2: Keypad
+output** and connect it to a synth in the MIDI patchbay. On Windows, choose an
+existing MIDI output (for example a loopback port); independent numpad outputs
+must not be used by either keyboard or the other numpad. To share the
+corresponding keyboard's output, choose **Keyboard** instead. Port selections
+are restored by name and must be available when settings or presets are loaded.
+
 For each note pad, **Velocity source** selects Fixed, X or Y; for CC pads,
 **On source** and **Off source** can be selected independently. Fixed uses the
 configured values. X/Y use the inverted and normalized touchpad axes for KB1
@@ -172,13 +200,15 @@ sources to Fixed.
 In Bow, Pad and Guitar, touch the relevant surface before pressing an
 axis-driven pad. A press without the selected axis does nothing; release and
 press again after touching. Note velocity is sampled on press (minimum 1).
-The CC on value follows the axis while the pad is active, including in Toggle
+When the CC on message is enabled, its value follows the axis while the pad is active, including in Toggle
 mode, and holds its last value when touch lifts. The off value is sampled on
 release or toggle-off; if its axis is unavailable, it sends 0. Live updates
 share the configured MIDI output rate limit; release and safety resets are
 immediate. In Keyboard mode, axis-driven note velocity and CC on are 127, and
 CC off is 0. Fixed values remain unchanged. Axis selections are saved in
 settings and configuration presets; older mappings default to Fixed.
+When the on message is disabled, no on-axis or live CC messages are sent and
+the on axis is not required for a release-only CC.
 
 ## Drone
 

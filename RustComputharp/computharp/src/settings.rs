@@ -1,7 +1,7 @@
 use computharp_core::pfp::{AxisInversion, PfpConfig, TouchpadSettings};
 use computharp_core::view_model::{BowModeView, ControlSource};
-use computharp_core::midi::OutputMapping;
-use computharp_core::numpad::{NumpadConfig, validate_numpad_configurations};
+use computharp_core::midi::{NumpadRoute, OutputMapping};
+use computharp_core::numpad::{NumpadConfig, validate_numpad_routing};
 use computharp_core::view_model::{GuitarVoicing, KeyboardDisplay, KeyboardLegends, KeyboardProfile, KeyColorScheme};
 use computharp_core::output_guard::{DEFAULT_EXPRESSION_HZ, validate_rate};
 use computharp_core::music::{AbsNotes, ScaleCodes};
@@ -49,6 +49,7 @@ pub struct Settings {
     pub player_modes: [BowModeView; 2],
     pub player_channels: [u8; 2],
     pub numpads: [NumpadConfig; 2],
+    pub numpad_routes: [NumpadRouteSetting; 2],
     pub solo_mode: BowModeView,
     pub keyboard_octaves: [i32; 2],
     pub keyboard_transposes: [i32; 2],
@@ -60,6 +61,24 @@ pub struct Settings {
 pub struct MidiOutputs {
     pub shared: Option<String>,
     pub players: Option<[String; 2]>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
+pub struct NumpadRouteSetting {
+    pub channel: Option<u8>,
+    pub destination: Option<String>,
+}
+
+impl From<NumpadRoute> for NumpadRouteSetting {
+    fn from(route: NumpadRoute) -> Self {
+        Self { channel: route.channel, destination: route.destination }
+    }
+}
+
+impl From<NumpadRouteSetting> for NumpadRoute {
+    fn from(route: NumpadRouteSetting) -> Self {
+        Self { channel: route.channel, destination: route.destination }
+    }
 }
 
 impl From<computharp_core::midi::MidiOutputSelections> for MidiOutputs {
@@ -96,6 +115,7 @@ impl Default for Settings {
             player_modes: [BowModeView::Off; 2],
             player_channels: [1, 2],
             numpads: [NumpadConfig::default(); 2],
+            numpad_routes: Default::default(),
             solo_mode: BowModeView::Off,
             keyboard_octaves: [0; 2],
             keyboard_transposes: [0; 2],
@@ -153,6 +173,7 @@ pub fn load(path: &Path) -> Result<Option<Settings>, String> {
         let mut player_modes = [None; 2];
         let mut player_channels = [None; 2];
         let mut numpads = [None; 2];
+        let mut numpad_routes = None;
         let mut solo_mode = None;
         let mut octaves = [None; 2];
         let mut transposes = [None; 2];
@@ -261,6 +282,10 @@ pub fn load(path: &Path) -> Result<Option<Settings>, String> {
                     if numpads[index].is_some() { return Err(format!("Duplicate setting: {key}")); }
                     numpads[index] = Some(value.trim().parse::<NumpadConfig>()?);
                 }
+                "numpad_routes" if numpad_routes.is_none() => {
+                    numpad_routes = Some(serde_json::from_str::<[NumpadRouteSetting; 2]>(value.trim())
+                        .map_err(|error| format!("Invalid numpad routes: {error}"))?);
+                }
                 "solo_mode" if solo_mode.is_none() => {
                     solo_mode = Some(BowModeView::from_key(value.trim()).ok_or("Invalid solo mode")?);
                 }
@@ -350,7 +375,6 @@ pub fn load(path: &Path) -> Result<Option<Settings>, String> {
         }
         let numpads = numpads.map(|config| config.unwrap_or_default());
         let output_mappings = output_mappings.map(|mapping| mapping.unwrap_or_default());
-        validate_numpad_configurations(numpads, output_mappings, multiplayer_enabled.unwrap_or(false))?;
         let result = Settings {
             touchpad: settings, expression_hz: hz,
             pfp_mappings: mappings.map(|mapping| mapping.unwrap_or_default()),
@@ -377,6 +401,7 @@ pub fn load(path: &Path) -> Result<Option<Settings>, String> {
             player_modes: player_modes.map(|mode| mode.unwrap_or(BowModeView::Off)),
             player_channels: channels,
             numpads,
+            numpad_routes: numpad_routes.unwrap_or_default(),
             solo_mode: solo_mode.unwrap_or(BowModeView::Off),
             keyboard_octaves: octaves.map(|value| value.unwrap_or(0)),
             keyboard_transposes: transposes.map(|value| value.unwrap_or(0)),
@@ -394,7 +419,16 @@ pub(crate) fn validate(settings: &Settings) -> Result<(), String> {
     validate_rate(settings.expression_hz)?;
     validate_rules(settings.h_rule, settings.v_rule)?;
     validate_row_offsets(settings.row_offsets)?;
-    validate_numpad_configurations(settings.numpads, settings.output_mappings, settings.multiplayer_enabled)?;
+    validate_numpad_routing(settings.numpads, settings.output_mappings, settings.multiplayer_enabled,
+        settings.player_channels, &settings.numpad_routes.clone().map(Into::into))?;
+    for route in &settings.numpad_routes {
+        if route.channel.is_some_and(|channel| !(1..=16).contains(&channel)) {
+            return Err("Numpad MIDI channel must be between 1 and 16".into());
+        }
+        if route.destination.as_ref().is_some_and(|name| name.is_empty()) {
+            return Err("Numpad MIDI destination cannot be empty".into());
+        }
+    }
     if settings.player_channels.iter().any(|channel| !(1..=16).contains(channel))
         || settings.player_channels[0] == settings.player_channels[1]
     {
@@ -490,6 +524,8 @@ pub fn save(path: &Path, settings: Settings) -> Result<(), String> {
                 settings.multiplayer_enabled, settings.player_modes[0].key(), settings.player_modes[1].key(),
                 settings.player_channels[0], settings.player_channels[1])?;
             writeln!(file, "numpad1={}\nnumpad2={}", settings.numpads[0], settings.numpads[1])?;
+            writeln!(file, "numpad_routes={}", serde_json::to_string(&settings.numpad_routes)
+                .map_err(io::Error::other)?)?;
             writeln!(file, "solo_mode={}\nkeyboard1_octave={}\nkeyboard2_octave={}\nkeyboard1_transpose={}\nkeyboard2_transpose={}",
                 settings.solo_mode.key(), settings.keyboard_octaves[0], settings.keyboard_octaves[1],
                 settings.keyboard_transposes[0], settings.keyboard_transposes[1])?;
@@ -530,8 +566,13 @@ mod tests {
         numpads[1].keys[11] = NumpadBinding::Cc { controller: 31, on: 127, off: 0, toggle: true };
         numpads[0].sources[1].on = ValueSource::Y;
         numpads[1].sources[2] = PadSources { on: ValueSource::X, off: ValueSource::Y };
+        numpads[1].cc_events[2].off = false;
         let settings = Settings {
             numpads,
+            numpad_routes: [
+                NumpadRouteSetting { channel: Some(12), destination: Some("Dedicated virtual output".into()) },
+                NumpadRouteSetting { channel: Some(3), destination: Some("Synth = two".into()) },
+            ],
             multiplayer_enabled: true,
             player_modes: [BowModeView::Pad, BowModeView::Guitar],
             player_channels: [3, 5],
@@ -580,6 +621,7 @@ mod tests {
         assert!(!path.exists());
         save(&path, settings.clone()).unwrap();
         let loaded = load(&path).unwrap().unwrap();
+        assert_eq!(loaded.numpad_routes, settings.numpad_routes);
         assert_eq!(loaded.touchpad, settings.touchpad);
         assert_eq!(loaded.expression_hz, 20);
         assert_eq!(loaded.guitar_voicing, GuitarVoicing::FullPolyphony);

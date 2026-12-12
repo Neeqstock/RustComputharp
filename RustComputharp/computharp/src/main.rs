@@ -201,6 +201,9 @@ impl ComputharpApp {
     fn apply_settings_inner(&mut self, settings: settings::Settings) -> Result<(), String> {
         if let Some(instrument) = &mut self.instrument {
             instrument.set_numpad_configs(Default::default())?;
+            for player in 0..2 {
+                instrument.set_numpad_route(player, Default::default())?;
+            }
             instrument.set_multiplayer_enabled(false)?;
             if let Some(outputs) = settings.midi_outputs.clone() {
                 instrument.restore_midi_output_selections(&outputs.into())?;
@@ -235,6 +238,9 @@ impl ComputharpApp {
                 instrument.set_player_mode(index, mode)?;
             }
             instrument.set_multiplayer_enabled(settings.multiplayer_enabled)?;
+            for (player, route) in settings.numpad_routes.clone().into_iter().enumerate() {
+                instrument.set_numpad_route(player, route.into())?;
+            }
             instrument.set_numpad_configs(settings.numpads)?;
         }
         self.touchpad_controls.sensitivity = settings.touchpad.sensitivity as f32;
@@ -279,6 +285,7 @@ impl ComputharpApp {
             player_modes: [instrument.player_mode(0).ok_or("Missing player 1")?, instrument.player_mode(1).ok_or("Missing player 2")?],
             player_channels: [instrument.player_channel(0).ok_or("Missing player 1")?, instrument.player_channel(1).ok_or("Missing player 2")?],
             numpads: instrument.numpad_configs(),
+            numpad_routes: instrument.numpad_routes().map(Into::into),
             solo_mode: instrument.bow_mode,
             keyboard_octaves: [instrument.primary_keyboard.octave, instrument.secondary_keyboard.octave],
             keyboard_transposes: [instrument.primary_keyboard.transp, instrument.secondary_keyboard.transp],
@@ -1193,6 +1200,10 @@ mod tests {
     }
 
     impl MidiPort for MultiplayerMidi {
+        fn configure_numpad_output(&mut self, _: usize, destination: Option<&str>) -> Result<(), String> {
+            if destination == Some("missing numpad") { Err("numpad output missing".into()) }
+            else { Ok(()) }
+        }
         fn set_multiplayer_outputs(&mut self, enabled: bool) -> Result<(), String> {
             if enabled && self.fail_enable.load(std::sync::atomic::Ordering::SeqCst) {
                 Err("player output unavailable".into())
@@ -1242,6 +1253,10 @@ mod tests {
             multiplayer_enabled: true,
             player_modes: [Mode::Pad, Mode::Guitar],
             player_channels: [4, 9],
+            numpad_routes: [
+                settings::NumpadRouteSetting { channel: Some(11), destination: Some("keypad one".into()) },
+                settings::NumpadRouteSetting { channel: Some(12), destination: Some("keypad two".into()) },
+            ],
             row_offsets: [1, -2, 0, 3, 0],
             keyboard_octaves: [1, -2],
             keyboard_transposes: [-3, 5],
@@ -1264,6 +1279,7 @@ mod tests {
         assert!(actual.multiplayer_enabled);
         assert_eq!(actual.player_modes, wanted.player_modes);
         assert_eq!(actual.player_channels, wanted.player_channels);
+        assert_eq!(actual.numpad_routes, wanted.numpad_routes);
         assert_eq!(actual.row_offsets, wanted.row_offsets);
         assert_eq!(actual.solo_mode, wanted.solo_mode);
         assert_eq!(actual.x_output, wanted.x_output);
@@ -1272,6 +1288,10 @@ mod tests {
         assert_eq!(actual.primary_keyboard_device, wanted.primary_keyboard_device);
         assert_eq!(actual.secondary_keyboard_device, wanted.secondary_keyboard_device);
         assert_eq!(actual.midi_outputs, wanted.midi_outputs);
+        let mut missing_numpad = wanted.clone();
+        missing_numpad.numpad_routes[1].destination = Some("missing numpad".into());
+        assert!(app.apply_settings(missing_numpad).unwrap_err().contains("numpad output missing"));
+        assert_eq!(app.current_settings().unwrap().numpad_routes, wanted.numpad_routes);
         assert!(settings::load(&path).unwrap().unwrap().multiplayer_enabled);
         assert!(!settings::load(&path).unwrap().unwrap().x_output);
 

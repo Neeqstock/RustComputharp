@@ -82,7 +82,7 @@ impl Instrument {
 
     pub fn set_multiplayer_enabled(&mut self, enabled: bool) -> Result<(), String> {
         if self.multiplayer.enabled == enabled { return Ok(()); }
-        crate::numpad::validate_numpad_configurations(self.numpad_configs(), self.output_mappings(), enabled)?;
+        self.validate_numpad_routing(self.numpad_configs(), self.output_mappings(), enabled)?;
         self.midi_panic();
         self.midi_port.set_multiplayer_outputs(enabled)?;
         if enabled && !self.multiplayer.initialized {
@@ -156,6 +156,10 @@ impl Instrument {
         if channels == [self.multiplayer.players[0].channel, self.multiplayer.players[1].channel] {
             return Ok(());
         }
+        crate::numpad::validate_numpad_routing(
+            self.numpad_configs(), self.output_mappings(), self.multiplayer.enabled,
+            channels, &self.numpad_routes(),
+        )?;
         if self.multiplayer.enabled {
             self.midi_panic();
             for index in 0..2 {

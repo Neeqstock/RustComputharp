@@ -1,5 +1,5 @@
 use crate::keyboard::{KeyboardId, KeyPressState};
-use crate::midi::{OutputDestination, OutputMapping};
+use crate::midi::{NumpadRoute, OutputDestination, OutputMapping};
 use crate::view_model::{BowModeView, ControlSource};
 use crate::Instrument;
 use std::fmt;
@@ -39,6 +39,16 @@ impl ValueSource {
 pub struct PadSources {
     pub on: ValueSource,
     pub off: ValueSource,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CcEvents {
+    pub on: bool,
+    pub off: bool,
+}
+
+impl Default for CcEvents {
+    fn default() -> Self { Self { on: true, off: true } }
 }
 
 pub fn numpad_index(code: u16) -> Option<usize> {
@@ -82,14 +92,16 @@ impl NumpadBinding {
 pub struct NumpadConfig {
     pub keys: [NumpadBinding; NUMPAD_KEYS],
     pub sources: [PadSources; NUMPAD_KEYS],
+    pub cc_events: [CcEvents; NUMPAD_KEYS],
 }
 
 impl NumpadConfig {
     pub fn validate(self) -> Result<(), String> {
-        for (binding, sources) in self.keys.into_iter().zip(self.sources) {
+        for ((binding, sources), events) in self.keys.into_iter().zip(self.sources).zip(self.cc_events) {
             binding.validate()?;
             if (matches!(binding, NumpadBinding::Disabled) && sources != PadSources::default())
                 || (matches!(binding, NumpadBinding::Note { .. }) && sources.off != ValueSource::Fixed)
+                || (!matches!(binding, NumpadBinding::Cc { .. }) && events != CcEvents::default())
             {
                 return Err("Invalid numpad value sources for binding".into());
             }
@@ -112,7 +124,10 @@ impl fmt::Display for NumpadConfig {
                 }
                 NumpadBinding::Cc { controller, on, off, toggle } => {
                     write!(f, ";cc:{controller}:{on}:{off}:{toggle}")?;
-                    if self.sources[index] != PadSources::default() {
+                    if self.cc_events[index] != CcEvents::default() {
+                        write!(f, ":{}:{}:{}:{}", self.sources[index].on.key(), self.sources[index].off.key(),
+                            self.cc_events[index].on, self.cc_events[index].off)?;
+                    } else if self.sources[index] != PadSources::default() {
                         write!(f, ":{}:{}", self.sources[index].on.key(), self.sources[index].off.key())?;
                     }
                 }
@@ -132,6 +147,7 @@ impl FromStr for NumpadConfig {
         match fields[0] { "midi" | "scale" => {}, _ => return Err("Invalid numpad mode".into()) };
         let mut keys = [NumpadBinding::Disabled; NUMPAD_KEYS];
         let mut sources = [PadSources::default(); NUMPAD_KEYS];
+        let mut cc_events = [CcEvents::default(); NUMPAD_KEYS];
         for (index, field) in fields[1..].iter().enumerate() {
             let parts = field.split(':').collect::<Vec<_>>();
             let number = |value: &str| value.parse::<u8>().map_err(|_| "Invalid numpad MIDI value");
@@ -152,10 +168,15 @@ impl FromStr for NumpadConfig {
                     sources[index] = PadSources { on: ValueSource::parse(on_source)?, off: ValueSource::parse(off_source)? };
                     NumpadBinding::Cc { controller: number(controller)?, on: number(on)?, off: number(off)?, toggle: toggle(mode)? }
                 },
+                ["cc", controller, on, off, mode, on_source, off_source, send_on, send_off] => {
+                    sources[index] = PadSources { on: ValueSource::parse(on_source)?, off: ValueSource::parse(off_source)? };
+                    cc_events[index] = CcEvents { on: toggle(send_on)?, off: toggle(send_off)? };
+                    NumpadBinding::Cc { controller: number(controller)?, on: number(on)?, off: number(off)?, toggle: toggle(mode)? }
+                },
                 _ => return Err(format!("Invalid numpad key {index}")),
             };
         }
-        let config = Self { keys, sources };
+        let config = Self { keys, sources, cc_events };
         config.validate()?;
         Ok(config)
     }
@@ -168,17 +189,35 @@ pub(crate) struct NumpadState {
     active: [[bool; NUMPAD_KEYS]; 2],
     blocked: [[bool; NUMPAD_KEYS]; 2],
     last_cc: [[Option<u8>; NUMPAD_KEYS]; 2],
+    routes: [NumpadRoute; 2],
 }
 
 pub fn validate_numpad_configurations(
     configs: [NumpadConfig; 2], mappings: [OutputMapping; 6], multiplayer: bool,
 ) -> Result<(), String> {
+    validate_numpad_routing(configs, mappings, multiplayer, [1, 2], &Default::default())
+}
+
+pub fn validate_numpad_routing(
+    configs: [NumpadConfig; 2], mappings: [OutputMapping; 6], multiplayer: bool,
+    keyboard_channels: [u8; 2], routes: &[NumpadRoute; 2],
+) -> Result<(), String> {
     for config in configs { config.validate()?; }
+    let channels = std::array::from_fn::<_, 2, _>(|player| routes[player].channel
+        .unwrap_or(if multiplayer { keyboard_channels[player] } else { 1 }));
+    if channels.iter().any(|channel| !(1..=16).contains(channel)) {
+        return Err("Numpad MIDI channel must be between 1 and 16".into());
+    }
     for player in 0..2 {
         for digit in 0..NUMPAD_KEYS {
             let Some(cc) = configs[player].keys[digit].cc() else { continue };
             for other_player in 0..2 {
-                if multiplayer && other_player != player { continue; }
+                let same_output = match (&routes[player].destination, &routes[other_player].destination) {
+                    (None, None) => !multiplayer || other_player == player,
+                    (Some(a), Some(b)) => a == b && (a != crate::midi::NUMPAD_VIRTUAL_OUTPUT || player == other_player),
+                    _ => false,
+                };
+                if !same_output || channels[player] != channels[other_player] { continue; }
                 for other_digit in 0..NUMPAD_KEYS {
                     if (other_player, other_digit) > (player, digit)
                         && configs[other_player].keys[other_digit].cc() == Some(cc)
@@ -188,7 +227,10 @@ pub fn validate_numpad_configurations(
                 }
             }
             for ((_, source), mapping) in BowModeView::MAPPING_SLOTS.into_iter().zip(mappings) {
+                if routes[player].destination.is_some() { continue; }
                 if multiplayer && source.index() != player { continue; }
+                let keyboard_channel = if multiplayer { keyboard_channels[source.index()] } else { 1 };
+                if channels[player] != keyboard_channel { continue; }
                 if [mapping.expression, mapping.modulation, mapping.multitouch_distance, mapping.multitouch_area]
                     .contains(&OutputDestination::Cc(cc))
                 {
@@ -202,15 +244,52 @@ pub fn validate_numpad_configurations(
 
 impl Instrument {
     pub fn numpad_configs(&self) -> [NumpadConfig; 2] { self.numpad.configs }
+    pub fn numpad_routes(&self) -> [NumpadRoute; 2] { self.numpad.routes.clone() }
+    pub fn numpad_output_choices(&self) -> Vec<String> { self.midi_port.numpad_output_choices() }
+
+    pub fn set_numpad_route(&mut self, player: usize, route: NumpadRoute) -> Result<(), String> {
+        if player >= 2 { return Err("Invalid numpad player".into()); }
+        if route.channel.is_some_and(|channel| !(1..=16).contains(&channel)) {
+            return Err("Numpad MIDI channel must be between 1 and 16".into());
+        }
+        if route.destination.as_ref().is_some_and(|name| name.is_empty()) {
+            return Err("Numpad MIDI destination cannot be empty".into());
+        }
+        if self.numpad.routes[player] == route { return Ok(()); }
+        let mut routes = self.numpad.routes.clone();
+        routes[player] = route.clone();
+        validate_numpad_routing(self.numpad.configs, self.output_mappings(), self.multiplayer_enabled(),
+            [self.player_channel(0).expect("player 1"), self.player_channel(1).expect("player 2")], &routes)?;
+        self.reset_numpad_player(player);
+        if self.numpad.routes[player].destination != route.destination {
+            self.midi_port.configure_numpad_output(player, route.destination.as_deref())?;
+        }
+        self.numpad.routes[player] = route;
+        Ok(())
+    }
+
+    fn numpad_channel(&self, player: usize) -> u8 {
+        self.numpad.routes[player].channel.unwrap_or_else(|| {
+            if self.multiplayer_enabled() { self.player_channel(player).expect("valid numpad player") } else { 1 }
+        })
+    }
 
     pub fn set_numpad_configs(&mut self, configs: [NumpadConfig; 2]) -> Result<(), String> {
-        validate_numpad_configurations(configs, self.output_mappings(), self.multiplayer_enabled())?;
+        self.validate_numpad_routing(configs, self.output_mappings(), self.multiplayer_enabled())?;
         if configs != self.numpad.configs {
             self.reset_numpad();
             self.numpad.configs = configs;
         }
 
         Ok(())
+    }
+
+    pub(crate) fn validate_numpad_routing(
+        &self, configs: [NumpadConfig; 2], mappings: [OutputMapping; 6], multiplayer: bool,
+    ) -> Result<(), String> {
+        validate_numpad_routing(configs, mappings, multiplayer,
+            [self.player_channel(0).expect("player 1"), self.player_channel(1).expect("player 2")],
+            &self.numpad.routes)
     }
 
     pub(crate) fn numpad_has_active(&self) -> bool {
@@ -241,7 +320,7 @@ impl Instrument {
             !self.numpad.active[player][digit]
         } else { down };
         if !desired && !self.numpad.active[player][digit] { return true; }
-        if desired {
+        if desired && (!matches!(binding, NumpadBinding::Cc { .. }) || self.numpad.configs[player].cc_events[digit].on) {
             let source = self.numpad.configs[player].sources[digit].on;
             if self.numpad_value(player, source, 127, 127).is_none() {
                 return true;
@@ -263,6 +342,15 @@ impl Instrument {
 
     fn send_numpad(&mut self, player: usize, digit: usize, binding: NumpadBinding, active: bool, safety: bool) {
         let sources = self.numpad.configs[player].sources[digit];
+        let events = self.numpad.configs[player].cc_events[digit];
+        if matches!(binding, NumpadBinding::Cc { .. })
+            && (if active { !events.on } else { !events.off || (safety && !events.on) })
+        {
+            let owner = (player * NUMPAD_KEYS + digit) as u8;
+            self.midi_port.cancel_numpad_cc_live(owner);
+            self.numpad.last_cc[player][digit] = None;
+            return;
+        }
         let value = match binding {
             NumpadBinding::Note { velocity, .. } if active =>
                 self.numpad_value(player, sources.on, velocity, 127).map(|value| value.max(1)),
@@ -274,22 +362,24 @@ impl Instrument {
             _ => None,
         };
         let previous = self.selected_surface();
-        if self.multiplayer_enabled() { self.select_surface(Self::player_source(player)); }
+        self.select_surface(Self::player_source(player));
         let owner = (player * NUMPAD_KEYS + digit) as u8;
+        let channel = self.numpad_channel(player);
+        let dedicated = self.numpad.routes[player].destination.is_some();
         match binding {
             NumpadBinding::Disabled => {}
             NumpadBinding::Note { note, .. } => {
-                if active { self.midi_port.note_on_key(owner, note, value.expect("validated pad value")); }
-                else { self.midi_port.note_off_key(owner, note); }
+                if active { self.midi_port.numpad_note_on(owner, note, value.expect("validated pad value"), channel, dedicated); }
+                else { self.midi_port.numpad_note_off(owner, note, channel, dedicated); }
             }
             NumpadBinding::Cc { controller, .. } => {
                 self.midi_port.cancel_numpad_cc_live(owner);
                 let value = value.expect("CC value");
-                self.midi_port.set_control_change(controller, value);
+                self.midi_port.send_numpad_message(player, dedicated, [0xB0 | (channel - 1), controller, value]);
                 self.numpad.last_cc[player][digit] = active.then_some(value);
             }
         }
-        if self.multiplayer_enabled() { self.select_surface(previous); }
+        self.select_surface(previous);
     }
 
     pub(crate) fn update_numpad_axes(&mut self, source: ControlSource) {
@@ -297,14 +387,17 @@ impl Instrument {
         for digit in 0..NUMPAD_KEYS {
             if !self.numpad.active[player][digit] { continue; }
             let NumpadBinding::Cc { controller, .. } = self.numpad.configs[player].keys[digit] else { continue };
+            if !self.numpad.configs[player].cc_events[digit].on { continue; }
             let source = self.numpad.configs[player].sources[digit].on;
             if source == ValueSource::Fixed { continue; }
             let Some(value) = self.numpad_value(player, source, 127, 127) else { continue };
             if self.numpad.last_cc[player][digit] == Some(value) { continue; }
             let previous = self.selected_surface();
-            if self.multiplayer_enabled() { self.select_surface(Self::player_source(player)); }
-            self.midi_port.set_numpad_cc_live((player * NUMPAD_KEYS + digit) as u8, controller, value);
-            if self.multiplayer_enabled() { self.select_surface(previous); }
+            self.select_surface(Self::player_source(player));
+            let channel = self.numpad_channel(player);
+            let dedicated = self.numpad.routes[player].destination.is_some();
+            self.midi_port.numpad_cc_live((player * NUMPAD_KEYS + digit) as u8, controller, value, channel, dedicated);
+            self.select_surface(previous);
             self.numpad.last_cc[player][digit] = Some(value);
         }
     }
@@ -344,6 +437,7 @@ mod tests {
             assert_eq!(config.keys[1], NumpadBinding::Cc { controller: 8, on: 127, off: 0, toggle: true });
             assert_eq!(config.keys[10..], [NumpadBinding::Disabled; 2]);
             assert_eq!(config.sources, [PadSources::default(); NUMPAD_KEYS]);
+            assert_eq!(config.cc_events, [CcEvents::default(); NUMPAD_KEYS]);
             config.keys[11] = NumpadBinding::Note { note: 127, velocity: 1, toggle: true };
             assert_eq!(config.to_string().parse::<NumpadConfig>().unwrap(), config);
         }
@@ -356,8 +450,29 @@ mod tests {
         config.sources[1].on = ValueSource::Y;
         config.keys[10] = NumpadBinding::Cc { controller: 8, on: 127, off: 0, toggle: false };
         config.sources[10] = PadSources { on: ValueSource::X, off: ValueSource::Y };
+        config.cc_events[10].off = false;
         assert_eq!(config.to_string().parse::<NumpadConfig>().unwrap(), config);
         config.sources[0].on = ValueSource::X;
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn cc_conflicts_follow_actual_keypad_channels_and_destinations() {
+        let mut configs = [NumpadConfig::default(); 2];
+        let cc = NumpadBinding::Cc { controller: 11, on: 100, off: 0, toggle: false };
+        configs[0].keys[0] = cc;
+        let mappings = [OutputMapping::default(); 6];
+        let mut routes = [NumpadRoute::default(), NumpadRoute::default()];
+        assert!(validate_numpad_routing(configs, mappings, false, [1, 2], &routes).is_err());
+        routes[0].channel = Some(2);
+        assert!(validate_numpad_routing(configs, mappings, false, [1, 2], &routes).is_ok());
+        configs[1].keys[0] = cc;
+        routes[1].channel = Some(2);
+        assert!(validate_numpad_routing(configs, mappings, false, [1, 2], &routes).is_err());
+        routes[0].destination = Some(crate::midi::NUMPAD_VIRTUAL_OUTPUT.into());
+        routes[1].destination = Some(crate::midi::NUMPAD_VIRTUAL_OUTPUT.into());
+        assert!(validate_numpad_routing(configs, mappings, false, [1, 2], &routes).is_ok());
+        configs[0].keys[1] = cc;
+        assert!(validate_numpad_routing(configs, mappings, false, [1, 2], &routes).is_err());
     }
 }

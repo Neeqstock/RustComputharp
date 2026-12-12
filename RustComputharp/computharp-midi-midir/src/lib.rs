@@ -2,6 +2,8 @@
 //! Implements the MidiPort trait for sending MIDI note on/off, pressure, modulation, etc.
 
 use computharp_core::midi::{MidiOutputSelections, MidiPort};
+#[cfg(target_os = "linux")]
+use computharp_core::midi::NUMPAD_VIRTUAL_OUTPUT;
 use computharp_core::view_model::ControlSource;
 use midir::{MidiOutput, MidiOutputConnection, MidiOutputPort};
 #[cfg(target_os = "linux")]
@@ -137,6 +139,8 @@ pub struct MidirPort {
     player_connections: Option<[MidiOutputConnection; 2]>,
     player_names: [Option<String>; 2],
     multiplayer_output_enabled: bool,
+    numpad_connections: [Option<MidiOutputConnection>; 2],
+    numpad_names: [Option<String>; 2],
 }
 
 impl MidirPort {
@@ -150,6 +154,8 @@ impl MidirPort {
             player_connections: None,
             player_names: [None, None],
             multiplayer_output_enabled: false,
+            numpad_connections: [None, None],
+            numpad_names: [None, None],
         };
         this.refresh_ports()?;
         Ok(this)
@@ -233,8 +239,9 @@ impl MidirPort {
     fn create_player_outputs(&self) -> Result<([MidiOutputConnection; 2], [Option<String>; 2]), String> {
         let first = self.ports.iter().position(|(_, name)| Some(name) == self.current_port_name.as_ref())
             .ok_or("The current MIDI output is no longer available")?;
-        let second = self.ports.iter().position(|(_, name)| name != &self.ports[first].1)
-            .ok_or("Multiplayer needs two MIDI destinations; create two loopback ports and restart or refresh outputs")?;
+        let second = self.ports.iter().position(|(_, name)| {
+            name != &self.ports[first].1 && !self.numpad_names.iter().flatten().any(|pad| pad == name)
+        }).ok_or("Multiplayer needs two MIDI destinations not used by a numpad; create loopback ports and refresh outputs")?;
         let connect = |index: usize| -> Result<MidiOutputConnection, String> {
             MidiOutput::new("Computharp").map_err(|error| error.to_string())?
                 .connect(&self.ports[index].0, "Computharp").map_err(|error| error.to_string())
@@ -245,6 +252,62 @@ impl MidirPort {
 }
 
 impl MidiPort for MidirPort {
+    fn numpad_output_choices(&self) -> Vec<String> {
+        #[cfg(target_os = "linux")]
+        { vec![NUMPAD_VIRTUAL_OUTPUT.into()] }
+        #[cfg(not(target_os = "linux"))]
+        { self.ports.iter().map(|(_, name)| name.clone()).collect() }
+    }
+
+    fn configure_numpad_output(&mut self, player: usize, destination: Option<&str>) -> Result<(), String> {
+        if player >= 2 { return Err("Invalid numpad player".into()); }
+        if self.numpad_names[player].as_deref() == destination { return Ok(()); }
+        let Some(destination) = destination else {
+            self.numpad_connections[player] = None;
+            self.numpad_names[player] = None;
+            return Ok(());
+        };
+        #[cfg(target_os = "linux")]
+        let connection = {
+            if destination != NUMPAD_VIRTUAL_OUTPUT {
+                return Err("Linux numpads use dedicated virtual MIDI outputs".into());
+            }
+            let client = format!("Computharp Keypad KB{}", player + 1);
+            MidiOutput::new(&client).map_err(|error| error.to_string())?
+                .create_virtual("Keypad output")
+                .map_err(|error| format!("Could not create numpad MIDI output: {error}"))?
+        };
+        #[cfg(not(target_os = "linux"))]
+        let connection = {
+            if self.current_port_name.as_deref() == Some(destination)
+                || self.player_names.iter().any(|name| name.as_deref() == Some(destination))
+                || self.numpad_names[1 - player].as_deref() == Some(destination)
+            {
+                return Err("Choose a MIDI port not used by a keyboard or the other numpad; use Keyboard to share its output".into());
+            }
+            let ports = Self::enumerate_ports().map_err(|error| error.to_string())?;
+            let mut matching = ports.iter().filter(|(_, name)| name == destination);
+            let (port, _) = matching.next().ok_or_else(|| format!("MIDI output '{destination}' was not found"))?;
+            if matching.next().is_some() { return Err(format!("MIDI output name '{destination}' is ambiguous")); }
+            MidiOutput::new("Computharp keypad").map_err(|error| error.to_string())?
+                .connect(port, "Computharp keypad")
+                .map_err(|error| format!("Could not connect numpad MIDI output '{destination}': {error}"))?
+        };
+        self.numpad_connections[player] = Some(connection);
+        self.numpad_names[player] = Some(destination.into());
+        Ok(())
+    }
+
+    fn send_numpad_message(&mut self, player: usize, dedicated: bool, message: [u8; 3]) {
+        if !dedicated { self.send(&message); return; }
+        match self.numpad_connections.get_mut(player).and_then(Option::as_mut) {
+            Some(connection) => if let Err(error) = connection.send(&message) {
+                eprintln!("Numpad MIDI send failed: {error}");
+            },
+            None => eprintln!("Cannot send MIDI: numpad output is not connected"),
+        }
+    }
+
     fn set_control_source(&mut self, source: ControlSource) { self.source = source; }
 
     fn set_multiplayer_outputs(&mut self, enabled: bool) -> Result<(), String> {
@@ -253,6 +316,10 @@ impl MidiPort for MidirPort {
             #[cfg(not(target_os = "linux"))]
             self.refresh_ports().map_err(|error| error.to_string())?;
             let (connections, names) = self.create_player_outputs()?;
+            #[cfg(not(target_os = "linux"))]
+            if names.iter().flatten().any(|name| self.numpad_names.iter().flatten().any(|pad| pad == name)) {
+                return Err("A multiplayer output is already used by a numpad".into());
+            }
             self.player_connections = Some(connections);
             self.player_names = names;
         }
@@ -340,6 +407,12 @@ impl MidiPort for MidirPort {
     }
 
     fn restore_output_selections(&mut self, selections: &MidiOutputSelections) -> Result<(), String> {
+        #[cfg(not(target_os = "linux"))]
+        if selections.shared.iter().chain(selections.players.iter().flatten())
+            .any(|name| self.numpad_names.iter().flatten().any(|pad| pad == name))
+        {
+            return Err("A keyboard output is already used by a numpad".into());
+        }
         #[cfg(target_os = "linux")]
         if selections.players.is_some() {
             return Err("Linux multiplayer outputs are fixed virtual sources; use a MIDI patchbay".into());
@@ -418,6 +491,11 @@ impl MidiPort for MidirPort {
     fn set_output_device(&mut self, index: usize) -> bool {
         if index >= self.ports.len() {
             eprintln!("MIDI output index {index} is out of range");
+            return false;
+        }
+        #[cfg(not(target_os = "linux"))]
+        if self.numpad_names.iter().flatten().any(|name| name == &self.ports[index].1) {
+            eprintln!("MIDI output is already used by a numpad");
             return false;
         }
         if self.multiplayer_output_enabled {

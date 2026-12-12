@@ -8,9 +8,40 @@ pub struct MidiOutputSelections {
     pub players: Option<[String; 2]>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct NumpadRoute {
+    /// None follows the keyboard's channel.
+    pub channel: Option<u8>,
+    /// None follows the keyboard's output.
+    pub destination: Option<String>,
+}
+
+pub const NUMPAD_VIRTUAL_OUTPUT: &str = "Dedicated virtual output";
+
 /// Trait for MIDI output ports.
 /// Converted from NITHdmis.Modules.MIDI.IMidiModule.
 pub trait MidiPort: Send + 'static {
+    fn numpad_output_choices(&self) -> Vec<String> { Vec::new() }
+    fn configure_numpad_output(&mut self, _player: usize, destination: Option<&str>) -> Result<(), String> {
+        if destination.is_some() { Err("This MIDI backend does not support separate numpad outputs".into()) }
+        else { Ok(()) }
+    }
+    fn send_numpad_message(&mut self, _player: usize, dedicated: bool, message: [u8; 3]) {
+        if dedicated { eprintln!("Cannot send MIDI: separate numpad output is unsupported"); }
+        else { self.send_message(message[0], message[1], message[2]); }
+    }
+    fn numpad_note_on(&mut self, owner: u8, note: u8, velocity: u8, channel: u8, dedicated: bool) {
+        self.send_numpad_message(usize::from(owner) / crate::numpad::NUMPAD_KEYS, dedicated,
+            [0x90 | (channel - 1), note, velocity]);
+    }
+    fn numpad_note_off(&mut self, owner: u8, note: u8, channel: u8, dedicated: bool) {
+        self.send_numpad_message(usize::from(owner) / crate::numpad::NUMPAD_KEYS, dedicated,
+            [0x90 | (channel - 1), note, 0]);
+    }
+    fn numpad_cc_live(&mut self, owner: u8, controller: u8, value: u8, channel: u8, dedicated: bool) {
+        self.send_numpad_message(usize::from(owner) / crate::numpad::NUMPAD_KEYS, dedicated,
+            [0xB0 | (channel - 1), controller, value]);
+    }
     fn set_control_source(&mut self, _source: crate::view_model::ControlSource) {}
     fn set_multiplayer_outputs(&mut self, enabled: bool) -> Result<(), String> {
         if enabled { Err("This MIDI backend does not support separate multiplayer outputs".into()) }
