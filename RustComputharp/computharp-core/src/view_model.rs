@@ -45,6 +45,7 @@ pub struct KeyboardView {
     pub rows: Vec<Vec<KeyView>>,
     pub fun_keys: Vec<KeyView>,
     pub numpad: crate::numpad::NumpadConfig,
+    pub numpad_appearance: [crate::numpad::PadAppearance; crate::numpad::NUMPAD_KEYS],
 }
 
 #[derive(Debug, Clone)]
@@ -324,6 +325,7 @@ impl ViewModel {
                 rows: Vec::new(),
                 fun_keys: Vec::new(),
                 numpad: Default::default(),
+                numpad_appearance: Default::default(),
             },
             secondary_keyboard: KeyboardView {
                 id: KeyboardId::Secondary,
@@ -334,6 +336,7 @@ impl ViewModel {
                 rows: Vec::new(),
                 fun_keys: Vec::new(),
                 numpad: Default::default(),
+                numpad_appearance: Default::default(),
             },
             keyboard_display: KeyboardDisplay::default(),
             layout_preset: LayoutPreset::Computharp,

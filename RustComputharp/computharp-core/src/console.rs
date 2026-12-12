@@ -114,7 +114,7 @@ impl ConsoleScreen {
             Self::Multiplayer => "Multiplayer",
             Self::Numpad => "Numpad MIDI",
             Self::NumpadCcBehavior => "CC behavior",
-            Self::NumpadRouting => "Numpad routing",
+            Self::NumpadRouting => "Numpad routing & look",
             Self::RowOffsets => "Row offsets",
             _ => ROOT_ENTRIES.iter().find(|entry| entry.screen == self)
                 .expect("root menu screen").label,
@@ -127,7 +127,7 @@ impl ConsoleScreen {
             Self::Multiplayer => "multiplayer",
             Self::Numpad => "numpad",
             Self::NumpadCcBehavior => "CC behavior",
-            Self::NumpadRouting => "numpad routing",
+            Self::NumpadRouting => "numpad routing & look",
             Self::RowOffsets => "row offsets",
             _ => ROOT_ENTRIES.iter().find(|entry| entry.screen == self)
                 .expect("root menu screen").path,
@@ -181,7 +181,17 @@ enum EditPurpose {
     Rename,
     ImportFile,
     ExportFile,
+    NumpadName,
+    NumpadRgb,
 }
+
+const PAD_COLORS: [(&str, Option<[u8; 3]>); 10] = [
+    ("Default", None), ("Red", Some([220, 65, 65])), ("Orange", Some([230, 135, 55])),
+    ("Yellow", Some([225, 200, 65])), ("Green", Some([75, 180, 95])),
+    ("Cyan", Some([65, 180, 190])), ("Blue", Some([75, 125, 220])),
+    ("Purple", Some([155, 95, 205])), ("Pink", Some([225, 110, 165])),
+    ("White", Some([225, 225, 225])),
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TextEdit {
@@ -266,6 +276,9 @@ enum Row {
     NumpadOffSource,
     NumpadChannel,
     NumpadOutput,
+    NumpadName,
+    NumpadColor,
+    NumpadRgb,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -442,12 +455,16 @@ impl Instrument {
         match key {
             EditKey::Char(c) => {
                 let is_path = matches!(edit.purpose, EditPurpose::ImportFile | EditPurpose::ExportFile);
-                let allowed = if is_path {
+                let allowed = if edit.purpose == EditPurpose::NumpadRgb {
+                    c.is_ascii_hexdigit()
+                } else if is_path || edit.purpose == EditPurpose::NumpadName {
                     !c.is_control()
                 } else {
                     c.is_alphanumeric() || matches!(c, ' ' | '-' | '_')
                 };
-                let limit = if is_path { MAX_PATH_CHARS } else { MAX_NAME_CHARS };
+                let limit = if is_path { MAX_PATH_CHARS } else if edit.purpose == EditPurpose::NumpadName {
+                    crate::numpad::MAX_PAD_NAME_CHARS
+                } else if edit.purpose == EditPurpose::NumpadRgb { 6 } else { MAX_NAME_CHARS };
                 if allowed && edit.value.chars().count() < limit {
                     edit.value.push(c);
                 }
@@ -458,6 +475,31 @@ impl Instrument {
             EditKey::Cancel => self.console.edit = None,
             EditKey::Enter => {
                 let TextEdit { purpose, source, value } = edit.clone();
+                if matches!(purpose, EditPurpose::NumpadName | EditPurpose::NumpadRgb) {
+                    let mut appearance = self.numpad_appearance();
+                    let pad = &mut appearance[self.console.numpad_player][self.console.numpad_digit];
+                    if purpose == EditPurpose::NumpadName {
+                        pad.name = value.trim().to_string();
+                    } else if value.is_empty() {
+                        pad.color = None;
+                    } else {
+                        if value.len() != 6 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                            self.console.message = Some("Enter six hexadecimal digits (RRGGBB), or leave blank for default".into());
+                            return;
+                        }
+                        let number = u32::from_str_radix(&value, 16).expect("validated hexadecimal color");
+                        pad.color = Some([(number >> 16) as u8, (number >> 8) as u8, number as u8]);
+                    }
+                    match self.set_numpad_appearance(appearance) {
+                        Ok(()) => {
+                            self.console.edit = None;
+                            self.console.message = None;
+                            self.console.events.push(ConsoleEvent::SettingsChanged);
+                        }
+                        Err(error) => self.console.message = Some(error),
+                    }
+                    return;
+                }
                 if value.trim().is_empty() {
                     self.console.message = Some(if matches!(purpose, EditPurpose::ImportFile | EditPurpose::ExportFile) {
                         "Type a file path first".into()
@@ -521,7 +563,8 @@ impl Instrument {
                     NumpadBinding::Cc { .. }) { Row::NumpadCcBehaviorMenu } else { Row::NumpadToggle },
                 Row::NumpadOnSource, Row::NumpadOffSource],
             ConsoleScreen::NumpadCcBehavior => vec![Row::NumpadToggle, Row::NumpadSendOn, Row::NumpadSendOff],
-            ConsoleScreen::NumpadRouting => vec![Row::NumpadPlayer, Row::NumpadChannel, Row::NumpadOutput],
+            ConsoleScreen::NumpadRouting => vec![Row::NumpadPlayer, Row::NumpadChannel, Row::NumpadOutput,
+                Row::NumpadDigit, Row::NumpadName, Row::NumpadColor, Row::NumpadRgb],
             ConsoleScreen::Mappings => vec![
                 Row::MappingPick, Row::MappingLoad, Row::MappingSaveAs, Row::MappingDuplicate,
                 Row::MappingRename, Row::MappingDelete, Row::MappingImport, Row::MappingExport,
@@ -682,6 +725,17 @@ impl Instrument {
                 Some(Row::NumpadMenu) => self.console_go(ConsoleScreen::Numpad, 0),
                 Some(Row::NumpadCcBehaviorMenu) => self.console_go(ConsoleScreen::NumpadCcBehavior, 0),
                 Some(Row::NumpadRoutingMenu) => self.console_go(ConsoleScreen::NumpadRouting, 0),
+                Some(row @ (Row::NumpadName | Row::NumpadRgb)) => {
+                    let appearance = self.numpad_appearance();
+                    let pad = &appearance[self.console.numpad_player][self.console.numpad_digit];
+                    let (purpose, value) = if row == Row::NumpadName {
+                        (EditPurpose::NumpadName, pad.name.clone())
+                    } else {
+                        (EditPurpose::NumpadRgb, pad.color.map_or_else(String::new, |[r, g, b]| format!("{r:02X}{g:02X}{b:02X}")))
+                    };
+                    self.console.message = None;
+                    self.console.edit = Some(TextEdit { purpose, source: None, value });
+                }
                 Some(Row::RowOffsetsMenu) => self.console_go(ConsoleScreen::RowOffsets, 0),
                 Some(Row::ResetRowOffsets) => match self.set_layout(self.h_rule, self.v_rule, [0; ROW_COUNT]) {
                     Ok(()) => self.console.events.push(ConsoleEvent::SettingsChanged),
@@ -691,6 +745,7 @@ impl Instrument {
                     | Row::NumpadToggle | Row::NumpadOnSource | Row::NumpadOffSource
                     | Row::NumpadSendOn | Row::NumpadSendOff
                     | Row::NumpadChannel | Row::NumpadOutput) => { self.console_adjust(1); }
+                Some(Row::NumpadColor) => { self.console_adjust(1); }
                 Some(Row::MultiplayerEnabled | Row::PlayerOneMode | Row::PlayerTwoMode) => {
                     self.console_adjust(1);
                 }
@@ -760,6 +815,25 @@ impl Instrument {
                     route.destination = if next == 0 { None } else { Some(choices[next - 1].clone()) };
                 }
                 match self.set_numpad_route(player, route) {
+                    Ok(()) => {
+                        self.console.message = None;
+                        self.console.events.push(ConsoleEvent::SettingsChanged);
+                    }
+                    Err(error) => self.console.message = Some(error),
+                }
+                true
+            }
+            Row::NumpadColor => {
+                let mut appearance = self.numpad_appearance();
+                let pad = &mut appearance[self.console.numpad_player][self.console.numpad_digit];
+                let current = PAD_COLORS.iter().position(|(_, color)| *color == pad.color);
+                let next = match current {
+                    Some(index) => (index as i32 + sign).rem_euclid(PAD_COLORS.len() as i32) as usize,
+                    None if sign < 0 => PAD_COLORS.len() - 1,
+                    None => 0,
+                };
+                pad.color = PAD_COLORS[next].1;
+                match self.set_numpad_appearance(appearance) {
                     Ok(()) => {
                         self.console.message = None;
                         self.console.events.push(ConsoleEvent::SettingsChanged);
@@ -1119,7 +1193,7 @@ impl Instrument {
                 }
                 true
             }
-            Row::RowOffsetsMenu | Row::ResetRowOffsets | Row::NumpadMenu | Row::NumpadCcBehaviorMenu | Row::NumpadRoutingMenu | Row::MultiplayerMenu | Row::MappingLoad | Row::MappingSaveAs | Row::MappingDuplicate | Row::MappingRename
+            Row::RowOffsetsMenu | Row::ResetRowOffsets | Row::NumpadMenu | Row::NumpadCcBehaviorMenu | Row::NumpadRoutingMenu | Row::NumpadName | Row::NumpadRgb | Row::MultiplayerMenu | Row::MappingLoad | Row::MappingSaveAs | Row::MappingDuplicate | Row::MappingRename
             | Row::MappingDelete | Row::MappingImport | Row::MappingExport => false,
             Row::Apply | Row::Reset | Row::Refresh | Row::Disconnect | Row::ApplyInput
             | Row::ResetInput | Row::LearnX | Row::LearnY => false,
@@ -1270,7 +1344,7 @@ impl Instrument {
                     Row::MultiplayerMenu => entry("Multiplayer", None, false, false),
                     Row::NumpadMenu => entry("Numpad MIDI", None, false, false),
                     Row::NumpadCcBehaviorMenu => entry("CC behavior", None, false, false),
-                    Row::NumpadRoutingMenu => entry("Numpad routing", None, false, false),
+                    Row::NumpadRoutingMenu => entry("Numpad routing & look", None, false, false),
                     Row::NumpadPlayer => entry("Keyboard", Some(format!("KB{}", self.console.numpad_player + 1)), true, false),
                     Row::NumpadDigit => entry("Key", Some(crate::numpad::numpad_key_label(self.console.numpad_digit)), true, false),
                     Row::NumpadChannel => entry("MIDI channel",
@@ -1279,6 +1353,16 @@ impl Instrument {
                     Row::NumpadOutput => entry("MIDI output",
                         Some(self.numpad_routes()[self.console.numpad_player].destination
                             .clone().unwrap_or_else(|| "Keyboard".into())), true, false),
+                    Row::NumpadName | Row::NumpadColor | Row::NumpadRgb => {
+                        let appearance = self.numpad_appearance();
+                        let pad = &appearance[self.console.numpad_player][self.console.numpad_digit];
+                        match row {
+                            Row::NumpadName => entry("Key name", Some(if pad.name.is_empty() { "(automatic)".into() } else { pad.name.clone() }), false, false),
+                            Row::NumpadColor => entry("Key color", Some(PAD_COLORS.iter()
+                                .find(|(_, color)| *color == pad.color).map_or("Custom", |(name, _)| *name).into()), true, false),
+                            _ => entry("Custom RGB", Some(pad.color.map_or_else(|| "Default".into(), |[r, g, b]| format!("#{r:02X}{g:02X}{b:02X}"))), false, false),
+                        }
+                    }
                     Row::NumpadSendOn | Row::NumpadSendOff => {
                         let config = self.numpad_configs()[self.console.numpad_player];
                         let digit = self.console.numpad_digit;
@@ -1355,7 +1439,7 @@ impl Instrument {
                 .map(|entry| vec![entry.help.to_string()]).unwrap_or_default(),
             ConsoleScreen::Keyboard => vec![
                 "1-6 Display: labels, alignment, profile, legends and colors.".into(),
-                "7-8 Performance: multiplayer and numpad MIDI.".into(),
+                "7-9 Performance: multiplayer, numpad MIDI and routing / look.".into(),
             ],
             ConsoleScreen::NumpadCcBehavior => vec![format!("KB{} / key {}",
                 self.console.numpad_player + 1, crate::numpad::numpad_key_label(self.console.numpad_digit))],
@@ -1390,6 +1474,8 @@ impl Instrument {
                 EditPurpose::Rename => "rename to",
                 EditPurpose::ImportFile => "import path",
                 EditPurpose::ExportFile => "export path",
+                EditPurpose::NumpadName => "key name (blank = automatic)",
+                EditPurpose::NumpadRgb => "RGB hex RRGGBB (blank = default)",
             }.to_string(), edit.value.clone())),
             preview: self.console_preview(),
         }
@@ -1537,7 +1623,7 @@ impl Row {
             Self::KeyColors => "Color scheme",
             Self::MultiplayerMenu | Self::MultiplayerEnabled => "Multiplayer",
             Self::NumpadMenu => "Numpad MIDI", Self::NumpadPlayer => "Keyboard",
-            Self::NumpadRoutingMenu => "Numpad routing",
+            Self::NumpadRoutingMenu => "Numpad routing & look",
             Self::NumpadDigit => "Key",
             Self::NumpadKind => "Action", Self::NumpadNumber => "Number",
             Self::NumpadOn => "On value", Self::NumpadOff => "Off value",
@@ -1546,6 +1632,7 @@ impl Row {
             Self::NumpadSendOn => "Send on press", Self::NumpadSendOff => "Send on release",
             Self::NumpadOnSource => "On source", Self::NumpadOffSource => "Off source",
             Self::NumpadChannel => "MIDI channel", Self::NumpadOutput => "MIDI output",
+            Self::NumpadName => "Key name", Self::NumpadColor => "Key color", Self::NumpadRgb => "Custom RGB",
             Self::PlayerOneMode => "KB1 / Touchpad mode",
             Self::PlayerTwoMode => "KB2 / PMP mode",
             Self::PlayerOneChannel => "KB1 channel",
@@ -1761,8 +1848,9 @@ mod tests {
         instrument.console_input(ConsoleKey::Digit(7));
         assert_eq!(instrument.console.screen, ConsoleScreen::NumpadCcBehavior);
         assert_eq!(instrument.console_view().entries[2].label, "Send on release");
-        instrument.console_input(ConsoleKey::Digit(3));
         assert!(!instrument.numpad_configs()[0].cc_events[0].off);
+        instrument.console_input(ConsoleKey::Digit(3));
+        assert!(instrument.numpad_configs()[0].cc_events[0].off);
         assert!(instrument.take_console_events().contains(&ConsoleEvent::SettingsChanged));
         instrument.console_input(ConsoleKey::Digit(1));
         assert_eq!(instrument.console_view().entries[2].label, "Send on deactivate");
@@ -1787,6 +1875,34 @@ mod tests {
         assert_eq!(instrument.numpad_routes()[1].channel, Some(1));
         assert_eq!(instrument.numpad_routes()[1].destination, None);
         assert!(instrument.take_console_events().contains(&ConsoleEvent::SettingsChanged));
+    }
+
+    #[test]
+    fn numpad_appearance_edits_name_palette_and_rgb_per_keyboard() {
+        let mut instrument = Instrument::new(Box::new(SilentMidi));
+        instrument.set_console_active(true);
+        instrument.console_input(ConsoleKey::Digit(8));
+        instrument.console_input(ConsoleKey::Digit(9));
+        instrument.console_input(ConsoleKey::Digit(4));
+        instrument.console_input(ConsoleKey::Digit(5));
+        for ch in "Record!".chars() { instrument.console_edit_key(EditKey::Char(ch)); }
+        instrument.console_edit_key(EditKey::Enter);
+        instrument.console_input(ConsoleKey::Digit(6));
+        assert_eq!(instrument.numpad_appearance()[0][1].name, "Record!");
+        assert_eq!(instrument.numpad_appearance()[0][1].color, Some([220, 65, 65]));
+        instrument.console_input(ConsoleKey::Digit(7));
+        for _ in 0..6 { instrument.console_edit_key(EditKey::Backspace); }
+        for ch in "0A10FF".chars() { instrument.console_edit_key(EditKey::Char(ch)); }
+        instrument.console_edit_key(EditKey::Enter);
+        assert_eq!(instrument.numpad_appearance()[0][1].color, Some([10, 16, 255]));
+        instrument.console_input(ConsoleKey::Digit(1));
+        assert_eq!(instrument.numpad_appearance()[1][1], Default::default());
+        assert!(instrument.take_console_events().contains(&ConsoleEvent::SettingsChanged));
+        instrument.console_input(ConsoleKey::Digit(7));
+        instrument.console_edit_key(EditKey::Char('A'));
+        instrument.console_edit_key(EditKey::Enter);
+        assert!(instrument.console_editing());
+        assert!(instrument.console.message.as_deref().unwrap().contains("six hexadecimal"));
     }
 
     impl MidiPort for SilentMidi {

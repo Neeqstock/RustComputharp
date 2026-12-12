@@ -1779,6 +1779,7 @@ mod tests {
             (LayoutPreset::GuitarBass, [[60, 61, 62], [65, 66, 67], [70, 71, 72]]),
             (LayoutPreset::WickiHayden, [[60, 62, 64], [65, 67, 69], [70, 72, 74]]),
             (LayoutPreset::ViolinMandolin, [[60, 61, 62], [67, 68, 69], [74, 75, 76]]),
+            (LayoutPreset::Grub, [[60, 64, 68], [59, 63, 67], [58, 62, 66]]),
         ] {
             instrument.set_layout_preset(preset).unwrap();
             assert_eq!(instrument.view_model().layout_preset, preset);

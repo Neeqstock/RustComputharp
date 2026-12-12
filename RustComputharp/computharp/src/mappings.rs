@@ -34,6 +34,8 @@ struct MappingFile {
     pmp_invert_y: bool,
     #[serde(default)]
     numpads: Option<[String; 2]>,
+    #[serde(default)]
+    numpad_appearance: [[settings::PadAppearanceSetting; computharp_core::numpad::NUMPAD_KEYS]; 2],
     #[serde(default, skip_serializing_if = "Option::is_none")]
     configuration: Option<Configuration>,
 }
@@ -187,6 +189,7 @@ fn encode(name: &str, settings: &Settings, complete: bool) -> Result<String, Str
         pmp_invert_x: settings.axis_inversions[1].invert_x,
         pmp_invert_y: settings.axis_inversions[1].invert_y,
         numpads: Some(settings.numpads.map(|config| config.to_string())),
+        numpad_appearance: settings.numpad_appearance.clone(),
         configuration: complete.then(|| Configuration {
             solo_mode: settings.solo_mode.key().into(),
             x_output: settings.x_output,
@@ -271,6 +274,7 @@ fn read_mapping(path: &Path) -> Result<(String, Settings, bool), String> {
             Some(values) => [values[0].parse().map_err(&invalid)?, values[1].parse().map_err(&invalid)?],
             None => Default::default(),
         },
+        numpad_appearance: contents.numpad_appearance,
         axis_inversions: [
             AxisInversion { invert_x: contents.touchpad_invert_x, invert_y: contents.touchpad_invert_y },
             AxisInversion { invert_x: contents.pmp_invert_x, invert_y: contents.pmp_invert_y },
@@ -426,6 +430,11 @@ mod tests {
         numpads[1].sources[4].on = ValueSource::Y;
         Settings {
             numpads,
+            numpad_appearance: {
+                let mut pads: [[settings::PadAppearanceSetting; computharp_core::numpad::NUMPAD_KEYS]; 2] = Default::default();
+                pads[0][3] = settings::PadAppearanceSetting { name: "Loop".into(), color: Some([10, 25, 200]) };
+                pads
+            },
             numpad_routes: [
                 settings::NumpadRouteSetting { channel: Some(10), destination: Some("Dedicated virtual output".into()) },
                 settings::NumpadRouteSetting { channel: Some(3), destination: Some("Synth two".into()) },
@@ -495,6 +504,7 @@ mod tests {
         assert_eq!(loaded.output_mappings, settings.output_mappings);
         assert_eq!(loaded.axis_inversions, settings.axis_inversions);
         assert_eq!(loaded.numpads, settings.numpads);
+        assert_eq!(loaded.numpad_appearance, settings.numpad_appearance);
         assert_eq!(loaded.numpad_routes, settings.numpad_routes);
         assert_eq!((loaded.multiplayer_enabled, loaded.player_modes, loaded.player_channels),
             (settings.multiplayer_enabled, settings.player_modes, settings.player_channels));

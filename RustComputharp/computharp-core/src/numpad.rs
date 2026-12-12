@@ -6,6 +6,22 @@ use std::fmt;
 use std::str::FromStr;
 
 pub const NUMPAD_KEYS: usize = 12;
+pub const MAX_PAD_NAME_CHARS: usize = 12;
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PadAppearance {
+    pub name: String,
+    pub color: Option<[u8; 3]>,
+}
+
+impl PadAppearance {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.name.chars().count() > MAX_PAD_NAME_CHARS || self.name.chars().any(char::is_control) {
+            return Err(format!("Numpad names must be at most {MAX_PAD_NAME_CHARS} printable characters"));
+        }
+        Ok(())
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ValueSource {
@@ -48,7 +64,7 @@ pub struct CcEvents {
 }
 
 impl Default for CcEvents {
-    fn default() -> Self { Self { on: true, off: true } }
+    fn default() -> Self { Self { on: true, off: false } }
 }
 
 pub fn numpad_index(code: u16) -> Option<usize> {
@@ -124,7 +140,7 @@ impl fmt::Display for NumpadConfig {
                 }
                 NumpadBinding::Cc { controller, on, off, toggle } => {
                     write!(f, ";cc:{controller}:{on}:{off}:{toggle}")?;
-                    if self.cc_events[index] != CcEvents::default() {
+                    if self.cc_events[index] != (CcEvents { on: true, off: true }) {
                         write!(f, ":{}:{}:{}:{}", self.sources[index].on.key(), self.sources[index].off.key(),
                             self.cc_events[index].on, self.cc_events[index].off)?;
                     } else if self.sources[index] != PadSources::default() {
@@ -166,6 +182,7 @@ impl FromStr for NumpadConfig {
                 },
                 ["cc", controller, on, off, mode, on_source, off_source] => {
                     sources[index] = PadSources { on: ValueSource::parse(on_source)?, off: ValueSource::parse(off_source)? };
+                    cc_events[index] = CcEvents { on: true, off: true };
                     NumpadBinding::Cc { controller: number(controller)?, on: number(on)?, off: number(off)?, toggle: toggle(mode)? }
                 },
                 ["cc", controller, on, off, mode, on_source, off_source, send_on, send_off] => {
@@ -175,6 +192,9 @@ impl FromStr for NumpadConfig {
                 },
                 _ => return Err(format!("Invalid numpad key {index}")),
             };
+            if matches!(parts.as_slice(), ["cc", _, _, _, _]) {
+                cc_events[index] = CcEvents { on: true, off: true };
+            }
         }
         let config = Self { keys, sources, cc_events };
         config.validate()?;
@@ -190,6 +210,7 @@ pub(crate) struct NumpadState {
     blocked: [[bool; NUMPAD_KEYS]; 2],
     last_cc: [[Option<u8>; NUMPAD_KEYS]; 2],
     routes: [NumpadRoute; 2],
+    appearance: [[PadAppearance; NUMPAD_KEYS]; 2],
 }
 
 pub fn validate_numpad_configurations(
@@ -244,6 +265,12 @@ pub fn validate_numpad_routing(
 
 impl Instrument {
     pub fn numpad_configs(&self) -> [NumpadConfig; 2] { self.numpad.configs }
+    pub fn numpad_appearance(&self) -> [[PadAppearance; NUMPAD_KEYS]; 2] { self.numpad.appearance.clone() }
+    pub fn set_numpad_appearance(&mut self, appearance: [[PadAppearance; NUMPAD_KEYS]; 2]) -> Result<(), String> {
+        for pad in appearance.iter().flatten() { pad.validate()?; }
+        self.numpad.appearance = appearance;
+        Ok(())
+    }
     pub fn numpad_routes(&self) -> [NumpadRoute; 2] { self.numpad.routes.clone() }
     pub fn numpad_output_choices(&self) -> Vec<String> { self.midi_port.numpad_output_choices() }
 
@@ -437,7 +464,7 @@ mod tests {
             assert_eq!(config.keys[1], NumpadBinding::Cc { controller: 8, on: 127, off: 0, toggle: true });
             assert_eq!(config.keys[10..], [NumpadBinding::Disabled; 2]);
             assert_eq!(config.sources, [PadSources::default(); NUMPAD_KEYS]);
-            assert_eq!(config.cc_events, [CcEvents::default(); NUMPAD_KEYS]);
+            assert_eq!(config.cc_events[1], CcEvents { on: true, off: true });
             config.keys[11] = NumpadBinding::Note { note: 127, velocity: 1, toggle: true };
             assert_eq!(config.to_string().parse::<NumpadConfig>().unwrap(), config);
         }
@@ -454,6 +481,18 @@ mod tests {
         assert_eq!(config.to_string().parse::<NumpadConfig>().unwrap(), config);
         config.sources[0].on = ValueSource::X;
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn new_cc_events_and_legacy_events_round_trip_without_changing_behavior() {
+        let legacy = "midi;cc:30:127:0:false;off;off;off;off;off;off;off;off;off;off;off";
+        let legacy: NumpadConfig = legacy.parse().unwrap();
+        assert_eq!(legacy.cc_events[0], CcEvents { on: true, off: true });
+        assert_eq!(legacy.to_string().parse::<NumpadConfig>().unwrap(), legacy);
+        let mut new = NumpadConfig::default();
+        new.keys[0] = NumpadBinding::Cc { controller: 30, on: 127, off: 0, toggle: false };
+        assert_eq!(new.cc_events[0], CcEvents { on: true, off: false });
+        assert_eq!(new.to_string().parse::<NumpadConfig>().unwrap(), new);
     }
 
     #[test]

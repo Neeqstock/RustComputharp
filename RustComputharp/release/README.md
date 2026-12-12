@@ -153,8 +153,8 @@ number and velocity or on/off values, and choose Momentary or Toggle. For CC
 pads, open **CC behavior** (row 7) to set the behavior and independently turn
 **Send on press** and **Send on release** on or off. For a loopstation that
 triggers on every CC message, choose **Momentary**, enable press, disable
-release, and use a Fixed on source. Both messages are enabled by default,
-including for older settings and presets.
+release, and use a Fixed on source. New CC bindings default to press on and
+release off. Older settings and presets retain their saved behavior.
 
 In Toggle mode, the options are **Send on activate** and **Send on deactivate**:
 successive presses change the state, while physical releases send nothing.
@@ -175,7 +175,7 @@ Older ten-pad Scale/MIDI settings and presets are imported with their bindings
 intact and . and / disabled. Newly saved twelve-pad configurations require
 this version or later.
 
-In **Keyboard > Numpad routing** (Esc, numpad 8, then 9), select KB1 or KB2
+In **Keyboard > Numpad routing & look** (Esc, numpad 8, then 9), select KB1 or KB2
 and choose its MIDI channel (1-16) and output independently. **Keyboard** on
 either row follows that keyboard's channel or output; this is the default for
 older settings and presets. In single-player its channel is 1. Routes are
@@ -190,6 +190,14 @@ existing MIDI output (for example a loopback port); independent numpad outputs
 must not be used by either keyboard or the other numpad. To share the
 corresponding keyboard's output, choose **Keyboard** instead. Port selections
 are restored by name and must be available when settings or presets are loaded.
+
+In the same menu, select the keyboard and key, then edit **Key name**, choose
+a **Key color** from the palette, or enter six hexadecimal digits (RRGGBB) in
+**Custom RGB**. An empty name restores the automatic MIDI legend; an empty RGB
+value or the Default palette color restores the standard appearance. Names
+are limited to 12 characters. KB1 appears above KB2; their custom colors fill
+the corresponding halves of each key. Names and colors are autosaved and
+included in configuration presets.
 
 For each note pad, **Velocity source** selects Fixed, X or Y; for CC pads,
 **On source** and **Off source** can be selected independently. Fixed uses the
@@ -239,6 +247,7 @@ In **Music > Layout preset** (Esc, numpad 6, then row 3), choose:
 | Guitar/Bass | 1 | 5 |
 | Wicki-Hayden | 2 | 5 |
 | Violin/Mandolin | 1 | 7 |
+| GRUB | 4 | -1 |
 
 H is the semitone step to the next key on the right; V is the step to the same
 column in the next row upwards (Z, A, Q, numbers, F keys). Both keyboards use

@@ -108,6 +108,7 @@ In **Music > Layout preset**, choose:
 | Guitar/Bass | 1 | 5 |
 | Wicki-Hayden | 2 | 5 |
 | Violin/Mandolin | 1 | 7 |
+| GRUB | 4 | -1 |
 
 H moves right by semitones; V moves up one keyboard row. Other combinations
 show **Customized**. H supports -7..7 and V -12..12, never zero.
@@ -144,10 +145,14 @@ settings, multiplayer channels and modes are saved in configuration presets.
 For a CC pad, open **CC behavior** to enable or disable its press and release
 messages independently. To trigger a loopstation once per press, use
 **Momentary**, enable **Send on press** and disable **Send on release**.
-In **Keyboard > Numpad routing**, choose a MIDI channel and output independently
+In **Keyboard > Numpad routing & look**, choose a MIDI channel and output independently
 for each keyboard's numpad; **Keyboard** follows that keyboard's routing, as
 in older configurations. Conflicting CC assignments on the same output and
 channel are rejected.
+
+In the same menu, select a keyboard and key to give it a name and a palette or
+custom RGB color. KB1 and KB2 have independent labels and colors, saved with
+each configuration.
 
 Each pad can use a fixed value or an X/Y axis for note velocity or CC on/off
 values. KB1 uses the touchpad and KB2 uses PMP, including in single-player.

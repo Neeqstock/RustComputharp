@@ -848,6 +848,7 @@ impl Instrument {
             touchpad_output_mapping: self.source_output_mapping(self.mode_for_source(view_model::ControlSource::Touchpad), view_model::ControlSource::Touchpad),
             primary_keyboard: KeyboardView {
                 numpad: self.numpad_configs()[0],
+                numpad_appearance: self.numpad_appearance()[0].clone(),
                 id: KeyboardId::Primary,
                 octave: self.primary_keyboard.octave,
                 transp: self.primary_keyboard.transp,
@@ -880,6 +881,7 @@ impl Instrument {
             },
             secondary_keyboard: KeyboardView {
                 numpad: self.numpad_configs()[1],
+                numpad_appearance: self.numpad_appearance()[1].clone(),
                 id: KeyboardId::Secondary,
                 octave: self.secondary_keyboard.octave,
                 transp: self.secondary_keyboard.transp,

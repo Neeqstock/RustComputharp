@@ -906,6 +906,7 @@ mod tests {
         let mut configs = [NumpadConfig::default(); 2];
         configs[0].keys[1] = NumpadBinding::Note { note: 60, velocity: 100, toggle: false };
         configs[0].keys[2] = NumpadBinding::Cc { controller: 30, on: 100, off: 10, toggle: true };
+        configs[0].cc_events[2].off = true;
         instrument.set_numpad_configs(configs).unwrap();
         messages.lock().unwrap().clear();
         instrument.process_key_event("first", 0x5A, KeyPressState::Down);
@@ -978,6 +979,7 @@ mod tests {
         configs[0].keys[1] = NumpadBinding::Cc { controller: 30, on: 100, off: 10, toggle: false };
         configs[0].sources[1].on = ValueSource::X;
         configs[0].cc_events[1].on = false;
+        configs[0].cc_events[1].off = true;
         instrument.set_numpad_configs(configs).unwrap();
         messages.lock().unwrap().clear();
         instrument.process_key_event("first", 0x61, Down);
@@ -1020,6 +1022,7 @@ mod tests {
         configs[0].keys[1] = NumpadBinding::Note { note: 98, velocity: 50, toggle: false };
         configs[0].sources[1].on = ValueSource::Y;
         configs[0].keys[2] = NumpadBinding::Cc { controller: 30, on: 100, off: 10, toggle: false };
+        configs[0].cc_events[2].off = true;
         configs[0].sources[2] = PadSources { on: ValueSource::X, off: ValueSource::Y };
         instrument.set_numpad_configs(configs).unwrap();
         messages.lock().unwrap().clear();
@@ -1057,6 +1060,7 @@ mod tests {
         instrument.set_primary_device("first".into());
         let mut configs = [NumpadConfig::default(); 2];
         configs[0].keys[1] = NumpadBinding::Cc { controller: 30, on: 50, off: 20, toggle: true };
+        configs[0].cc_events[1].off = true;
         configs[0].sources[1] = PadSources { on: ValueSource::Y, off: ValueSource::X };
         instrument.set_numpad_configs(configs).unwrap();
         messages.lock().unwrap().clear();
@@ -1184,6 +1188,7 @@ mod tests {
         let mut configs = [NumpadConfig::default(); 2];
         configs[0].keys[1] = NumpadBinding::Cc { controller: 30, on: 100, off: 10, toggle: false };
         configs[0].sources[1] = PadSources { on: ValueSource::X, off: ValueSource::Y };
+        configs[0].cc_events[1].off = true;
         instrument.set_numpad_configs(configs).unwrap();
         instrument.process_touchpad(TouchpadFrame { position: Some((0.5, 0.5)), contacts: vec![],
             at: Duration::from_secs(1) }).unwrap();

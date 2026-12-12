@@ -242,6 +242,7 @@ impl ComputharpApp {
                 instrument.set_numpad_route(player, route.into())?;
             }
             instrument.set_numpad_configs(settings.numpads)?;
+            instrument.set_numpad_appearance(settings.numpad_appearance.clone().map(|pads| pads.map(Into::into)))?;
         }
         self.touchpad_controls.sensitivity = settings.touchpad.sensitivity as f32;
         self.touchpad_controls.smoothing_ms = settings.touchpad.smoothing_ms;
@@ -285,6 +286,7 @@ impl ComputharpApp {
             player_modes: [instrument.player_mode(0).ok_or("Missing player 1")?, instrument.player_mode(1).ok_or("Missing player 2")?],
             player_channels: [instrument.player_channel(0).ok_or("Missing player 1")?, instrument.player_channel(1).ok_or("Missing player 2")?],
             numpads: instrument.numpad_configs(),
+            numpad_appearance: instrument.numpad_appearance().map(|pads| pads.map(Into::into)),
             numpad_routes: instrument.numpad_routes().map(Into::into),
             solo_mode: instrument.bow_mode,
             keyboard_octaves: [instrument.primary_keyboard.octave, instrument.secondary_keyboard.octave],
@@ -1253,6 +1255,11 @@ mod tests {
             multiplayer_enabled: true,
             player_modes: [Mode::Pad, Mode::Guitar],
             player_channels: [4, 9],
+            numpad_appearance: {
+                let mut pads: [[settings::PadAppearanceSetting; computharp_core::numpad::NUMPAD_KEYS]; 2] = Default::default();
+                pads[1][1] = settings::PadAppearanceSetting { name: "Record".into(), color: Some([10, 50, 200]) };
+                pads
+            },
             numpad_routes: [
                 settings::NumpadRouteSetting { channel: Some(11), destination: Some("keypad one".into()) },
                 settings::NumpadRouteSetting { channel: Some(12), destination: Some("keypad two".into()) },
@@ -1280,6 +1287,7 @@ mod tests {
         assert_eq!(actual.player_modes, wanted.player_modes);
         assert_eq!(actual.player_channels, wanted.player_channels);
         assert_eq!(actual.numpad_routes, wanted.numpad_routes);
+        assert_eq!(actual.numpad_appearance, wanted.numpad_appearance);
         assert_eq!(actual.row_offsets, wanted.row_offsets);
         assert_eq!(actual.solo_mode, wanted.solo_mode);
         assert_eq!(actual.x_output, wanted.x_output);

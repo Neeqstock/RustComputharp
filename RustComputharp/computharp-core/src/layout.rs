@@ -19,13 +19,14 @@ pub enum LayoutPreset {
     GuitarBass,
     WickiHayden,
     ViolinMandolin,
+    Grub,
     Customized,
 }
 
 impl LayoutPreset {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Computharp, Self::AccordionC, Self::AccordionB,
-        Self::GuitarBass, Self::WickiHayden, Self::ViolinMandolin,
+        Self::GuitarBass, Self::WickiHayden, Self::ViolinMandolin, Self::Grub,
     ];
 
     pub fn name(self) -> &'static str {
@@ -36,6 +37,7 @@ impl LayoutPreset {
             Self::GuitarBass => "Guitar/Bass",
             Self::WickiHayden => "Wicki-Hayden",
             Self::ViolinMandolin => "Violin/Mandolin",
+            Self::Grub => "GRUB",
             Self::Customized => "Customized",
         }
     }
@@ -48,6 +50,7 @@ impl LayoutPreset {
             Self::GuitarBass => Some((1, 5)),
             Self::WickiHayden => Some((2, 5)),
             Self::ViolinMandolin => Some((1, 7)),
+            Self::Grub => Some((4, -1)),
             Self::Customized => None,
         }
     }

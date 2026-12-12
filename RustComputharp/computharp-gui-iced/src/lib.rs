@@ -42,6 +42,11 @@ fn label_px(key_h: f32, units: u16, chars: usize) -> f32 {
     preferred.min(fitting).max(8.0)
 }
 
+fn numpad_label_px(key_h: f32, units: u16, chars: usize) -> f32 {
+    let width = key_h * f32::from(units) / 4.0 - 6.0;
+    UI_TEXT_PX.min(width / (0.6 * chars.max(1) as f32)).max(3.0)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MidiInputSelection {
     #[cfg(target_os = "linux")]
@@ -787,7 +792,22 @@ fn numpad_legend(code: u16, primary: &KeyboardView, secondary: &KeyboardView) ->
         NumpadBinding::Note { note, .. } => format!("N{note}"),
         NumpadBinding::Cc { controller, .. } => format!("CC{controller}"),
     };
-    Some(format!("{}\n{}", label(primary.numpad.keys[index]), label(secondary.numpad.keys[index])))
+    let legend = |keyboard: &KeyboardView| {
+        let name = &keyboard.numpad_appearance[index].name;
+        if name.is_empty() { label(keyboard.numpad.keys[index]) } else { name.clone() }
+    };
+    Some(format!("{}\n{}", legend(primary), legend(secondary)))
+}
+
+fn numpad_half_colors(
+    index: usize, primary: &KeyboardView, secondary: &KeyboardView, down: [bool; 2],
+) -> Option<[Color; 2]> {
+    let colors = [primary.numpad_appearance[index].color, secondary.numpad_appearance[index].color];
+    if colors.iter().all(Option::is_none) { return None; }
+    Some(std::array::from_fn(|player| {
+        if down[player] { if player == 0 { WHITE } else { SECONDARY } }
+        else { colors[player].map_or(BLACK, |[r, g, b]| Color::from_rgb8(r, g, b)) }
+    }))
 }
 
 fn localized_key_label(key: KeySpec, legends: KeyboardLegends) -> String {
@@ -873,6 +893,29 @@ fn render_key(
     let first = key.code.and_then(|code| find_key(primary, code, key.note));
     let second = key.code.and_then(|code| find_key(secondary, code, key.note));
     let assignment = assignment_color(key.code, primary, secondary);
+    if let Some(index) = key.code.and_then(computharp_core::numpad::numpad_index) {
+        let down = [first, second].map(|view| view.is_some_and(|view| view.state == KeyPressState::Down));
+        if let Some(colors) = numpad_half_colors(index, primary, secondary, down) {
+            let legend = numpad_legend(key.code.expect("numpad key"), primary, secondary).expect("numpad legend");
+            let labels: Vec<_> = legend.split('\n').collect();
+            let chars = labels.iter().map(|label| label.chars().count()).max().unwrap_or(0);
+            let size = numpad_label_px(key_h, key.width, chars).min(((height - 6.0) / 2.4).max(8.0));
+            let mut halves = column![].height(Length::Fill);
+            for index in 0..2 {
+                let background = colors[index];
+                let foreground = idle_key_text_color(background);
+                let mut label = text(labels[index].to_string()).font(terminal::MONO).size(size)
+                    .color(foreground).wrapping(iced::widget::text::Wrapping::None);
+                if display.centered { label = label.align_x(iced::alignment::Horizontal::Center); }
+                let mut half = container(label).width(Length::Fill).height(Length::FillPortion(1)).padding([0, 2]);
+                if display.centered { half = half.align_x(iced::alignment::Horizontal::Center); }
+                halves = halves.push(half.style(move |_| container::Style::default().background(background)));
+            }
+            let border = key_border(first, second, assignment);
+            return container(halves).width(Length::Fill).height(height).padding(1)
+                .style(move |_| container::Style::default().border(border)).into();
+        }
+    }
     let base = if key.note {
         note_color(first.and_then(|key| key.midi_note), scale, display)
     } else if let Some(color) = assignment {
@@ -898,8 +941,11 @@ fn render_key(
         key, first, second, primary.device_name.is_some(), secondary.device_name.is_some(), display, display.legends,
     ));
     let chars = legend.lines().map(|line| line.chars().count()).max().unwrap_or(0);
+    let custom_numpad = key.code.and_then(computharp_core::numpad::numpad_index).is_some_and(|index|
+        !primary.numpad_appearance[index].name.is_empty() || !secondary.numpad_appearance[index].name.is_empty());
     let label_size = if legend.contains('\n') {
-        label_px(key_h, key.width, chars).min(((height - 6.0) / 2.4).max(8.0))
+        let size = if custom_numpad { numpad_label_px(key_h, key.width, chars) } else { label_px(key_h, key.width, chars) };
+        size.min(((height - 6.0) / 2.4).max(8.0))
     } else {
         label_px(key_h, key.width, chars)
     };
@@ -1186,10 +1232,29 @@ mod tests {
         };
         let legend = |code, vm: &ViewModel| numpad_legend(code, &vm.primary_keyboard, &vm.secondary_keyboard);
         assert_eq!(legend(0x6e, &vm).as_deref(), Some("CC127\nN127"));
+        vm.primary_keyboard.numpad_appearance[10].name = "Record".into();
+        vm.secondary_keyboard.numpad_appearance[10].name = "Stop".into();
+        assert_eq!(legend(0x6e, &vm).as_deref(), Some("Record\nStop"));
+        vm.primary_keyboard.numpad_appearance[10].name.clear();
+        vm.secondary_keyboard.numpad_appearance[10].name.clear();
         assert_eq!(legend(0x6f, &vm).as_deref(), Some("\n"));
         vm.primary_keyboard.numpad.keys[10] = NumpadBinding::Disabled;
         assert_eq!(legend(0x6e, &vm).as_deref(), Some("\nN127"));
         assert_eq!(legend(0x6a, &vm), None);
+    }
+
+    #[test]
+    fn numpad_custom_colors_follow_each_keyboard_and_pressed_state() {
+        let mut vm = ViewModel::empty();
+        assert_eq!(numpad_half_colors(0, &vm.primary_keyboard, &vm.secondary_keyboard, [false, false]), None);
+        vm.primary_keyboard.numpad_appearance[0].color = Some([255, 0, 0]);
+        vm.secondary_keyboard.numpad_appearance[0].color = Some([0, 0, 255]);
+        assert_eq!(numpad_half_colors(0, &vm.primary_keyboard, &vm.secondary_keyboard, [false, false]),
+            Some([Color::from_rgb8(255, 0, 0), Color::from_rgb8(0, 0, 255)]));
+        assert_eq!(numpad_half_colors(0, &vm.primary_keyboard, &vm.secondary_keyboard, [true, false]),
+            Some([WHITE, Color::from_rgb8(0, 0, 255)]));
+        assert_eq!(numpad_half_colors(0, &vm.primary_keyboard, &vm.secondary_keyboard, [false, true]),
+            Some([Color::from_rgb8(255, 0, 0), SECONDARY]));
     }
 
     #[test]

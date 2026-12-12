@@ -1,7 +1,7 @@
 use computharp_core::pfp::{AxisInversion, PfpConfig, TouchpadSettings};
 use computharp_core::view_model::{BowModeView, ControlSource};
 use computharp_core::midi::{NumpadRoute, OutputMapping};
-use computharp_core::numpad::{NumpadConfig, validate_numpad_routing};
+use computharp_core::numpad::{NumpadConfig, PadAppearance, NUMPAD_KEYS, validate_numpad_routing};
 use computharp_core::view_model::{GuitarVoicing, KeyboardDisplay, KeyboardLegends, KeyboardProfile, KeyColorScheme};
 use computharp_core::output_guard::{DEFAULT_EXPRESSION_HZ, validate_rate};
 use computharp_core::music::{AbsNotes, ScaleCodes};
@@ -49,6 +49,7 @@ pub struct Settings {
     pub player_modes: [BowModeView; 2],
     pub player_channels: [u8; 2],
     pub numpads: [NumpadConfig; 2],
+    pub numpad_appearance: [[PadAppearanceSetting; NUMPAD_KEYS]; 2],
     pub numpad_routes: [NumpadRouteSetting; 2],
     pub solo_mode: BowModeView,
     pub keyboard_octaves: [i32; 2],
@@ -67,6 +68,20 @@ pub struct MidiOutputs {
 pub struct NumpadRouteSetting {
     pub channel: Option<u8>,
     pub destination: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
+pub struct PadAppearanceSetting {
+    pub name: String,
+    pub color: Option<[u8; 3]>,
+}
+
+impl From<PadAppearance> for PadAppearanceSetting {
+    fn from(value: PadAppearance) -> Self { Self { name: value.name, color: value.color } }
+}
+
+impl From<PadAppearanceSetting> for PadAppearance {
+    fn from(value: PadAppearanceSetting) -> Self { Self { name: value.name, color: value.color } }
 }
 
 impl From<NumpadRoute> for NumpadRouteSetting {
@@ -115,6 +130,7 @@ impl Default for Settings {
             player_modes: [BowModeView::Off; 2],
             player_channels: [1, 2],
             numpads: [NumpadConfig::default(); 2],
+            numpad_appearance: Default::default(),
             numpad_routes: Default::default(),
             solo_mode: BowModeView::Off,
             keyboard_octaves: [0; 2],
@@ -174,6 +190,7 @@ pub fn load(path: &Path) -> Result<Option<Settings>, String> {
         let mut player_channels = [None; 2];
         let mut numpads = [None; 2];
         let mut numpad_routes = None;
+        let mut numpad_appearance = None;
         let mut solo_mode = None;
         let mut octaves = [None; 2];
         let mut transposes = [None; 2];
@@ -285,6 +302,10 @@ pub fn load(path: &Path) -> Result<Option<Settings>, String> {
                 "numpad_routes" if numpad_routes.is_none() => {
                     numpad_routes = Some(serde_json::from_str::<[NumpadRouteSetting; 2]>(value.trim())
                         .map_err(|error| format!("Invalid numpad routes: {error}"))?);
+                }
+                "numpad_appearance" if numpad_appearance.is_none() => {
+                    numpad_appearance = Some(serde_json::from_str::<[[PadAppearanceSetting; NUMPAD_KEYS]; 2]>(value.trim())
+                        .map_err(|error| format!("Invalid numpad appearance: {error}"))?);
                 }
                 "solo_mode" if solo_mode.is_none() => {
                     solo_mode = Some(BowModeView::from_key(value.trim()).ok_or("Invalid solo mode")?);
@@ -401,6 +422,7 @@ pub fn load(path: &Path) -> Result<Option<Settings>, String> {
             player_modes: player_modes.map(|mode| mode.unwrap_or(BowModeView::Off)),
             player_channels: channels,
             numpads,
+            numpad_appearance: numpad_appearance.unwrap_or_default(),
             numpad_routes: numpad_routes.unwrap_or_default(),
             solo_mode: solo_mode.unwrap_or(BowModeView::Off),
             keyboard_octaves: octaves.map(|value| value.unwrap_or(0)),
@@ -415,6 +437,9 @@ pub fn load(path: &Path) -> Result<Option<Settings>, String> {
 }
 
 pub(crate) fn validate(settings: &Settings) -> Result<(), String> {
+    for pad in settings.numpad_appearance.iter().flatten() {
+        PadAppearance::from(pad.clone()).validate()?;
+    }
     settings.touchpad.validate()?;
     validate_rate(settings.expression_hz)?;
     validate_rules(settings.h_rule, settings.v_rule)?;
@@ -524,6 +549,8 @@ pub fn save(path: &Path, settings: Settings) -> Result<(), String> {
                 settings.multiplayer_enabled, settings.player_modes[0].key(), settings.player_modes[1].key(),
                 settings.player_channels[0], settings.player_channels[1])?;
             writeln!(file, "numpad1={}\nnumpad2={}", settings.numpads[0], settings.numpads[1])?;
+            writeln!(file, "numpad_appearance={}", serde_json::to_string(&settings.numpad_appearance)
+                .map_err(io::Error::other)?)?;
             writeln!(file, "numpad_routes={}", serde_json::to_string(&settings.numpad_routes)
                 .map_err(io::Error::other)?)?;
             writeln!(file, "solo_mode={}\nkeyboard1_octave={}\nkeyboard2_octave={}\nkeyboard1_transpose={}\nkeyboard2_transpose={}",
@@ -569,6 +596,11 @@ mod tests {
         numpads[1].cc_events[2].off = false;
         let settings = Settings {
             numpads,
+            numpad_appearance: {
+                let mut pads: [[PadAppearanceSetting; NUMPAD_KEYS]; 2] = Default::default();
+                pads[1][2] = PadAppearanceSetting { name: "Record".into(), color: Some([10, 20, 200]) };
+                pads
+            },
             numpad_routes: [
                 NumpadRouteSetting { channel: Some(12), destination: Some("Dedicated virtual output".into()) },
                 NumpadRouteSetting { channel: Some(3), destination: Some("Synth = two".into()) },
@@ -630,6 +662,7 @@ mod tests {
         assert_eq!(loaded.axis_inversions, settings.axis_inversions);
         assert_eq!(loaded.midi_input, settings.midi_input);
         assert_eq!(loaded.numpads, settings.numpads);
+        assert_eq!(loaded.numpad_appearance, settings.numpad_appearance);
         assert_eq!((loaded.multiplayer_enabled, loaded.player_modes, loaded.player_channels),
             (true, settings.player_modes, settings.player_channels));
         assert_eq!(loaded.pfp_mappings.map(|c| (c.channel, c.x_cc, c.y_cc)),
