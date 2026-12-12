@@ -515,7 +515,7 @@ pub fn save(path: &Path, settings: Settings) -> Result<(), String> {
 mod tests {
     use super::*;
     use computharp_core::midi::OutputDestination;
-    use computharp_core::numpad::NumpadBinding;
+    use computharp_core::numpad::{NumpadBinding, PadSources, ValueSource};
 
     #[test]
     fn settings_survive_reopening_and_invalid_files_are_reported() {
@@ -528,6 +528,8 @@ mod tests {
         numpads[1].keys[2] = NumpadBinding::Cc { controller: 30, on: 100, off: 12, toggle: false };
         numpads[0].keys[10] = NumpadBinding::Note { note: 127, velocity: 127, toggle: false };
         numpads[1].keys[11] = NumpadBinding::Cc { controller: 31, on: 127, off: 0, toggle: true };
+        numpads[0].sources[1].on = ValueSource::Y;
+        numpads[1].sources[2] = PadSources { on: ValueSource::X, off: ValueSource::Y };
         let settings = Settings {
             numpads,
             multiplayer_enabled: true,

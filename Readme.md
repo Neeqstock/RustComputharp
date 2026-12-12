@@ -143,6 +143,10 @@ action, number, velocity or CC values, and momentary/toggle behavior. Numpad
 settings, multiplayer channels and modes are saved in configuration presets.
 Conflicting CC assignments on a shared channel are rejected.
 
+Each pad can use a fixed value or an X/Y axis for note velocity or CC on/off
+values. KB1 uses the touchpad and KB2 uses PMP, including in single-player.
+See the user guide for touch and release behavior.
+
 On Linux, multiplayer creates two virtual outputs for KB1 and KB2; connect
 them to instruments in your MIDI patchbay. On Windows, select two existing
 destinations (for example loopback ports), then use each keyboard's Page

@@ -409,7 +409,7 @@ pub fn duplicate(directory: &Path, from: &str, to: &str) -> Result<String, Strin
 mod tests {
     use super::*;
     use computharp_core::midi::OutputDestination;
-    use computharp_core::numpad::{NumpadBinding, NumpadConfig};
+    use computharp_core::numpad::{NumpadBinding, NumpadConfig, PadSources, ValueSource};
 
     fn sample() -> Settings {
         let mut numpads = [NumpadConfig::default(); 2];
@@ -417,6 +417,8 @@ mod tests {
         numpads[1].keys[4] = NumpadBinding::Note { note: 0, velocity: 60, toggle: false };
         numpads[0].keys[10] = NumpadBinding::Note { note: 127, velocity: 127, toggle: false };
         numpads[1].keys[11] = NumpadBinding::Cc { controller: 31, on: 127, off: 0, toggle: true };
+        numpads[0].sources[3] = PadSources { on: ValueSource::X, off: ValueSource::Y };
+        numpads[1].sources[4].on = ValueSource::Y;
         Settings {
             numpads,
             multiplayer_enabled: true,

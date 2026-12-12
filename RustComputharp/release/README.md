@@ -163,6 +163,23 @@ Older ten-pad Scale/MIDI settings and presets are imported with their bindings
 intact and . and / disabled. Newly saved twelve-pad configurations require
 this version or later.
 
+For each note pad, **Velocity source** selects Fixed, X or Y; for CC pads,
+**On source** and **Off source** can be selected independently. Fixed uses the
+configured values. X/Y use the inverted and normalized touchpad axes for KB1
+and PMP axes for KB2, even in single-player. Changing a pad's action resets its
+sources to Fixed.
+
+In Bow, Pad and Guitar, touch the relevant surface before pressing an
+axis-driven pad. A press without the selected axis does nothing; release and
+press again after touching. Note velocity is sampled on press (minimum 1).
+The CC on value follows the axis while the pad is active, including in Toggle
+mode, and holds its last value when touch lifts. The off value is sampled on
+release or toggle-off; if its axis is unavailable, it sends 0. Live updates
+share the configured MIDI output rate limit; release and safety resets are
+immediate. In Keyboard mode, axis-driven note velocity and CC on are 127, and
+CC off is 0. Fixed values remain unchanged. Axis selections are saved in
+settings and configuration presets; older mappings default to Fixed.
+
 ## Drone
 
 Hold the notes you want, then press and **release Left Ctrl (DRONE)**.

@@ -86,7 +86,15 @@ pub struct NumpadConfig {
 
 impl NumpadConfig {
     pub fn validate(self) -> Result<(), String> {
-        self.keys.into_iter().try_for_each(NumpadBinding::validate)
+        for (binding, sources) in self.keys.into_iter().zip(self.sources) {
+            binding.validate()?;
+            if (matches!(binding, NumpadBinding::Disabled) && sources != PadSources::default())
+                || (matches!(binding, NumpadBinding::Note { .. }) && sources.off != ValueSource::Fixed)
+            {
+                return Err("Invalid numpad value sources for binding".into());
+            }
+        }
+        Ok(())
     }
 }
 
@@ -96,11 +104,18 @@ impl fmt::Display for NumpadConfig {
         for (index, key) in self.keys.into_iter().enumerate() {
             match key {
                 NumpadBinding::Disabled => write!(f, ";off")?,
-                NumpadBinding::Note { note, velocity, toggle } =>
-                    write!(f, ";note:{note}:{velocity}:{toggle}:{}", self.sources[index].on.key())?,
-                NumpadBinding::Cc { controller, on, off, toggle } =>
-                    write!(f, ";cc:{controller}:{on}:{off}:{toggle}:{}:{}",
-                        self.sources[index].on.key(), self.sources[index].off.key())?,
+                NumpadBinding::Note { note, velocity, toggle } => {
+                    write!(f, ";note:{note}:{velocity}:{toggle}")?;
+                    if self.sources[index].on != ValueSource::Fixed {
+                        write!(f, ":{}", self.sources[index].on.key())?;
+                    }
+                }
+                NumpadBinding::Cc { controller, on, off, toggle } => {
+                    write!(f, ";cc:{controller}:{on}:{off}:{toggle}")?;
+                    if self.sources[index] != PadSources::default() {
+                        write!(f, ":{}:{}", self.sources[index].on.key(), self.sources[index].off.key())?;
+                    }
+                }
             }
         }
         Ok(())
@@ -225,6 +240,7 @@ impl Instrument {
             if !down { return true; }
             !self.numpad.active[player][digit]
         } else { down };
+        if !desired && !self.numpad.active[player][digit] { return true; }
         if desired {
             let source = self.numpad.configs[player].sources[digit].on;
             if self.numpad_value(player, source, 127, 127).is_none() {
@@ -239,7 +255,9 @@ impl Instrument {
     fn numpad_value(&self, player: usize, source: ValueSource, fixed: u8, keyboard_default: u8) -> Option<u8> {
         if source == ValueSource::Fixed { return Some(fixed); }
         let controller = Self::player_source(player);
-        if self.mode_for_source(controller) == BowModeView::Off { return Some(keyboard_default); }
+        let mode = if self.multiplayer.active_player == Some(player) { self.bow_mode }
+            else { self.mode_for_source(controller) };
+        if mode == BowModeView::Off { return Some(keyboard_default); }
         self.numpad_axis(controller, source == ValueSource::X)
     }
 
@@ -248,7 +266,7 @@ impl Instrument {
         let value = match binding {
             NumpadBinding::Note { velocity, .. } if active =>
                 self.numpad_value(player, sources.on, velocity, 127).map(|value| value.max(1)),
-            NumpadBinding::Cc { on, off, .. } if active =>
+            NumpadBinding::Cc { on, .. } if active =>
                 self.numpad_value(player, sources.on, on, 127),
             NumpadBinding::Cc { off, .. } =>
                 Some(if safety && sources.off != ValueSource::Fixed { 0 }
@@ -325,8 +343,21 @@ mod tests {
             assert_eq!(config.keys[0], NumpadBinding::Note { note: 98, velocity: 100, toggle: false });
             assert_eq!(config.keys[1], NumpadBinding::Cc { controller: 8, on: 127, off: 0, toggle: true });
             assert_eq!(config.keys[10..], [NumpadBinding::Disabled; 2]);
+            assert_eq!(config.sources, [PadSources::default(); NUMPAD_KEYS]);
             config.keys[11] = NumpadBinding::Note { note: 127, velocity: 1, toggle: true };
             assert_eq!(config.to_string().parse::<NumpadConfig>().unwrap(), config);
         }
+    }
+
+    #[test]
+    fn axis_sources_round_trip_and_unused_sources_are_rejected() {
+        let mut config = NumpadConfig::default();
+        config.keys[1] = NumpadBinding::Note { note: 98, velocity: 100, toggle: true };
+        config.sources[1].on = ValueSource::Y;
+        config.keys[10] = NumpadBinding::Cc { controller: 8, on: 127, off: 0, toggle: false };
+        config.sources[10] = PadSources { on: ValueSource::X, off: ValueSource::Y };
+        assert_eq!(config.to_string().parse::<NumpadConfig>().unwrap(), config);
+        config.sources[0].on = ValueSource::X;
+        assert!(config.validate().is_err());
     }
 }

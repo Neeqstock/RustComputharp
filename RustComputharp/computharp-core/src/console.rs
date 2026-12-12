@@ -3,7 +3,7 @@
 use crate::input::NUMPAD_ENTER;
 use crate::layout::{LayoutPreset, MAX_H_RULE, MAX_V_RULE, MAX_ROW_OFFSET, ROW_COUNT, step_rule};
 use crate::midi::{OutputDestination, OutputMapping, OUTPUT_CHOICES};
-use crate::numpad::NumpadBinding;
+use crate::numpad::{NumpadBinding, PadSources};
 use crate::music::{AbsNotes, ScaleCodes};
 use crate::pfp::{PfpConfig, PfpInputMonitor};
 use crate::view_model::{BowModeView, ControlSource, KeyboardDisplay, KeyboardLegends, KeyboardProfile};
@@ -250,6 +250,8 @@ enum Row {
     NumpadOn,
     NumpadOff,
     NumpadToggle,
+    NumpadOnSource,
+    NumpadOffSource,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -499,7 +501,8 @@ impl Instrument {
                 Row::PlayerTwoMode, Row::PlayerTwoChannel,
             ],
             ConsoleScreen::Numpad => vec![Row::NumpadPlayer, Row::NumpadDigit,
-                Row::NumpadKind, Row::NumpadNumber, Row::NumpadOn, Row::NumpadOff, Row::NumpadToggle],
+                Row::NumpadKind, Row::NumpadNumber, Row::NumpadOn, Row::NumpadOff, Row::NumpadToggle,
+                Row::NumpadOnSource, Row::NumpadOffSource],
             ConsoleScreen::Mappings => vec![
                 Row::MappingPick, Row::MappingLoad, Row::MappingSaveAs, Row::MappingDuplicate,
                 Row::MappingRename, Row::MappingDelete, Row::MappingImport, Row::MappingExport,
@@ -664,7 +667,7 @@ impl Instrument {
                     Err(error) => self.console.message = Some(error),
                 },
                 Some(Row::NumpadPlayer | Row::NumpadDigit | Row::NumpadKind
-                    | Row::NumpadToggle) => { self.console_adjust(1); }
+                    | Row::NumpadToggle | Row::NumpadOnSource | Row::NumpadOffSource) => { self.console_adjust(1); }
                 Some(Row::MultiplayerEnabled | Row::PlayerOneMode | Row::PlayerTwoMode) => {
                     self.console_adjust(1);
                 }
@@ -719,7 +722,7 @@ impl Instrument {
                 true
             }
             Row::NumpadKind | Row::NumpadNumber | Row::NumpadOn
-            | Row::NumpadOff | Row::NumpadToggle => {
+            | Row::NumpadOff | Row::NumpadToggle | Row::NumpadOnSource | Row::NumpadOffSource => {
                 let player = self.console.numpad_player;
                 let digit = self.console.numpad_digit;
                 let mut configs = self.numpad_configs();
@@ -734,6 +737,7 @@ impl Instrument {
                             2 => NumpadBinding::Cc { controller: 20, on: 127, off: 0, toggle: false },
                             _ => NumpadBinding::Disabled,
                         };
+                        configs[player].sources[digit] = PadSources::default();
                         if kind == 2 {
                             let available = (20..=127).chain(0..20).find(|cc| {
                                 let mut candidate = configs;
@@ -773,6 +777,15 @@ impl Instrument {
                         NumpadBinding::Note { toggle, .. } | NumpadBinding::Cc { toggle, .. } => *toggle = !*toggle,
                         _ => {}
                     },
+                    Row::NumpadOnSource if !matches!(binding, NumpadBinding::Disabled) => {
+                        let source = &mut configs[player].sources[digit].on;
+                        *source = source.stepped(sign);
+                    }
+                    Row::NumpadOffSource if matches!(binding, NumpadBinding::Cc { .. }) => {
+                        let source = &mut configs[player].sources[digit].off;
+                        *source = source.stepped(sign);
+                    }
+                    Row::NumpadOnSource | Row::NumpadOffSource => {}
                     _ => unreachable!(),
                 }
                 match self.set_numpad_configs(configs) {
@@ -1179,6 +1192,21 @@ impl Instrument {
                     Row::NumpadMenu => entry("Numpad MIDI", None, false, false),
                     Row::NumpadPlayer => entry("Keyboard", Some(format!("KB{}", self.console.numpad_player + 1)), true, false),
                     Row::NumpadDigit => entry("Key", Some(crate::numpad::numpad_key_label(self.console.numpad_digit)), true, false),
+                    Row::NumpadOnSource | Row::NumpadOffSource => {
+                        let config = self.numpad_configs()[self.console.numpad_player];
+                        let digit = self.console.numpad_digit;
+                        let (label, value) = match (*row, config.keys[digit]) {
+                            (Row::NumpadOnSource, NumpadBinding::Note { .. }) =>
+                                ("Velocity source", config.sources[digit].on.label()),
+                            (Row::NumpadOnSource, NumpadBinding::Cc { .. }) =>
+                                ("On source", config.sources[digit].on.label()),
+                            (Row::NumpadOffSource, NumpadBinding::Cc { .. }) =>
+                                ("Off source", config.sources[digit].off.label()),
+                            (Row::NumpadOnSource, _) => ("On source", "-"),
+                            _ => ("Off source", "-"),
+                        };
+                        entry(label, Some(value.into()), true, false)
+                    }
                     Row::NumpadKind | Row::NumpadNumber | Row::NumpadOn | Row::NumpadOff | Row::NumpadToggle => {
                         let binding = self.numpad_configs()[self.console.numpad_player].keys[self.console.numpad_digit];
                         let (label, value) = match (*row, binding) {
@@ -1410,6 +1438,7 @@ impl Row {
             Self::NumpadKind => "Action", Self::NumpadNumber => "Number",
             Self::NumpadOn => "On value", Self::NumpadOff => "Off value",
             Self::NumpadToggle => "Behavior",
+            Self::NumpadOnSource => "On source", Self::NumpadOffSource => "Off source",
             Self::PlayerOneMode => "KB1 / Touchpad mode",
             Self::PlayerTwoMode => "KB2 / PMP mode",
             Self::PlayerOneChannel => "KB1 channel",
@@ -1552,6 +1581,23 @@ mod tests {
         instrument.console_input(ConsoleKey::Digit(7));
         assert!(matches!(instrument.numpad_configs()[0].keys[1], NumpadBinding::Note { toggle: true, .. }));
         assert!(instrument.take_console_events().contains(&ConsoleEvent::SettingsChanged));
+    }
+
+    #[test]
+    fn numpad_menu_edits_sources_and_resets_them_on_kind_change() {
+        use crate::numpad::ValueSource;
+        let mut instrument = Instrument::new(Box::new(SilentMidi));
+        instrument.set_console_active(true);
+        instrument.console_input(ConsoleKey::Digit(8));
+        instrument.console_input(ConsoleKey::Digit(8));
+        instrument.console_input(ConsoleKey::Digit(3));
+        instrument.console_input(ConsoleKey::Digit(8));
+        assert_eq!(instrument.numpad_configs()[0].sources[0].on, ValueSource::X);
+        assert!(instrument.take_console_events().contains(&ConsoleEvent::SettingsChanged));
+        instrument.console_input(ConsoleKey::Digit(3));
+        assert_eq!(instrument.numpad_configs()[0].sources[0], PadSources::default());
+        instrument.console_input(ConsoleKey::Digit(9));
+        assert_eq!(instrument.numpad_configs()[0].sources[0].off, ValueSource::X);
     }
 
     impl MidiPort for SilentMidi {

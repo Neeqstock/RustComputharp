@@ -375,6 +375,7 @@ impl Instrument {
     }
 
     fn reset_surface(&mut self) {
+        self.reset_numpad_player(self.pfp.source.index());
         if self.bow_mode.is_touch_gated()
             && (self.multiplayer.active_player.is_some() || !self.pfp.other_surface.active)
             && !self.virtual_touch_active()

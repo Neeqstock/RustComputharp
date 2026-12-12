@@ -59,6 +59,8 @@ repository or stage the ignored reference files.
 - Each keyboard's numpad digits, decimal and divide send momentary/toggle notes or CCs.
   Preserve note ownership per channel, reject same-channel CC conflicts, and
   reset active mappings safely on menu, focus, routing and assignment changes.
+  Axis-driven pads use KB1 touchpad or KB2 PMP, require real touch in touch
+  modes, and cancel queued live CC values before release or safety resets.
 - Entering Keyboard sends Reset All Controllers and full CC7/CC11, centers
   bend, resets modulation/pressure, and cancels pending surface values before
   velocity-127 notes. Controller-specific errors must not stop the other source.
