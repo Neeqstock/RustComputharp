@@ -394,6 +394,13 @@ impl Instrument {
 
     pub(crate) fn selected_surface(&self) -> ControlSource { self.pfp.source }
 
+    pub(crate) fn numpad_axis(&self, source: ControlSource, x_axis: bool) -> Option<u8> {
+        let surface = self.surface(source);
+        if !surface.active { return None; }
+        let axis = if x_axis { &surface.x } else { &surface.y };
+        axis.sample.map(|(value, _)| value.round().clamp(0.0, 127.0) as u8)
+    }
+
     pub(crate) fn output_controllers_active(&self) -> bool {
         ControlSource::ALL.into_iter().any(|source| {
             let surface = self.surface(source);
@@ -958,6 +965,7 @@ impl Instrument {
         if !self.pfp.surface.active {
             return;
         }
+        self.update_numpad_axes(self.pfp.source);
         if !bow {
             if let Some(y) = y {
                 self.set_pfp_pressure(value(y) as u8);

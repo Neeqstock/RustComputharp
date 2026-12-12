@@ -19,6 +19,7 @@ pub struct OutputGuard {
     last_sent: Option<Duration>,
     sent: [Option<i16>; 10],
     pending: [Option<i16>; 10],
+    numpad_pending: [Option<(ControlSource, u8, u8, u8)>; 24],
     values: [Option<i16>; 10],
     next: usize,
     mappings: [OutputMapping; 2],
@@ -32,7 +33,8 @@ impl OutputGuard {
     pub fn new(inner: Box<dyn MidiPort>) -> Self {
         Self {
             inner, clock: Instant::now(), hz: DEFAULT_EXPRESSION_HZ,
-            last_sent: None, sent: [None; 10], pending: [None; 10], values: [None; 10], next: 0,
+            last_sent: None, sent: [None; 10], pending: [None; 10], numpad_pending: [None; 24],
+            values: [None; 10], next: 0,
             mappings: [OutputMapping::default(); 2], source: ControlSource::Touchpad,
             channels: [1, 1],
             touches: [None; 2], touch_sequence: 0,
@@ -89,7 +91,7 @@ impl OutputGuard {
         self.sent[kind] = Some(value);
         self.inner.set_control_source(self.source);
         self.last_sent = Some(at);
-        self.next = (kind + 1) % self.pending.len();
+        self.next = (kind + 1) % (self.pending.len() + self.numpad_pending.len());
     }
 
     fn destination(&self, kind: usize) -> OutputDestination {
@@ -172,10 +174,24 @@ impl OutputGuard {
         }) {
             return;
         }
-        for offset in 0..self.pending.len() {
-            let kind = (self.next + offset) % self.pending.len();
-            if let Some(value) = self.pending[kind].take() {
-                self.send(kind, value, at);
+        let total = self.pending.len() + self.numpad_pending.len();
+        for offset in 0..total {
+            let kind = (self.next + offset) % total;
+            if kind < self.pending.len() {
+                if let Some(value) = self.pending[kind].take() {
+                    self.send(kind, value, at);
+                    break;
+                }
+            } else if let Some((source, channel, cc, value)) = self.numpad_pending[kind - self.pending.len()].take() {
+                self.inner.set_control_source(source);
+                if let Err(error) = self.inner.set_output_channel(channel) {
+                    eprintln!("Could not select MIDI channel {channel}: {error}");
+                } else {
+                    self.inner.set_control_change(cc, value);
+                    self.last_sent = Some(at);
+                }
+                self.inner.set_control_source(self.source);
+                self.next = (kind + 1) % total;
                 break;
             }
         }
@@ -280,6 +296,14 @@ impl MidiPort for OutputGuard {
     fn set_control_change(&mut self, controller: u8, value: u8) {
         if self.select_inner_channel() { self.inner.set_control_change(controller, value); }
     }
+    fn set_numpad_cc_live(&mut self, owner: u8, controller: u8, value: u8) {
+        self.numpad_pending[usize::from(owner)] =
+            Some((self.source, self.channels[self.source.index()], controller, value));
+        self.flush_at(self.clock.elapsed());
+    }
+    fn cancel_numpad_cc_live(&mut self, owner: u8) {
+        self.numpad_pending[usize::from(owner)] = None;
+    }
     fn flush_expression(&mut self) { self.flush_at(self.clock.elapsed()); }
     fn set_expression_rate(&mut self, hz: u16) -> Result<(), String> {
         validate_rate(hz)?;
@@ -317,6 +341,7 @@ impl MidiPort for OutputGuard {
     fn restore_output_selections(&mut self, selections: &MidiOutputSelections) -> Result<(), String> {
         self.inner.restore_output_selections(selections)?;
         self.pending = [None; 10];
+        self.numpad_pending = [None; 24];
         self.sent = [None; 10];
         self.values = [None; 10];
         self.touches = [None; 2];
@@ -326,6 +351,7 @@ impl MidiPort for OutputGuard {
     fn set_output_device(&mut self, index: usize) -> bool {
         if !self.inner.set_output_device(index) { return false; }
         self.pending = [None; 10];
+        self.numpad_pending = [None; 24];
         self.sent = [None; 10];
         self.values = [None; 10];
         self.touches = [None; 2];

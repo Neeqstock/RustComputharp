@@ -53,6 +53,10 @@ impl MidiPort for OwnedMidi {
     fn set_multitouch_area(&mut self, value: u8) { self.inner.set_multitouch_area(value); }
     fn reset_multitouch_area(&mut self) { self.inner.reset_multitouch_area(); }
     fn set_control_change(&mut self, controller: u8, value: u8) { self.inner.set_control_change(controller, value); }
+    fn set_numpad_cc_live(&mut self, owner: u8, controller: u8, value: u8) {
+        self.inner.set_numpad_cc_live(owner, controller, value);
+    }
+    fn cancel_numpad_cc_live(&mut self, owner: u8) { self.inner.cancel_numpad_cc_live(owner); }
     fn flush_expression(&mut self) { self.inner.flush_expression(); }
     fn set_expression_rate(&mut self, hz: u16) -> Result<(), String> { self.inner.set_expression_rate(hz) }
     fn note_on(&mut self, note: u8, velocity: u8) { self.on(1, note, velocity); }

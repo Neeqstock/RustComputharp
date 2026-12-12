@@ -47,6 +47,10 @@ pub trait MidiPort: Send + 'static {
     fn set_control_change(&mut self, controller: u8, value: u8) {
         self.send_message(0xB0, controller, value);
     }
+    fn set_numpad_cc_live(&mut self, _owner: u8, controller: u8, value: u8) {
+        self.set_control_change(controller, value);
+    }
+    fn cancel_numpad_cc_live(&mut self, _owner: u8) {}
     fn flush_expression(&mut self) {}
     fn set_expression_rate(&mut self, _hz: u16) -> Result<(), String> {
         Err("This MIDI output does not support an expression rate guard".into())
