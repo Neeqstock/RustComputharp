@@ -57,6 +57,8 @@ struct Configuration {
     scale_mode: String,
     h_rule: i32,
     v_rule: i32,
+    #[serde(default)]
+    row_offsets: [i32; computharp_core::layout::ROW_COUNT],
     multiplayer_enabled: bool,
     player_modes: [String; 2],
     player_channels: [u8; 2],
@@ -201,6 +203,7 @@ fn encode(name: &str, settings: &Settings, complete: bool) -> Result<String, Str
             scale_mode: settings.scale_mode.key().into(),
             h_rule: settings.h_rule,
             v_rule: settings.v_rule,
+            row_offsets: settings.row_offsets,
             multiplayer_enabled: settings.multiplayer_enabled,
             player_modes: settings.player_modes.map(|mode| mode.key().into()),
             player_channels: settings.player_channels,
@@ -301,6 +304,7 @@ fn read_mapping(path: &Path) -> Result<(String, Settings, bool), String> {
         settings.scale_mode = ScaleCodes::from_key(&config.scale_mode).ok_or_else(|| invalid("invalid scale mode".into()))?;
         settings.h_rule = config.h_rule;
         settings.v_rule = config.v_rule;
+        settings.row_offsets = config.row_offsets;
         settings.multiplayer_enabled = config.multiplayer_enabled;
         for (index, mode) in config.player_modes.iter().enumerate() {
             settings.player_modes[index] = BowModeView::from_key(mode).ok_or_else(|| invalid("invalid player mode".into()))?;
@@ -409,9 +413,10 @@ mod tests {
 
     fn sample() -> Settings {
         let mut numpads = [NumpadConfig::default(); 2];
-        numpads[0].midi = true;
         numpads[0].keys[3] = NumpadBinding::Cc { controller: 30, on: 100, off: 10, toggle: true };
         numpads[1].keys[4] = NumpadBinding::Note { note: 0, velocity: 60, toggle: false };
+        numpads[0].keys[10] = NumpadBinding::Note { note: 127, velocity: 127, toggle: false };
+        numpads[1].keys[11] = NumpadBinding::Cc { controller: 31, on: 127, off: 0, toggle: true };
         Settings {
             numpads,
             multiplayer_enabled: true,
@@ -431,6 +436,7 @@ mod tests {
             scale_mode: ScaleCodes::Dorian,
             h_rule: -2,
             v_rule: 4,
+            row_offsets: [-12, -1, 0, 1, 12],
             keyboard_display: KeyboardDisplay { note_labels: true, centered: true,
                 color_saturation: 42, color_scheme: KeyColorScheme::Neutral,
                 profile: KeyboardProfile::Tkl, legends: KeyboardLegends::Us },
@@ -485,6 +491,7 @@ mod tests {
         assert_eq!(loaded.x_output, settings.x_output);
         assert_eq!(loaded.midi_input, settings.midi_input);
         assert_eq!(loaded.midi_outputs, settings.midi_outputs);
+        assert_eq!(loaded.row_offsets, settings.row_offsets);
         assert_eq!((loaded.keyboard_display, loaded.scale_root, loaded.scale_mode, loaded.h_rule, loaded.v_rule),
             (settings.keyboard_display, settings.scale_root, settings.scale_mode, settings.h_rule, settings.v_rule));
         assert_eq!((loaded.primary_keyboard_device, loaded.secondary_keyboard_device),
@@ -505,6 +512,24 @@ mod tests {
         save(&dir, "alpha", &Settings { expression_hz: 20, ..settings }).unwrap();
         assert_eq!(load(&dir, "alpha").unwrap().expression_hz, 20, "Saving over a name replaces it");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn old_full_presets_default_missing_row_offsets_and_reject_invalid_offsets() {
+        let dir = folder("row-compat");
+        save(&dir, "old", &sample()).unwrap();
+        let path = dir.join("old.json");
+        let mut contents: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        contents["configuration"].as_object_mut().unwrap().remove("row_offsets");
+        std::fs::write(&path, serde_json::to_vec(&contents).unwrap()).unwrap();
+        assert_eq!(load(&dir, "old").unwrap().row_offsets, [0; 5]);
+        for value in [serde_json::json!([0, 0, 0, 0, 13]), serde_json::json!([0, 0])] {
+            contents["configuration"]["row_offsets"] = value;
+            std::fs::write(&path, serde_json::to_vec(&contents).unwrap()).unwrap();
+            assert!(load(&dir, "old").is_err());
+        }
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 
     #[test]

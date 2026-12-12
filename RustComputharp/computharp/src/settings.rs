@@ -5,7 +5,7 @@ use computharp_core::numpad::{NumpadConfig, validate_numpad_configurations};
 use computharp_core::view_model::{GuitarVoicing, KeyboardDisplay, KeyboardLegends, KeyboardProfile, KeyColorScheme};
 use computharp_core::output_guard::{DEFAULT_EXPRESSION_HZ, validate_rate};
 use computharp_core::music::{AbsNotes, ScaleCodes};
-use computharp_core::layout::validate_rules;
+use computharp_core::layout::{validate_rules, validate_row_offsets, ROW_COUNT};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
@@ -42,6 +42,7 @@ pub struct Settings {
     pub scale_mode: ScaleCodes,
     pub h_rule: i32,
     pub v_rule: i32,
+    pub row_offsets: [i32; ROW_COUNT],
     pub primary_keyboard_device: Option<String>,
     pub secondary_keyboard_device: Option<String>,
     pub multiplayer_enabled: bool,
@@ -88,6 +89,7 @@ impl Default for Settings {
             scale_mode: ScaleCodes::Maj,
             h_rule: 1,
             v_rule: 3,
+            row_offsets: [0; ROW_COUNT],
             primary_keyboard_device: None,
             secondary_keyboard_device: None,
             multiplayer_enabled: false,
@@ -142,6 +144,7 @@ pub fn load(path: &Path) -> Result<Option<Settings>, String> {
         let mut scale_mode = None;
         let mut h_rule = None;
         let mut v_rule = None;
+        let mut row_offsets = None;
         let mut primary_keyboard_device = None;
         let mut secondary_keyboard_device = None;
         let mut primary_keyboard_device_seen = false;
@@ -224,6 +227,10 @@ pub fn load(path: &Path) -> Result<Option<Settings>, String> {
                 }
                 "v_rule" if v_rule.is_none() => {
                     v_rule = Some(value.trim().parse().map_err(|_| "Invalid V rule")?);
+                }
+                "row_offsets" if row_offsets.is_none() => {
+                    row_offsets = Some(serde_json::from_str::<[i32; ROW_COUNT]>(value.trim())
+                        .map_err(|error| format!("Invalid row offsets: {error}"))?);
                 }
                 "keyboard_primary_device" if !primary_keyboard_device_seen => {
                     primary_keyboard_device_seen = true;
@@ -335,6 +342,8 @@ pub fn load(path: &Path) -> Result<Option<Settings>, String> {
         validate_rate(hz)?;
         let (h_rule, v_rule) = (h_rule.unwrap_or(1), v_rule.unwrap_or(3));
         validate_rules(h_rule, v_rule)?;
+        let row_offsets = row_offsets.unwrap_or([0; ROW_COUNT]);
+        validate_row_offsets(row_offsets)?;
         let channels = [player_channels[0].unwrap_or(1), player_channels[1].unwrap_or(2)];
         if channels.iter().any(|channel| !(1..=16).contains(channel)) || channels[0] == channels[1] {
             return Err("Multiplayer requires two distinct MIDI channels in 1..=16".into());
@@ -361,6 +370,7 @@ pub fn load(path: &Path) -> Result<Option<Settings>, String> {
             scale_mode: scale_mode.unwrap_or(ScaleCodes::Maj),
             h_rule,
             v_rule,
+            row_offsets,
             primary_keyboard_device,
             secondary_keyboard_device,
             multiplayer_enabled: multiplayer_enabled.unwrap_or(false),
@@ -383,6 +393,7 @@ pub(crate) fn validate(settings: &Settings) -> Result<(), String> {
     settings.touchpad.validate()?;
     validate_rate(settings.expression_hz)?;
     validate_rules(settings.h_rule, settings.v_rule)?;
+    validate_row_offsets(settings.row_offsets)?;
     validate_numpad_configurations(settings.numpads, settings.output_mappings, settings.multiplayer_enabled)?;
     if settings.player_channels.iter().any(|channel| !(1..=16).contains(channel))
         || settings.player_channels[0] == settings.player_channels[1]
@@ -470,6 +481,8 @@ pub fn save(path: &Path, settings: Settings) -> Result<(), String> {
                 settings.scale_root.map_or_else(|| "off".into(), |root| (root as u8).to_string()),
                 settings.scale_mode.key())?;
             writeln!(file, "h_rule={}\nv_rule={}", settings.h_rule, settings.v_rule)?;
+            writeln!(file, "row_offsets={}", serde_json::to_string(&settings.row_offsets)
+                .map_err(io::Error::other)?)?;
             writeln!(file, "keyboard_primary_device={}\nkeyboard_secondary_device={}",
                 settings.primary_keyboard_device.as_deref().unwrap_or(""),
                 settings.secondary_keyboard_device.as_deref().unwrap_or(""))?;
@@ -511,9 +524,10 @@ mod tests {
         let path = directory.join("touchpad.conf");
         assert!(load(&path).unwrap().is_none());
         let mut numpads = [NumpadConfig::default(); 2];
-        numpads[0].midi = true;
         numpads[0].keys[1] = NumpadBinding::Note { note: 60, velocity: 90, toggle: true };
         numpads[1].keys[2] = NumpadBinding::Cc { controller: 30, on: 100, off: 12, toggle: false };
+        numpads[0].keys[10] = NumpadBinding::Note { note: 127, velocity: 127, toggle: false };
+        numpads[1].keys[11] = NumpadBinding::Cc { controller: 31, on: 127, off: 0, toggle: true };
         let settings = Settings {
             numpads,
             multiplayer_enabled: true,
@@ -551,6 +565,7 @@ mod tests {
             scale_mode: ScaleCodes::Dorian,
             h_rule: -2,
             v_rule: -5,
+            row_offsets: [-12, -1, 0, 1, 12],
             primary_keyboard_device: Some("/dev/input/by-id/keyboard-primary".into()),
             secondary_keyboard_device: Some("/dev/input/by-id/keyboard-secondary".into()),
             ..Settings::default()
@@ -578,6 +593,7 @@ mod tests {
         assert_eq!(loaded.scale_root, settings.scale_root);
         assert_eq!(loaded.scale_mode, settings.scale_mode);
         assert_eq!((loaded.h_rule, loaded.v_rule), (-2, -5));
+        assert_eq!(loaded.row_offsets, settings.row_offsets);
         assert_eq!(loaded.primary_keyboard_device, settings.primary_keyboard_device);
         assert_eq!(loaded.secondary_keyboard_device, settings.secondary_keyboard_device);
         for mode in ScaleCodes::ALL {
@@ -601,6 +617,7 @@ mod tests {
         assert_eq!(loaded.scale_root, None);
         assert_eq!(loaded.scale_mode, ScaleCodes::Maj);
         assert_eq!((loaded.h_rule, loaded.v_rule), (1, 3));
+        assert_eq!(loaded.row_offsets, [0; ROW_COUNT]);
         assert_eq!(loaded.primary_keyboard_device, None);
         assert_eq!(loaded.secondary_keyboard_device, None);
         assert_eq!(loaded.numpads, [NumpadConfig::default(); 2]);
@@ -658,6 +675,9 @@ mod tests {
             "sensitivity=2\nsmoothing_ms=80\nv_rule=0",
             "sensitivity=2\nsmoothing_ms=80\nh_rule=-8",
             "sensitivity=2\nsmoothing_ms=80\nv_rule=13",
+            "sensitivity=2\nsmoothing_ms=80\nrow_offsets=[0,0,0,0,13]",
+            "sensitivity=2\nsmoothing_ms=80\nrow_offsets=[0,0]",
+            "sensitivity=2\nsmoothing_ms=80\nrow_offsets=[0,0,0,0,0]\nrow_offsets=[0,0,0,0,0]",
             "sensitivity=2\nsmoothing_ms=80\nh_rule=1\nh_rule=2",
             "sensitivity=2\nsmoothing_ms=80\nscale_root=0\nscale_root=1",
             "sensitivity=2\nsmoothing_ms=80\nkeyboard_primary_device=keyboard\nkeyboard_secondary_device=keyboard",

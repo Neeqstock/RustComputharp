@@ -58,11 +58,11 @@ impl MidiPort for OwnedMidi {
     fn note_on(&mut self, note: u8, velocity: u8) { self.on(1, note, velocity); }
     fn note_off(&mut self, note: u8) { self.off(1, note); }
     fn note_on_key(&mut self, owner: u8, note: u8, velocity: u8) {
-        assert!(owner < 20 && note < 128);
+        assert!(usize::from(owner) < 2 * crate::numpad::NUMPAD_KEYS && note < 128);
         self.on(1u32 << (owner + 1), note, velocity);
     }
     fn note_off_key(&mut self, owner: u8, note: u8) {
-        assert!(owner < 20 && note < 128);
+        assert!(usize::from(owner) < 2 * crate::numpad::NUMPAD_KEYS && note < 128);
         self.off(1u32 << (owner + 1), note);
     }
     fn set_pressure(&mut self, value: u8) { self.inner.set_pressure(value); }

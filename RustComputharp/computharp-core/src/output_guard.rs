@@ -568,7 +568,6 @@ mod tests {
         instrument.set_player_mode(1, BowModeView::Pad).unwrap();
         let mut configs = [NumpadConfig::default(); 2];
         for config in &mut configs {
-            config.midi = true;
             config.keys[1] = NumpadBinding::Cc { controller: 30, on: 100, off: 0, toggle: false };
         }
         instrument.set_numpad_configs(configs).unwrap();
@@ -766,7 +765,6 @@ mod tests {
         let mut instrument = Instrument::new(Box::new(OutputGuard::new(Box::new(port))));
         instrument.set_primary_device("first".into());
         let mut configs = [NumpadConfig::default(); 2];
-        configs[0].midi = true;
         configs[0].keys[1] = NumpadBinding::Note { note: 60, velocity: 100, toggle: false };
         configs[0].keys[2] = NumpadBinding::Cc { controller: 30, on: 100, off: 10, toggle: true };
         instrument.set_numpad_configs(configs).unwrap();
@@ -805,9 +803,9 @@ mod tests {
         instrument.set_multiplayer_enabled(true).unwrap();
         let mut configs = [NumpadConfig::default(); 2];
         for config in &mut configs {
-            config.midi = true;
             config.keys[1] = NumpadBinding::Note { note: 70, velocity: 100, toggle: true };
         }
+
         instrument.set_numpad_configs(configs).unwrap();
         messages.lock().unwrap().clear();
         instrument.process_key_event("first", 0x5A, Down);
@@ -832,6 +830,65 @@ mod tests {
     }
 
     #[test]
+    fn decimal_and_divide_route_per_player_and_release_on_menu() {
+        use crate::keyboard::KeyPressState::{Down, Up};
+        use crate::numpad::{NumpadBinding, NumpadConfig};
+        use crate::Instrument;
+        let messages = Arc::new(Mutex::new(Vec::new()));
+        let port = ChannelRecorder { channel: 1, messages: messages.clone() };
+        let mut instrument = Instrument::new(Box::new(OutputGuard::new(Box::new(port))));
+        instrument.set_primary_device("first".into());
+        instrument.set_secondary_device("second".into());
+        instrument.set_multiplayer_enabled(true).unwrap();
+        let mut configs = [NumpadConfig::default(); 2];
+        configs[0].keys[10] = NumpadBinding::Note { note: 98, velocity: 100, toggle: false };
+        configs[1].keys[11] = NumpadBinding::Note { note: 98, velocity: 110, toggle: true };
+        instrument.set_numpad_configs(configs).unwrap();
+        messages.lock().unwrap().clear();
+        instrument.process_key_event("first", 0x6e, Down);
+        instrument.process_key_event("second", 0x6f, Down);
+        instrument.process_key_event("second", 0x6f, Up);
+        instrument.process_key_event("first", 0x6e, Up);
+        instrument.toggle_console();
+        let wire = messages.lock().unwrap().clone();
+        assert!(wire.contains(&vec![0x90, 98, 100]));
+        assert!(wire.contains(&vec![0x91, 98, 110]));
+        assert!(wire.contains(&vec![0x90, 98, 0]));
+        assert!(wire.contains(&vec![0x91, 98, 0]));
+        messages.lock().unwrap().clear();
+        instrument.process_key_event("second", 0x6f, Down);
+        instrument.process_key_event("second", 0x6f, Up);
+        assert!(messages.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn row_offsets_retune_both_multiplayer_channels_without_stuck_notes() {
+        use crate::keyboard::KeyPressState::{Down, Up};
+        use crate::Instrument;
+        let messages = Arc::new(Mutex::new(Vec::new()));
+        let port = ChannelRecorder { channel: 1, messages: messages.clone() };
+        let mut instrument = Instrument::new(Box::new(OutputGuard::new(Box::new(port))));
+        instrument.set_primary_device("first".into());
+        instrument.set_secondary_device("second".into());
+        instrument.set_multiplayer_enabled(true).unwrap();
+        instrument.process_key_event("first", 0x41, Down);
+        instrument.process_key_event("second", 0x41, Down);
+        messages.lock().unwrap().clear();
+        instrument.set_layout(1, 3, [0, 2, 0, 0, 0]).unwrap();
+        let wire = messages.lock().unwrap().clone();
+        for channel in [0x90, 0x91] {
+            assert!(wire.contains(&vec![channel, 63, 0]), "{wire:?}");
+            assert!(wire.contains(&vec![channel, 65, 127]), "{wire:?}");
+        }
+        messages.lock().unwrap().clear();
+        instrument.process_key_event("first", 0x41, Up);
+        instrument.process_key_event("second", 0x41, Up);
+        let wire = messages.lock().unwrap().clone();
+        assert!(wire.contains(&vec![0x90, 65, 0]));
+        assert!(wire.contains(&vec![0x91, 65, 0]));
+    }
+
+    #[test]
     fn numpad_cc_conflicts_are_checked_for_shared_and_distinct_channels() {
         use crate::numpad::{NumpadBinding, NumpadConfig, validate_numpad_configurations};
         let mut configs = [NumpadConfig::default(); 2];
@@ -843,6 +900,9 @@ mod tests {
         configs[0].keys[1] = cc;
         assert!(validate_numpad_configurations(configs, [OutputMapping::default(); 6], true).is_err());
         configs[0].keys[1] = NumpadBinding::Disabled;
+        configs[0].keys[11] = cc;
+        assert!(validate_numpad_configurations(configs, [OutputMapping::default(); 6], true).is_err());
+        configs[0].keys[11] = NumpadBinding::Disabled;
         let mut mappings = [OutputMapping::default(); 6];
         mappings[3].expression = OutputDestination::Cc(30);
         assert!(validate_numpad_configurations(configs, mappings, true).is_err());

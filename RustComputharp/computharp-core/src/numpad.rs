@@ -5,6 +5,21 @@ use crate::Instrument;
 use std::fmt;
 use std::str::FromStr;
 
+pub const NUMPAD_KEYS: usize = 12;
+
+pub fn numpad_index(code: u16) -> Option<usize> {
+    match code {
+        0x60..=0x69 => Some((code - 0x60) as usize),
+        0x6E => Some(10),
+        0x6F => Some(11),
+        _ => None,
+    }
+}
+
+pub fn numpad_key_label(index: usize) -> String {
+    match index { 10 => ".".into(), 11 => "/".into(), _ => index.to_string() }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum NumpadBinding {
     #[default]
@@ -31,8 +46,7 @@ impl NumpadBinding {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct NumpadConfig {
-    pub midi: bool,
-    pub keys: [NumpadBinding; 10],
+    pub keys: [NumpadBinding; NUMPAD_KEYS],
 }
 
 impl NumpadConfig {
@@ -43,7 +57,7 @@ impl NumpadConfig {
 
 impl fmt::Display for NumpadConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", if self.midi { "midi" } else { "scale" })?;
+        write!(f, "midi")?;
         for key in self.keys {
             match key {
                 NumpadBinding::Disabled => write!(f, ";off")?,
@@ -61,9 +75,11 @@ impl FromStr for NumpadConfig {
     type Err = String;
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         let fields = text.split(';').collect::<Vec<_>>();
-        if fields.len() != 11 { return Err("Numpad mapping requires a mode and ten keys".into()); }
-        let midi = match fields[0] { "midi" => true, "scale" => false, _ => return Err("Invalid numpad mode".into()) };
-        let mut keys = [NumpadBinding::Disabled; 10];
+        if fields.len() != 11 && fields.len() != NUMPAD_KEYS + 1 {
+            return Err("Numpad mapping requires a mode and ten or twelve keys".into());
+        }
+        match fields[0] { "midi" | "scale" => {}, _ => return Err("Invalid numpad mode".into()) };
+        let mut keys = [NumpadBinding::Disabled; NUMPAD_KEYS];
         for (index, field) in fields[1..].iter().enumerate() {
             let parts = field.split(':').collect::<Vec<_>>();
             let number = |value: &str| value.parse::<u8>().map_err(|_| "Invalid numpad MIDI value");
@@ -79,7 +95,7 @@ impl FromStr for NumpadConfig {
                 _ => return Err(format!("Invalid numpad key {index}")),
             };
         }
-        let config = Self { midi, keys };
+        let config = Self { keys };
         config.validate()?;
         Ok(config)
     }
@@ -88,9 +104,9 @@ impl FromStr for NumpadConfig {
 #[derive(Default)]
 pub(crate) struct NumpadState {
     configs: [NumpadConfig; 2],
-    down: [[bool; 10]; 2],
-    active: [[bool; 10]; 2],
-    blocked: [[bool; 10]; 2],
+    down: [[bool; NUMPAD_KEYS]; 2],
+    active: [[bool; NUMPAD_KEYS]; 2],
+    blocked: [[bool; NUMPAD_KEYS]; 2],
 }
 
 pub fn validate_numpad_configurations(
@@ -98,11 +114,11 @@ pub fn validate_numpad_configurations(
 ) -> Result<(), String> {
     for config in configs { config.validate()?; }
     for player in 0..2 {
-        for digit in 0..10 {
+        for digit in 0..NUMPAD_KEYS {
             let Some(cc) = configs[player].keys[digit].cc() else { continue };
             for other_player in 0..2 {
                 if multiplayer && other_player != player { continue; }
-                for other_digit in 0..10 {
+                for other_digit in 0..NUMPAD_KEYS {
                     if (other_player, other_digit) > (player, digit)
                         && configs[other_player].keys[other_digit].cc() == Some(cc)
                     {
@@ -132,6 +148,7 @@ impl Instrument {
             self.reset_numpad();
             self.numpad.configs = configs;
         }
+
         Ok(())
     }
 
@@ -152,7 +169,6 @@ impl Instrument {
             if down { self.numpad.blocked[player][digit] = true; }
             return false;
         }
-        if !self.numpad.configs[player].midi { return false; }
         if previous == down || blocked { return true; }
         let binding = self.numpad.configs[player].keys[digit];
         let toggle = match binding {
@@ -171,7 +187,7 @@ impl Instrument {
     fn send_numpad(&mut self, player: usize, digit: usize, binding: NumpadBinding, active: bool) {
         let previous = self.selected_surface();
         if self.multiplayer_enabled() { self.select_surface(Self::player_source(player)); }
-        let owner = (player * 10 + digit) as u8;
+        let owner = (player * NUMPAD_KEYS + digit) as u8;
         match binding {
             NumpadBinding::Disabled => {}
             NumpadBinding::Note { note, velocity, .. } => {
@@ -189,7 +205,7 @@ impl Instrument {
     }
 
     pub(crate) fn reset_numpad_player(&mut self, player: usize) {
-        for digit in 0..10 {
+        for digit in 0..NUMPAD_KEYS {
             if self.numpad.active[player][digit] {
                 self.numpad.active[player][digit] = false;
                 let binding = self.numpad.configs[player].keys[digit];
@@ -201,7 +217,25 @@ impl Instrument {
 
     pub(crate) fn forget_numpad_player(&mut self, player: usize) {
         self.reset_numpad_player(player);
-        self.numpad.down[player] = [false; 10];
-        self.numpad.blocked[player] = [false; 10];
+        self.numpad.down[player] = [false; NUMPAD_KEYS];
+        self.numpad.blocked[player] = [false; NUMPAD_KEYS];
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_modes_preserve_ten_bindings_and_new_keys_default_to_disabled() {
+        for mode in ["scale", "midi"] {
+            let legacy = format!("{mode};note:98:100:false;cc:8:127:0:true;off;off;off;off;off;off;off;off");
+            let mut config: NumpadConfig = legacy.parse().unwrap();
+            assert_eq!(config.keys[0], NumpadBinding::Note { note: 98, velocity: 100, toggle: false });
+            assert_eq!(config.keys[1], NumpadBinding::Cc { controller: 8, on: 127, off: 0, toggle: true });
+            assert_eq!(config.keys[10..], [NumpadBinding::Disabled; 2]);
+            config.keys[11] = NumpadBinding::Note { note: 127, velocity: 1, toggle: true };
+            assert_eq!(config.to_string().parse::<NumpadConfig>().unwrap(), config);
+        }
     }
 }

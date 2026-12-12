@@ -1,7 +1,7 @@
 //! Keyboard-driven console menu: a headless navigation model the GUI only draws.
 
 use crate::input::NUMPAD_ENTER;
-use crate::layout::{LayoutPreset, MAX_H_RULE, MAX_V_RULE, step_rule};
+use crate::layout::{LayoutPreset, MAX_H_RULE, MAX_V_RULE, MAX_ROW_OFFSET, ROW_COUNT, step_rule};
 use crate::midi::{OutputDestination, OutputMapping, OUTPUT_CHOICES};
 use crate::numpad::NumpadBinding;
 use crate::music::{AbsNotes, ScaleCodes};
@@ -84,6 +84,7 @@ pub enum ConsoleScreen {
     MidiOut,
     MidiIn,
     Music,
+    RowOffsets,
     Mappings,
     Keyboard,
     Multiplayer,
@@ -97,6 +98,7 @@ impl ConsoleScreen {
             Self::Root => None,
             Self::Multiplayer => Some((Self::Keyboard, 6)),
             Self::Numpad => Some((Self::Keyboard, 7)),
+            Self::RowOffsets => Some((Self::Music, 5)),
             _ => ROOT_ENTRIES.iter().position(|entry| entry.screen == self)
                 .map(|cursor| (Self::Root, cursor)),
         }
@@ -107,6 +109,7 @@ impl ConsoleScreen {
             Self::Root => "computharp",
             Self::Multiplayer => "Multiplayer",
             Self::Numpad => "Numpad MIDI",
+            Self::RowOffsets => "Row offsets",
             _ => ROOT_ENTRIES.iter().find(|entry| entry.screen == self)
                 .expect("root menu screen").label,
         }
@@ -117,6 +120,7 @@ impl ConsoleScreen {
             Self::Root => "computharp",
             Self::Multiplayer => "multiplayer",
             Self::Numpad => "numpad",
+            Self::RowOffsets => "row offsets",
             _ => ROOT_ENTRIES.iter().find(|entry| entry.screen == self)
                 .expect("root menu screen").path,
         };
@@ -215,6 +219,9 @@ enum Row {
     Layout,
     HRule,
     VRule,
+    RowOffsetsMenu,
+    RowOffset(usize),
+    ResetRowOffsets,
     MappingPick,
     MappingLoad,
     MappingSaveAs,
@@ -237,7 +244,6 @@ enum Row {
     PlayerTwoChannel,
     NumpadMenu,
     NumpadPlayer,
-    NumpadMode,
     NumpadDigit,
     NumpadKind,
     NumpadNumber,
@@ -480,7 +486,9 @@ impl Instrument {
     fn rows(&self) -> Vec<Row> {
         match self.console.screen {
             ConsoleScreen::Sound => vec![Row::XOutput],
-            ConsoleScreen::Music => vec![Row::ScaleRoot, Row::ScaleType, Row::Layout, Row::HRule, Row::VRule],
+            ConsoleScreen::Music => vec![Row::ScaleRoot, Row::ScaleType, Row::Layout, Row::HRule, Row::VRule, Row::RowOffsetsMenu],
+            ConsoleScreen::RowOffsets => vec![Row::RowOffset(0), Row::RowOffset(1), Row::RowOffset(2),
+                Row::RowOffset(3), Row::RowOffset(4), Row::ResetRowOffsets],
             ConsoleScreen::Keyboard => vec![
                 Row::KeyLabels, Row::KeyAlignment, Row::KeyProfile, Row::KeyLegends, Row::KeySaturation, Row::KeyColors,
                 Row::MultiplayerMenu,
@@ -490,7 +498,7 @@ impl Instrument {
                 Row::MultiplayerEnabled, Row::PlayerOneMode, Row::PlayerOneChannel,
                 Row::PlayerTwoMode, Row::PlayerTwoChannel,
             ],
-            ConsoleScreen::Numpad => vec![Row::NumpadPlayer, Row::NumpadMode, Row::NumpadDigit,
+            ConsoleScreen::Numpad => vec![Row::NumpadPlayer, Row::NumpadDigit,
                 Row::NumpadKind, Row::NumpadNumber, Row::NumpadOn, Row::NumpadOff, Row::NumpadToggle],
             ConsoleScreen::Mappings => vec![
                 Row::MappingPick, Row::MappingLoad, Row::MappingSaveAs, Row::MappingDuplicate,
@@ -650,7 +658,12 @@ impl Instrument {
                 Some(Row::MappingPick) => {}
                 Some(Row::MultiplayerMenu) => self.console_go(ConsoleScreen::Multiplayer, 0),
                 Some(Row::NumpadMenu) => self.console_go(ConsoleScreen::Numpad, 0),
-                Some(Row::NumpadPlayer | Row::NumpadMode | Row::NumpadDigit | Row::NumpadKind
+                Some(Row::RowOffsetsMenu) => self.console_go(ConsoleScreen::RowOffsets, 0),
+                Some(Row::ResetRowOffsets) => match self.set_layout(self.h_rule, self.v_rule, [0; ROW_COUNT]) {
+                    Ok(()) => self.console.events.push(ConsoleEvent::SettingsChanged),
+                    Err(error) => self.console.message = Some(error),
+                },
+                Some(Row::NumpadPlayer | Row::NumpadDigit | Row::NumpadKind
                     | Row::NumpadToggle) => { self.console_adjust(1); }
                 Some(Row::MultiplayerEnabled | Row::PlayerOneMode | Row::PlayerTwoMode) => {
                     self.console_adjust(1);
@@ -685,7 +698,7 @@ impl Instrument {
                 Some(Row::LearnY) => self.console.events.push(ConsoleEvent::LearnRequested(LearnAxis::Y)),
                 Some(Row::Guard | Row::Sensitivity | Row::Smoothing | Row::Deadzone | Row::ScaleRoot
                     | Row::ScaleType | Row::HRule | Row::VRule | Row::PlayerOneChannel
-                    | Row::PlayerTwoChannel | Row::NumpadNumber | Row::NumpadOn | Row::NumpadOff) | None => {}
+                    | Row::PlayerTwoChannel | Row::NumpadNumber | Row::NumpadOn | Row::NumpadOff | Row::RowOffset(_)) | None => {}
             },
         }
     }
@@ -701,17 +714,17 @@ impl Instrument {
                 true
             }
             Row::NumpadDigit => {
-                self.console.numpad_digit = (self.console.numpad_digit as i32 + sign).rem_euclid(10) as usize;
+                self.console.numpad_digit = (self.console.numpad_digit as i32 + sign)
+                    .rem_euclid(crate::numpad::NUMPAD_KEYS as i32) as usize;
                 true
             }
-            Row::NumpadMode | Row::NumpadKind | Row::NumpadNumber | Row::NumpadOn
+            Row::NumpadKind | Row::NumpadNumber | Row::NumpadOn
             | Row::NumpadOff | Row::NumpadToggle => {
                 let player = self.console.numpad_player;
                 let digit = self.console.numpad_digit;
                 let mut configs = self.numpad_configs();
                 let binding = &mut configs[player].keys[digit];
                 match row {
-                    Row::NumpadMode => configs[player].midi = !configs[player].midi,
                     Row::NumpadKind => {
                         let current = match *binding { NumpadBinding::Disabled => 0, NumpadBinding::Note { .. } => 1,
                             NumpadBinding::Cc { .. } => 2 };
@@ -996,6 +1009,16 @@ impl Instrument {
                 }
                 true
             }
+            Row::RowOffset(index) => {
+                let mut offsets = self.row_offsets;
+                offsets[index] = (offsets[index] + sign).clamp(-MAX_ROW_OFFSET, MAX_ROW_OFFSET);
+                if let Err(error) = self.set_layout(self.h_rule, self.v_rule, offsets) {
+                    self.console.message = Some(error);
+                } else {
+                    self.console.events.push(ConsoleEvent::SettingsChanged);
+                }
+                true
+            }
             Row::MappingPick => {
                 let count = self.console.mapping_names.len() as i32;
                 if count > 0 {
@@ -1004,7 +1027,7 @@ impl Instrument {
                 }
                 true
             }
-            Row::NumpadMenu | Row::MultiplayerMenu | Row::MappingLoad | Row::MappingSaveAs | Row::MappingDuplicate | Row::MappingRename
+            Row::RowOffsetsMenu | Row::ResetRowOffsets | Row::NumpadMenu | Row::MultiplayerMenu | Row::MappingLoad | Row::MappingSaveAs | Row::MappingDuplicate | Row::MappingRename
             | Row::MappingDelete | Row::MappingImport | Row::MappingExport => false,
             Row::Apply | Row::Reset | Row::Refresh | Row::Disconnect | Row::ApplyInput
             | Row::ResetInput | Row::LearnX | Row::LearnY => false,
@@ -1129,6 +1152,10 @@ impl Instrument {
                     Row::Layout => entry("Layout preset", Some(self.layout_preset().name().to_string()), true, false),
                     Row::HRule => entry("H rule (semitones)", Some(self.h_rule.to_string()), true, false),
                     Row::VRule => entry("V rule (semitones)", Some(self.v_rule.to_string()), true, false),
+                    Row::RowOffsetsMenu => entry("Row offsets", None, false, false),
+                    Row::RowOffset(index) => entry(["Z row", "A row", "Q row", "1 row", "F1 row"][*index],
+                        Some(format!("{:+} semitones", self.row_offsets[*index])), true, false),
+                    Row::ResetRowOffsets => entry("Reset offsets", None, false, false),
                     Row::MappingPick => entry("Configuration/Preset", Some(self.selected_mapping()
                         .unwrap_or_else(|| "(none saved)".into())), true, false),
                     Row::MappingLoad => entry("Load", None, false, false),
@@ -1151,9 +1178,7 @@ impl Instrument {
                     Row::MultiplayerMenu => entry("Multiplayer", None, false, false),
                     Row::NumpadMenu => entry("Numpad MIDI", None, false, false),
                     Row::NumpadPlayer => entry("Keyboard", Some(format!("KB{}", self.console.numpad_player + 1)), true, false),
-                    Row::NumpadMode => entry("Numpad mode", Some(
-                        if self.numpad_configs()[self.console.numpad_player].midi { "MIDI" } else { "Scale" }.into()), true, false),
-                    Row::NumpadDigit => entry("Key", Some(self.console.numpad_digit.to_string()), true, false),
+                    Row::NumpadDigit => entry("Key", Some(crate::numpad::numpad_key_label(self.console.numpad_digit)), true, false),
                     Row::NumpadKind | Row::NumpadNumber | Row::NumpadOn | Row::NumpadOff | Row::NumpadToggle => {
                         let binding = self.numpad_configs()[self.console.numpad_player].keys[self.console.numpad_digit];
                         let (label, value) = match (*row, binding) {
@@ -1369,6 +1394,8 @@ impl Row {
             Self::LearnX => "Learn X", Self::LearnY => "Learn Y",
             Self::ScaleRoot => "Scale root", Self::ScaleType => "Scale / mode",
             Self::Layout => "Layout preset", Self::HRule => "H rule", Self::VRule => "V rule",
+            Self::RowOffsetsMenu => "Row offsets", Self::RowOffset(_) => "Row offset",
+            Self::ResetRowOffsets => "Reset offsets",
             Self::MappingPick => "Configuration/Preset", Self::MappingLoad => "Load",
             Self::MappingSaveAs => "Save as", Self::MappingDuplicate => "Duplicate",
             Self::MappingRename => "Rename", Self::MappingDelete => "Delete",
@@ -1379,7 +1406,7 @@ impl Row {
             Self::KeyColors => "Color scheme",
             Self::MultiplayerMenu | Self::MultiplayerEnabled => "Multiplayer",
             Self::NumpadMenu => "Numpad MIDI", Self::NumpadPlayer => "Keyboard",
-            Self::NumpadMode => "Numpad mode", Self::NumpadDigit => "Key",
+            Self::NumpadDigit => "Key",
             Self::NumpadKind => "Action", Self::NumpadNumber => "Number",
             Self::NumpadOn => "On value", Self::NumpadOff => "Off value",
             Self::NumpadToggle => "Behavior",
@@ -1520,11 +1547,9 @@ mod tests {
         assert_eq!(instrument.console_view().breadcrumb, "computharp > keyboard > numpad");
         instrument.console_input(ConsoleKey::Digit(2));
         instrument.console_input(ConsoleKey::Digit(3));
-        instrument.console_input(ConsoleKey::Digit(4));
         let config = instrument.numpad_configs()[0];
-        assert!(config.midi);
         assert!(matches!(config.keys[1], NumpadBinding::Note { note: 60, velocity: 127, toggle: false }));
-        instrument.console_input(ConsoleKey::Digit(8));
+        instrument.console_input(ConsoleKey::Digit(7));
         assert!(matches!(instrument.numpad_configs()[0].keys[1], NumpadBinding::Note { toggle: true, .. }));
         assert!(instrument.take_console_events().contains(&ConsoleEvent::SettingsChanged));
     }
@@ -1658,6 +1683,25 @@ mod tests {
             assert!(instrument.set_rules(h, v).is_err());
             assert_eq!((instrument.h_rule, instrument.v_rule), (1, 1));
         }
+
+    }
+
+    #[test]
+    fn row_offsets_menu_edits_resets_and_returns_to_music() {
+        let mut instrument = Instrument::new(Box::new(SilentMidi));
+        instrument.set_console_active(true);
+        instrument.console_input(ConsoleKey::Digit(6));
+        instrument.console_input(ConsoleKey::Digit(6));
+        assert_eq!(instrument.console_view().breadcrumb, "computharp > music > row offsets");
+        instrument.console_input(ConsoleKey::Digit(2));
+        instrument.console_input(ConsoleKey::Right);
+        assert_eq!(instrument.row_offsets, [0, 1, 0, 0, 0]);
+        assert_eq!(instrument.layout_preset(), LayoutPreset::Customized);
+        assert!(instrument.take_console_events().contains(&ConsoleEvent::SettingsChanged));
+        instrument.console_input(ConsoleKey::Digit(6));
+        assert_eq!(instrument.row_offsets, [0; 5]);
+        instrument.console_input(ConsoleKey::Digit(0));
+        assert_eq!(instrument.console_view().breadcrumb, "computharp > music");
     }
 
     #[test]

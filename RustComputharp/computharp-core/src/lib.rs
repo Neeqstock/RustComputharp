@@ -15,7 +15,7 @@ pub mod numpad;
 
 use color::RgbaColor;
 use keyboard::{Keyboard, KeyboardId, KeyPressState, KKeyType};
-use layout::{LayoutPreset, validate_rules};
+use layout::{LayoutPreset, ROW_COUNT, validate_row_offsets, validate_rules};
 use midi::{MidiOutputSelections, MidiPort, OutputMapping};
 use music::{AbsNotes, MidiNotes, Scale, ScaleCodes};
 use view_model::{BowModeView, ControlSource, KeyboardDisplay, KeyboardView, KeyView, ScaleView, ViewModel};
@@ -31,6 +31,7 @@ pub struct Instrument {
     pub master_pitch: i32,
     pub h_rule: i32,
     pub v_rule: i32,
+    pub row_offsets: [i32; ROW_COUNT],
     pub scale: Option<Scale>,
     pub last_note: Option<MidiNotes>,
     pub bow_mode: BowModeView,
@@ -112,6 +113,7 @@ impl Instrument {
             master_pitch: 60,
             h_rule: 1,
             v_rule: 3,
+            row_offsets: [0; ROW_COUNT],
             scale: None,
             last_note: None,
             bow_mode: BowModeView::Off,
@@ -300,9 +302,9 @@ impl Instrument {
             }
             return true;
         }
-        if (0x60..=0x69).contains(&key_code) {
+        if let Some(index) = numpad::numpad_index(key_code) {
             let id = self.identify_keyboard(device_name);
-            if self.process_numpad_key(id, (key_code - 0x60) as usize, state) {
+            if self.process_numpad_key(id, index, state) {
                 self.set_key_state(id, key_code, state);
                 return true;
             }
@@ -627,12 +629,7 @@ impl Instrument {
                     }
                     0x6B => self.cycle_scale_type(1),
                     0x6D => self.cycle_scale_type(-1),
-                    // Numpad root selection preserves the chosen scale type.
-                    k => {
-                        if let Some(root) = numpad_key_to_root(k) {
-                            self.select_scale_root(root);
-                        }
-                    }
+                    _ => {}
                 }
             }
             KeyPressState::Up => {
@@ -755,7 +752,7 @@ impl Instrument {
     }
 }
 
-fn rebuild_note_keys(keyboard: &mut Keyboard, master_pitch: i32, h: i32, v: i32) {
+fn rebuild_note_keys(keyboard: &mut Keyboard, master_pitch: i32, h: i32, v: i32, offsets: [i32; ROW_COUNT]) {
     let row_key_codes: [&[u16]; 5] = [
         &[0x5A, 0x58, 0x43, 0x56, 0x42, 0x4E, 0x4D, 0xBC, 0xBE, 0xBD],
         &[0x41, 0x53, 0x44, 0x46, 0x47, 0x48, 0x4A, 0x4B, 0x4C, 0xC0, 0xDE, 0xBF],
@@ -765,7 +762,7 @@ fn rebuild_note_keys(keyboard: &mut Keyboard, master_pitch: i32, h: i32, v: i32)
     ];
     keyboard.note_keys = row_key_codes.iter().enumerate().map(|(row, codes)| {
         codes.iter().enumerate().filter_map(|(col, &key_code)| {
-            let note = MidiNotes::from_pitch_value(master_pitch + row as i32 * v + col as i32 * h)?;
+            let note = MidiNotes::from_pitch_value(master_pitch + row as i32 * v + col as i32 * h + offsets[row])?;
             let state = keyboard.note_keys.iter().flatten().find(|key| key.key_code == key_code)
                 .map_or(KeyPressState::Up, |key| key.key_press_state);
             Some(keyboard::KKey {
@@ -776,43 +773,32 @@ fn rebuild_note_keys(keyboard: &mut Keyboard, master_pitch: i32, h: i32, v: i32)
     }).collect();
 }
 
-/// Map numpad virtual key codes to absolute notes.
-/// Mirrors ComputharpDmiBox.NumpadScaleSelectors.
-fn numpad_key_to_root(vk: u16) -> Option<AbsNotes> {
-    match vk {
-        0x60 => Some(AbsNotes::C),      // NumPad0
-        0x6E => Some(AbsNotes::SC),     // Decimal
-        0x61 => Some(AbsNotes::D),      // NumPad1
-        0x62 => Some(AbsNotes::SD),     // NumPad2
-        0x63 => Some(AbsNotes::E),      // NumPad3
-        0x64 => Some(AbsNotes::F),      // NumPad4
-        0x65 => Some(AbsNotes::SF),     // NumPad5
-        0x66 => Some(AbsNotes::G),      // NumPad6
-        0x67 => Some(AbsNotes::SG),     // NumPad7
-        0x68 => Some(AbsNotes::A),      // NumPad8
-        0x69 => Some(AbsNotes::SA),     // NumPad9
-        0x6F => Some(AbsNotes::B),      // Divide
-        0x6A => None,                   // Reserved for MIDI panic
-        _ => None,
-    }
-}
-
 impl Instrument {
     pub fn layout_preset(&self) -> LayoutPreset {
-        LayoutPreset::from_rules(self.h_rule, self.v_rule)
+        if self.row_offsets == [0; ROW_COUNT] {
+            LayoutPreset::from_rules(self.h_rule, self.v_rule)
+        } else {
+            LayoutPreset::Customized
+        }
     }
 
     pub fn set_layout_preset(&mut self, preset: LayoutPreset) -> Result<(), String> {
         let (h, v) = preset.rules().ok_or("Edit H/V rules to customize the layout")?;
-        self.set_rules(h, v)
+        self.set_layout(h, v, [0; ROW_COUNT])
     }
 
     /// Sets the horizontal and vertical interval rules and retunes both keyboards.
     pub fn set_rules(&mut self, h_rule: i32, v_rule: i32) -> Result<(), String> {
+        self.set_layout(h_rule, v_rule, self.row_offsets)
+    }
+
+    pub fn set_layout(&mut self, h_rule: i32, v_rule: i32, row_offsets: [i32; ROW_COUNT]) -> Result<(), String> {
         validate_rules(h_rule, v_rule)?;
-        if (self.h_rule, self.v_rule) != (h_rule, v_rule) {
+        validate_row_offsets(row_offsets)?;
+        if (self.h_rule, self.v_rule, self.row_offsets) != (h_rule, v_rule, row_offsets) {
             self.h_rule = h_rule;
             self.v_rule = v_rule;
+            self.row_offsets = row_offsets;
             self.rebuild_primary_keyboard();
             self.rebuild_secondary_keyboard();
             if self.multiplayer.enabled && self.multiplayer.active_player.is_none() {
@@ -832,11 +818,11 @@ impl Instrument {
     }
 
     fn rebuild_primary_keyboard(&mut self) {
-        rebuild_note_keys(&mut self.primary_keyboard, self.master_pitch, self.h_rule, self.v_rule);
+        rebuild_note_keys(&mut self.primary_keyboard, self.master_pitch, self.h_rule, self.v_rule, self.row_offsets);
     }
 
     fn rebuild_secondary_keyboard(&mut self) {
-        rebuild_note_keys(&mut self.secondary_keyboard, self.master_pitch, self.h_rule, self.v_rule);
+        rebuild_note_keys(&mut self.secondary_keyboard, self.master_pitch, self.h_rule, self.v_rule, self.row_offsets);
     }
 
     /// Produce the ViewModel for GUI rendering.
@@ -861,6 +847,7 @@ impl Instrument {
             output_mapping: self.source_output_mapping(self.mode_for_source(self.playing_source()), self.playing_source()),
             touchpad_output_mapping: self.source_output_mapping(self.mode_for_source(view_model::ControlSource::Touchpad), view_model::ControlSource::Touchpad),
             primary_keyboard: KeyboardView {
+                numpad: self.numpad_configs()[0],
                 id: KeyboardId::Primary,
                 octave: self.primary_keyboard.octave,
                 transp: self.primary_keyboard.transp,
@@ -892,6 +879,7 @@ impl Instrument {
                 }).collect(),
             },
             secondary_keyboard: KeyboardView {
+                numpad: self.numpad_configs()[1],
                 id: KeyboardId::Secondary,
                 octave: self.secondary_keyboard.octave,
                 transp: self.secondary_keyboard.transp,

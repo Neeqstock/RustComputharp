@@ -217,7 +217,7 @@ impl ComputharpApp {
             instrument.primary_keyboard.transp = settings.keyboard_transposes[0];
             instrument.secondary_keyboard.transp = settings.keyboard_transposes[1];
             instrument.set_scale_selection(settings.scale_root, settings.scale_mode);
-            instrument.set_rules(settings.h_rule, settings.v_rule)?;
+            instrument.set_layout(settings.h_rule, settings.v_rule, settings.row_offsets)?;
             instrument.configure_touchpad(settings.touchpad)?;
             instrument.set_expression_rate(settings.expression_hz)?;
             for ((mode, source), mapping) in Mode::MAPPING_SLOTS.into_iter().zip(settings.output_mappings) {
@@ -267,6 +267,7 @@ impl ComputharpApp {
             scale_mode,
             h_rule: instrument.h_rule,
             v_rule: instrument.v_rule,
+            row_offsets: instrument.row_offsets,
             primary_keyboard_device: instrument.primary_keyboard.raw_device_name.clone(),
             secondary_keyboard_device: instrument.secondary_keyboard.raw_device_name.clone(),
             touchpad: instrument.touchpad_settings(),
@@ -312,6 +313,7 @@ impl ComputharpApp {
                         settings.scale_mode = current.scale_mode;
                         settings.h_rule = current.h_rule;
                         settings.v_rule = current.v_rule;
+                        settings.row_offsets = current.row_offsets;
                         settings.primary_keyboard_device = current.primary_keyboard_device;
                         settings.secondary_keyboard_device = current.secondary_keyboard_device;
                         settings.multiplayer_enabled = current.multiplayer_enabled;
@@ -798,7 +800,7 @@ fn process_input(instrument: &mut Instrument, input: &mut impl KeyboardSource) -
         instrument.primary_keyboard.raw_device_name.clone(),
         instrument.secondary_keyboard.raw_device_name.clone(),
         instrument.scale_selection(),
-        (instrument.h_rule, instrument.v_rule),
+        (instrument.h_rule, instrument.v_rule, instrument.row_offsets),
         (instrument.player_mode(0), instrument.player_mode(1)),
         instrument.bow_mode,
         (instrument.primary_keyboard.octave, instrument.secondary_keyboard.octave),
@@ -812,7 +814,7 @@ fn process_input(instrument: &mut Instrument, input: &mut impl KeyboardSource) -
         instrument.primary_keyboard.raw_device_name.clone(),
         instrument.secondary_keyboard.raw_device_name.clone(),
         instrument.scale_selection(),
-        (instrument.h_rule, instrument.v_rule),
+        (instrument.h_rule, instrument.v_rule, instrument.row_offsets),
         (instrument.player_mode(0), instrument.player_mode(1)),
         instrument.bow_mode,
         (instrument.primary_keyboard.octave, instrument.secondary_keyboard.octave),
@@ -1240,6 +1242,7 @@ mod tests {
             multiplayer_enabled: true,
             player_modes: [Mode::Pad, Mode::Guitar],
             player_channels: [4, 9],
+            row_offsets: [1, -2, 0, 3, 0],
             keyboard_octaves: [1, -2],
             keyboard_transposes: [-3, 5],
             primary_keyboard_device: Some("first".into()),
@@ -1261,6 +1264,7 @@ mod tests {
         assert!(actual.multiplayer_enabled);
         assert_eq!(actual.player_modes, wanted.player_modes);
         assert_eq!(actual.player_channels, wanted.player_channels);
+        assert_eq!(actual.row_offsets, wanted.row_offsets);
         assert_eq!(actual.solo_mode, wanted.solo_mode);
         assert_eq!(actual.x_output, wanted.x_output);
         assert_eq!(actual.keyboard_octaves, wanted.keyboard_octaves);
@@ -1278,6 +1282,7 @@ mod tests {
         assert!(!after.multiplayer_enabled);
         assert_eq!(after.solo_mode, Mode::Off);
         assert_eq!(after.keyboard_octaves, [0, 0]);
+        assert_eq!(after.row_offsets, [0; 5]);
         assert_eq!(after.midi_outputs, Some(settings::MidiOutputs { shared: None, players: None }));
         assert!(app.instrument.as_ref().unwrap().console_view().message.unwrap().contains("player output unavailable"));
         let mut missing = wanted.clone();
@@ -1310,11 +1315,13 @@ mod tests {
         instrument.set_scale_selection(Some(computharp_core::music::AbsNotes::D),
             computharp_core::music::ScaleCodes::Dorian);
         instrument.primary_keyboard.octave = 2;
+        instrument.set_layout(1, 3, [1, -2, 0, 0, 0]).unwrap();
         instrument.set_bow_mode(Mode::Pad);
         app.mapping_event(ConsoleEvent::MappingLoad("legacy".into()));
         let current = app.current_settings().unwrap();
         assert_eq!(current.solo_mode, Mode::Pad);
         assert_eq!(current.keyboard_octaves, [2, 0]);
+        assert_eq!(current.row_offsets, [1, -2, 0, 0, 0]);
         assert_eq!(current.scale_root, Some(computharp_core::music::AbsNotes::D));
         assert_eq!(current.scale_mode, computharp_core::music::ScaleCodes::Dorian);
         std::fs::remove_file(preset).unwrap();
@@ -2542,7 +2549,7 @@ mod tests {
     }
 
     #[test]
-    fn numpad_changes_root_and_cycles_scale_types_independently_including_while_off() {
+    fn numpad_cycles_scale_types_without_changing_root() {
         use computharp_core::music::{AbsNotes, ScaleCodes};
 
         let messages = Arc::new(Mutex::new(Vec::new()));
@@ -2558,10 +2565,8 @@ mod tests {
             process_input(instrument, &mut input)
         };
         instrument.set_scale_selection(Some(AbsNotes::C), ScaleCodes::HarmonicMinor);
-        assert!(press(&mut instrument, 0x61));
-        assert_eq!(instrument.scale_selection(), (Some(AbsNotes::D), ScaleCodes::HarmonicMinor));
         assert!(!press(&mut instrument, 0x61));
-        assert_eq!(instrument.scale_selection(), (Some(AbsNotes::D), ScaleCodes::HarmonicMinor));
+        assert_eq!(instrument.scale_selection(), (Some(AbsNotes::C), ScaleCodes::HarmonicMinor));
 
         instrument.set_scale_selection(Some(AbsNotes::D), ScaleCodes::Maj);
         for code in ScaleCodes::ALL.into_iter().skip(1).chain([ScaleCodes::Maj]) {
@@ -2577,8 +2582,8 @@ mod tests {
         assert_eq!(instrument.scale_selection(), (None, ScaleCodes::Maj));
         assert!(press(&mut instrument, 0x6D));
         assert_eq!(instrument.scale_selection(), (None, ScaleCodes::Chrom));
-        assert!(press(&mut instrument, 0x60));
-        assert_eq!(instrument.scale_selection(), (Some(AbsNotes::C), ScaleCodes::Chrom));
+        assert!(!press(&mut instrument, 0x60));
+        assert_eq!(instrument.scale_selection(), (None, ScaleCodes::Chrom));
         assert!(messages.lock().unwrap().is_empty());
     }
 

@@ -5,7 +5,7 @@ pub mod terminal;
 use computharp_core::input::NUMPAD_ENTER;
 use computharp_core::keyboard::{KeyboardId, KeyPressState};
 use computharp_core::layout::LayoutPreset;
-use computharp_core::music::{MidiNotes, ScaleCodes};
+use computharp_core::music::MidiNotes;
 use computharp_core::midi::{OutputDestination, OutputMapping};
 use computharp_core::view_model::{
     BowModeView, GuitarVoicing, KeyboardDisplay, KeyboardLegends, KeyboardProfile, KeyboardView, KeyView,
@@ -714,29 +714,6 @@ fn note_color(note: Option<MidiNotes>, scale: Option<&ScaleView>, display: Keybo
         .map_or(BLACK, |i| palette_color(i, display))
 }
 
-fn selector_color(code: Option<u16>, scale: Option<&ScaleView>, display: KeyboardDisplay) -> Color {
-    let (Some(code), Some(scale)) = (code, scale) else { return BLACK };
-    let root = match code {
-        0x60 => 0, 0x6E => 1, 0x61 => 2, 0x62 => 3,
-        0x63 => 4, 0x64 => 5, 0x65 => 6, 0x66 => 7,
-        0x67 => 8, 0x68 => 9, 0x69 => 10, 0x6F => 11,
-        _ => return BLACK,
-    };
-    if scale.root as u8 != root {
-        return BLACK;
-    }
-    let index = match scale.code {
-        ScaleCodes::Maj => Some(0),
-        ScaleCodes::Min => Some(5),
-        ScaleCodes::Chrom => None,
-        _ => Some(1),
-    };
-    match index {
-        Some(index) => palette_color(index, display),
-        None => BLACK,
-    }
-}
-
 fn render_rows(
     rows: &[Vec<KeySpec>], primary: &KeyboardView, secondary: &KeyboardView,
     scale: Option<&ScaleView>, display: KeyboardDisplay, key_h: f32,
@@ -800,6 +777,17 @@ fn key_legend(
         (true, true) if first != second => format!("{first}\n{second}"),
         _ => first,
     }
+}
+
+fn numpad_legend(code: u16, primary: &KeyboardView, secondary: &KeyboardView) -> Option<String> {
+    use computharp_core::numpad::{numpad_index, NumpadBinding};
+    let index = numpad_index(code)?;
+    let label = |binding| match binding {
+        NumpadBinding::Disabled => String::new(),
+        NumpadBinding::Note { note, .. } => format!("N{note}"),
+        NumpadBinding::Cc { controller, .. } => format!("CC{controller}"),
+    };
+    Some(format!("{}\n{}", label(primary.numpad.keys[index]), label(secondary.numpad.keys[index])))
 }
 
 fn localized_key_label(key: KeySpec, legends: KeyboardLegends) -> String {
@@ -890,7 +878,7 @@ fn render_key(
     } else if let Some(color) = assignment {
         color
     } else {
-        selector_color(key.code, scale, display)
+        BLACK
     };
     let (left, right, foreground) = match pressed(first, second) {
         Pressed::Neither => (base, base, idle_key_text_color(base)),
@@ -906,9 +894,9 @@ fn render_key(
             .width(Length::FillPortion(1)).height(Length::Fill)
             .style(move |_| container::Style::default().background(right)),
     ].height(Length::Fill);
-    let legend = key_legend(
+    let legend = key.code.and_then(|code| numpad_legend(code, primary, secondary)).unwrap_or_else(|| key_legend(
         key, first, second, primary.device_name.is_some(), secondary.device_name.is_some(), display, display.legends,
-    );
+    ));
     let chars = legend.lines().map(|line| line.chars().count()).max().unwrap_or(0);
     let label_size = if legend.contains('\n') {
         label_px(key_h, key.width, chars).min(((height - 6.0) / 2.4).max(8.0))
@@ -1015,6 +1003,7 @@ pub enum Message {
 
 #[cfg(test)]
 mod tests {
+    use computharp_core::music::ScaleCodes;
     use super::*;
     use computharp_core::console::midi_message_text;
     use computharp_core::pfp::PfpInputMonitor;
@@ -1180,8 +1169,27 @@ mod tests {
             let size = label_px(60.0, units, chars);
             assert!(size * 0.6 * chars as f32 <= 60.0 * f32::from(units) / 4.0, "{units} units, {chars} chars");
         }
+
         assert!(label_px(40.0, 4, 5) < label_px(40.0, 4, 2));
         assert_eq!(label_px(24.0, 4, 20), 8.0, "Never smaller than the minimum");
+    }
+
+    #[test]
+    fn numpad_legends_show_both_bindings_in_order_including_blank_lines() {
+        use computharp_core::numpad::NumpadBinding;
+        let mut vm = ViewModel::empty();
+        vm.primary_keyboard.numpad.keys[10] = NumpadBinding::Cc {
+            controller: 127, on: 127, off: 0, toggle: false,
+        };
+        vm.secondary_keyboard.numpad.keys[10] = NumpadBinding::Note {
+            note: 127, velocity: 127, toggle: false,
+        };
+        let legend = |code, vm: &ViewModel| numpad_legend(code, &vm.primary_keyboard, &vm.secondary_keyboard);
+        assert_eq!(legend(0x6e, &vm).as_deref(), Some("CC127\nN127"));
+        assert_eq!(legend(0x6f, &vm).as_deref(), Some("\n"));
+        vm.primary_keyboard.numpad.keys[10] = NumpadBinding::Disabled;
+        assert_eq!(legend(0x6e, &vm).as_deref(), Some("\nN127"));
+        assert_eq!(legend(0x6a, &vm), None);
     }
 
     #[test]
@@ -1206,8 +1214,6 @@ mod tests {
         assert_ne!(note_color(MidiNotes::from_pitch_value(60), Some(&scale), display), BLACK);
         assert_eq!(note_color(MidiNotes::from_pitch_value(61), Some(&scale), display), BLACK);
         assert_eq!(note_color(MidiNotes::from_pitch_value(60), None, display), BLACK);
-        assert_ne!(selector_color(Some(0x60), Some(&scale), display), BLACK);
-        assert_eq!(selector_color(Some(0x61), Some(&scale), display), BLACK);
         assert_eq!(note_color(MidiNotes::from_pitch_value(60), Some(&scale),
             KeyboardDisplay { color_saturation: 0, ..display }), BLACK);
         assert_eq!(note_color(MidiNotes::from_pitch_value(60), Some(&scale),
@@ -1228,7 +1234,6 @@ mod tests {
         assert_eq!(note_color(MidiNotes::from_pitch_value(64), Some(&scale), display), gray);
         assert_eq!(note_color(MidiNotes::from_pitch_value(61), Some(&scale), display), BLACK);
         assert_eq!(note_color(MidiNotes::from_pitch_value(60), None, display), BLACK);
-        assert_eq!(selector_color(Some(0x60), Some(&scale), display), gray);
     }
 
     #[test]

@@ -1578,11 +1578,10 @@ mod tests {
     fn console_navigates_with_numpad_keys_and_changes_play_mode_without_playing_scales() {
         use crate::console::ConsoleKey;
         let (mut instrument, out) = setup(BowModeView::Off);
-        // Closed console: numpad keeps selecting scales and keys are not consumed.
+        // Disabled pads leave the scale unchanged.
         instrument.process_key_event("primary", 0x61, KeyPressState::Down);
         instrument.process_key_event("primary", 0x61, KeyPressState::Up);
-        assert!(instrument.scale.is_some());
-        instrument.scale = None;
+        assert!(instrument.scale.is_none());
 
         instrument.toggle_console();
         assert!(instrument.view_model().console.active);
@@ -1632,7 +1631,7 @@ mod tests {
         instrument.toggle_console();
         assert!(!instrument.view_model().console.active);
         instrument.process_key_event("primary", 0x61, KeyPressState::Down);
-        assert!(instrument.scale.is_some());
+        assert!(instrument.scale.is_none());
         assert!(out.notes().is_empty(), "Console navigation must not sound notes");
     }
 
@@ -1785,6 +1784,64 @@ mod tests {
         assert_eq!(instrument.layout_preset(), LayoutPreset::Customized);
         assert_eq!(instrument.primary_keyboard.note_keys[0][1].midi_note.pitch_value(), 59);
         assert_eq!(instrument.secondary_keyboard.note_keys[1][0].midi_note.pitch_value(), 58);
+    }
+
+    #[test]
+    fn row_offsets_change_each_row_and_presets_restore_defaults() {
+        use crate::layout::LayoutPreset;
+        let (mut instrument, _) = setup(BowModeView::Off);
+        let offsets = [-12, 1, -2, 3, 12];
+        instrument.set_layout(1, 3, offsets).unwrap();
+        for keyboard in [&instrument.primary_keyboard, &instrument.secondary_keyboard] {
+            for (row, offset) in offsets.into_iter().enumerate() {
+                assert_eq!(keyboard.note_keys[row][0].midi_note.pitch_value(), 60 + row as i32 * 3 + offset);
+                assert_eq!(keyboard.note_keys[row][1].midi_note.pitch_value(), 61 + row as i32 * 3 + offset);
+            }
+        }
+        assert_eq!(instrument.layout_preset(), LayoutPreset::Customized);
+        assert!(instrument.set_layout(2, 3, [0, 0, 13, 0, 0]).is_err());
+        assert_eq!((instrument.h_rule, instrument.row_offsets), (1, offsets));
+        instrument.set_rules(2, 3).unwrap();
+        assert_eq!(instrument.row_offsets, offsets);
+        instrument.set_layout_preset(LayoutPreset::Computharp).unwrap();
+        assert_eq!(instrument.row_offsets, [0; 5]);
+        assert_eq!(instrument.layout_preset(), LayoutPreset::Computharp);
+        instrument.set_layout(1, 3, [0, 1, 0, 0, 0]).unwrap();
+        instrument.set_layout_preset(LayoutPreset::Computharp).unwrap();
+        assert_eq!(instrument.row_offsets, [0; 5]);
+    }
+
+    #[test]
+    fn row_offsets_retune_held_notes_in_keyboard_and_pad_modes() {
+        for mode in [BowModeView::Off, BowModeView::Pad] {
+            let (mut instrument, out) = setup(mode);
+            key(&mut instrument, 0x41, KeyPressState::Down);
+            instrument.process_key_event("secondary", 0x41, KeyPressState::Down);
+            if mode == BowModeView::Pad { touch(&mut instrument, 90, 0); }
+            out.take();
+            instrument.set_layout(1, 3, [0, 2, 0, 0, 0]).unwrap();
+            let messages = out.notes();
+            assert!(messages.contains(&(63, 0)));
+            assert!(messages.iter().any(|&(note, velocity)| note == 65 && velocity > 0));
+            key(&mut instrument, 0x41, KeyPressState::Up);
+            assert!(out.notes().is_empty());
+            instrument.process_key_event("secondary", 0x41, KeyPressState::Up);
+            assert!(out.notes().contains(&(65, 0)));
+        }
+    }
+
+    #[test]
+    fn row_offset_silences_a_held_note_that_crosses_the_midi_limit() {
+        let (mut instrument, out) = setup(BowModeView::Off);
+        instrument.master_pitch = 12;
+        instrument.set_layout(1, 3, [1, 0, 0, 0, 0]).unwrap();
+        key(&mut instrument, 0x5A, KeyPressState::Down);
+        assert_eq!(out.notes(), [(13, 127)]);
+        instrument.set_layout(1, 3, [-1, 0, 0, 0, 0]).unwrap();
+        assert_eq!(out.notes(), [(13, 0)]);
+        key(&mut instrument, 0x5A, KeyPressState::Up);
+        instrument.set_layout(1, 3, [0; 5]).unwrap();
+        assert!(out.notes().is_empty());
     }
 
     #[test]

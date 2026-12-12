@@ -1,5 +1,14 @@
 pub const MAX_H_RULE: i32 = 7;
 pub const MAX_V_RULE: i32 = 12;
+pub const ROW_COUNT: usize = 5;
+pub const MAX_ROW_OFFSET: i32 = 12;
+
+pub fn validate_row_offsets(offsets: [i32; ROW_COUNT]) -> Result<(), String> {
+    if offsets.iter().any(|offset| !(-MAX_ROW_OFFSET..=MAX_ROW_OFFSET).contains(offset)) {
+        return Err(format!("Row offsets must be between -{MAX_ROW_OFFSET} and {MAX_ROW_OFFSET}"));
+    }
+    Ok(())
+}
 
 /// Interval presets adapted to computer-keyboard rows, from Z upwards.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

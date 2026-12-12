@@ -56,7 +56,7 @@ repository or stage the ignored reference files.
 - Numpad * is global MIDI panic, even while typing a menu field. Stop notes/drone,
   send sustain/all-sound/all-notes/controller resets, restore volume/expression,
   preserve scale/mapping preferences, and block old keys/contacts until release.
-- Each keyboard's numpad digits can instead send momentary/toggle notes or CCs.
+- Each keyboard's numpad digits, decimal and divide send momentary/toggle notes or CCs.
   Preserve note ownership per channel, reject same-channel CC conflicts, and
   reset active mappings safely on menu, focus, routing and assignment changes.
 - Entering Keyboard sends Reset All Controllers and full CC7/CC11, centers
@@ -72,7 +72,8 @@ repository or stage the ignored reference files.
 - Terminal numpad digits select and activate. Arrows select/edit; Enter
   confirms; 0/Backspace goes back; Esc cancels a text prompt or closes.
 - Scale-root shortcuts retain scale type. Numpad +/- cycles the type. Musical
-  H/V presets are shared by both keyboards; signed rules exclude zero.
+  H/V and five row pitch offsets are shared by both keyboards; H/V exclude zero.
+  Offsets are -12..12 and default to zero; named presets reset them to zero.
   Scale shortcuts show the selected scale list in the closed-console context.
 - Enter + BOW cycles play modes; Enter + number selects the note's scale root
   without altering H/V. Space is a momentary octave pedal (per player in multiplayer) and must

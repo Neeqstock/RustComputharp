@@ -104,7 +104,7 @@ restores active settings after a confirmation; it keeps saved presets.
 Keyboard assignments and the current musical scale/root are restored on the
 next launch and are included in configuration presets.
 
-While playing, **Enter + note key** and the default numpad note selectors change only
+While playing, **Enter + note key** changes only
 the scale root, preserving the chosen scale type even when the same root is
 pressed again. Numpad **+** selects the next scale type and **-** the previous,
 wrapping through the Music menu's scale list without changing the root.
@@ -147,18 +147,21 @@ are released; selecting the other player's destination swaps the two. The MIDI
 panel shows both output names. The original shared output is restored when
 multiplayer is off.
 
-In **Keyboard > Numpad MIDI**, select KB1 or KB2, choose Scale or MIDI, then
-select a digit 0-9. Set its action to Disabled, Note or CC, adjust the note/CC
+In **Keyboard > Numpad MIDI**, select KB1 or KB2, then
+select a pad (0-9, . or /). Set its action to Disabled, Note or CC, adjust the note/CC
 number and velocity or on/off values, and choose Momentary or Toggle.
 Note-on velocity is 1-127; CC values and note numbers are 0-127. The menu
 rejects conflicting CC mappings on the same channel and warns about channel
-mode CC120-127. In MIDI mode unmapped digits do nothing; numpad +/- still
+mode CC120-127. Unmapped pads do nothing; numpad +/- still
 change scale type and * is always global PANIC. The terminal retains its
 normal navigation regardless of these assignments.
 
-Mappings, Scale/MIDI choices, multiplayer modes and channels are autosaved
+Mappings, multiplayer modes and channels are autosaved
 and included in configuration presets. Safety resets release active numpad controls; held keys must be released
 before they can trigger again.
+Older ten-pad Scale/MIDI settings and presets are imported with their bindings
+intact and . and / disabled. Newly saved twelve-pad configurations require
+this version or later.
 
 ## Drone
 
@@ -192,11 +195,21 @@ In **Music > Layout preset** (Esc, numpad 6, then row 3), choose:
 
 H is the semitone step to the next key on the right; V is the step to the same
 column in the next row upwards (Z, A, Q, numbers, F keys). Both keyboards use
-`base pitch + row * V + column * H`, with their own transpose and octave.
+`base pitch + row * V + column * H + row offset`, with their own transpose and octave.
 **H rule** supports -7 to 7 and **V rule** -12 to 12, excluding zero.
 Left/Right skip zero. A combination outside the named presets displays
-**Customized**; returning to a known combination restores its name.
-H/V are saved across restarts and included in configuration presets.
+**Customized**; a named preset is shown when its H/V match and all offsets are
+zero. H/V and offsets are saved across restarts and included in configuration
+presets.
+
+In **Music > Row offsets**, adjust the Z, A, Q, 1 and F1 rows independently
+from -12 to +12 semitones, or reset all offsets to zero. Settings are shared by
+both keyboards, including in multiplayer. Selecting a built-in layout resets
+offsets to zero; editing H or V preserves them. Existing settings and full
+presets without offsets default to zero. Older application versions may not
+accept settings containing the new field. Mapping-only presets retain the
+current layout. These offsets change pitches, not physical key geometry;
+irregular offsets may break strict isomorphism.
 
 These are **interval adaptations**, not replicas of the original button geometry.
 Real [chromatic button accordions](https://en.wikipedia.org/wiki/Chromatic_button_accordion)

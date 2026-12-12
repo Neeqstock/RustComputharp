@@ -1,34 +1,24 @@
+<p align="center">
+  <img src="RustComputharp/computharp/ComputharpLogo.png" alt="Computharp logo" width="160">
+</p>
+
 # Computharp
 
-Computharp turns one or two physical computer keyboards into an isomorphic
-MIDI instrument. Play notes directly, or shape them with a touchpad or a PMP
-MIDI controller. A keyboard-driven terminal keeps settings out of the way.
+A computer is already a musical instrument: it just needs the right software.
+What should "playing the computer" feel like? This is my answer and
+interpretation.
 
-## Features
+I've worked on Computharp on and off since 2018, putting the project aside
+and returning to it from time to time.
 
-- Independent keyboard assignments, octave and transpose; one device cannot
-  occupy both KB1 and KB2.
-- Four play modes: **Keyboard**, **Bow**, **Pad**, **Guitar**.
-- Optional multiplayer: KB1/touchpad and KB2/PMP have independent play modes,
-  MIDI outputs and channels; scale and H/V remain shared.
-- Keyboard: fixed velocity 127 and full Volume/Expression on entry.
-- Touchpad and **PMP (Poor Man's Pedal)** work simultaneously with separate
-  per-mode mappings. Shared MIDI destinations follow the last touch.
-- Guitar: one held note per physical keyboard row, without implicit sustain.
-- Touchpad distance (two fingers) and convex area (three or more), with
-  independent MIDI output bindings and white XY geometry.
-- 24 musical scales/modes, independent root selection and interval presets.
-- Per-play-mode MIDI output mapping to CC, channel pressure or pitch bend.
-- Saved configuration presets with import/export, duplication and renaming.
-- Separate per-keyboard numpad mappings for momentary or toggle MIDI notes
-  and CCs, with scale selection retained as the default.
-- Physical keyboard profiles and national legends, optional note names,
-  adjustable color intensity and a neutral gray/black scheme.
-- Live levels, XY plots, contextual menu previews and the last note pressed.
-- Autosaved display preferences, keyboard assignments, scale and H/V rules;
-  a confirmed general reset keeps saved configuration presets.
+There are still many input devices that aren't supported yet, but that I plan
+to add in the future: webcams, wind controllers, and more.
 
-## Getting started
+Inspirations: Eigenharp, AXiS 64, Linnstrument, and all the Accessible Digital
+Musical Instruments I developed during my research at the Laboratorio di
+Informatica Musicale at the University of Milan.
+
+## Installation
 
 Computharp sends MIDI; it does not synthesize audio itself. Connect a MIDI
 destination or route its Linux virtual output to an instrument.
@@ -51,6 +41,33 @@ Touchpad capture is released while the terminal is open or the window loses focu
 ports. Raw touchpad support is not implemented yet. PMP MIDI input is separate
 from that limitation. Windows hardware validation remains necessary.
 
+## Features
+
+Computharp turns one or two computer keyboards into an isomorphic MIDI
+instrument, with touchpad and **PMP (Poor Man's Pedal)** support.
+
+- Four play modes: **Keyboard**, **Bow**, **Pad** and **Guitar**.
+- Multiplayer with independent modes, MIDI outputs and channels; shared scale
+  and H/V rules.
+- Per-play-mode controller mappings and saved configuration presets.
+- Twelve MIDI numpad pads per keyboard, with momentary or toggle notes and CCs.
+- 24 scales/modes, interval presets, keyboard profiles and customizable display.
+- Touchpad distance and area controls, live levels and contextual menu previews.
+- Independent keyboard assignments, octave and transpose; one device cannot
+  occupy both KB1 and KB2.
+- Keyboard mode uses fixed velocity 127 and full Volume/Expression on entry.
+  Guitar holds one note per physical row without implicit sustain.
+- Touchpad and PMP have separate per-mode mappings; shared MIDI destinations
+  follow the last touch. X/Y plots show the current touch geometry.
+- Presets support import/export, duplication and renaming. Display preferences,
+  keyboard assignments, scale and H/V are autosaved; general reset preserves
+  saved presets.
+
+[Watch an older Computharp demo](https://youtu.be/N1C0BRsdLoM?si=eZikazb9DQ1D49c1)
+(the video shows an earlier version).
+
+## Getting started
+
 Press **Insert** on a keyboard to assign KB1 or **Delete/Canc** to assign KB2.
 Repeat the assignment key to unassign; use another keyboard to replace the slot.
 
@@ -60,7 +77,7 @@ Repeat the assignment key to unassign; use another keyboard to replace the slot.
 | Left / Right | Transpose the originating keyboard |
 | Up / Down | Change its octave |
 | Enter + note | Select the scale root, retaining its type |
-| Numpad note selectors | Select the scale root, or send configured MIDI |
+| Numpad 0–9, . and / | Send configured MIDI notes or CCs |
 | Numpad + / - | Next / previous scale type, with contextual scale list |
 | Numpad * | MIDI panic/reset, including inside the terminal |
 | Enter + BOW | Cycle Keyboard, Bow, Pad and Guitar |
@@ -93,6 +110,13 @@ show **Customized**. H supports -7..7 and V -12..12, never zero.
 These are interval adaptations, not replicas of staggered accordion or
 hexagonal button geometry. Guitar/Bass uses regular fourths.
 
+In **Music > Row offsets**, adjust the Z, A, Q, 1 and F1 rows independently
+from -12 to +12 semitones. Both keyboards share these settings. A key's pitch
+is `base + column × H + row × V + row offset`; offsets change notes, not
+physical key positions, and irregular offsets may break strict isomorphism.
+Nonzero offsets show the layout as **Customized**. Selecting a built-in layout
+resets offsets to zero; editing H or V preserves them.
+
 ### Configuration
 
 Linux settings: `$XDG_CONFIG_HOME/computharp/touchpad.conf`, or
@@ -110,7 +134,7 @@ settings and presets retain their original six source/mode output banks.
 
 In **Keyboard > Multiplayer**, enable the two-player routing and choose
 different output channels and a mode for each player. In **Keyboard > Numpad
-MIDI**, select KB1 or KB2, switch Scale/MIDI, and configure each digit's
+MIDI**, select KB1 or KB2 and configure each pad's
 action, number, velocity or CC values, and momentary/toggle behavior. Numpad
 settings, multiplayer channels and modes are saved in configuration presets.
 Conflicting CC assignments on a shared channel are rejected.
