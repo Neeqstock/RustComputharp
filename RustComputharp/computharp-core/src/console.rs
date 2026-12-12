@@ -1201,7 +1201,7 @@ impl Instrument {
     }
 
     pub fn console_input(&mut self, key: ConsoleKey) {
-        if !self.console.active {
+        if !self.console.active || self.console_editing() {
             return;
         }
         let len = self.console_len();

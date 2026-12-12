@@ -1988,6 +1988,49 @@ mod tests {
     }
 
     #[test]
+    fn numpad_name_prompt_blocks_raw_menu_shortcuts_but_accepts_text_editing() {
+        let mut app = test_app(sounding_touchpad(Arc::default()));
+        app.focused = true;
+        app.instrument.as_mut().unwrap().set_console_active(true);
+        let press = |app: &mut ComputharpApp, code| {
+            let instrument = app.instrument.as_mut().unwrap();
+            instrument.process_key_event("keyboard", code, KeyPressState::Down);
+            instrument.process_key_event("keyboard", code, KeyPressState::Up);
+        };
+        for code in [0x68, 0x69, 0x64, 0x65] {
+            press(&mut app, code);
+        }
+        for ch in "Record".chars() {
+            let _ = update(&mut app, Message::ConsoleText(EditKey::Char(ch)));
+        }
+        let instrument = app.instrument.as_ref().unwrap();
+        let before = instrument.view_model().console;
+        let appearance = instrument.numpad_appearance();
+        let keyboard = (instrument.primary_keyboard.transp, instrument.primary_keyboard.octave);
+        assert_eq!(before.edit.as_ref().unwrap().1, "Record");
+        for code in [0x08, 0x25, 0x26, 0x27, 0x28, 0x61, 0x6B, 0x6D] {
+            press(&mut app, code);
+            let instrument = app.instrument.as_ref().unwrap();
+            assert_eq!(instrument.view_model().console, before, "raw key {code:#x} changed the menu");
+            assert_eq!(instrument.numpad_appearance(), appearance);
+            assert_eq!((instrument.primary_keyboard.transp, instrument.primary_keyboard.octave), keyboard);
+        }
+        let _ = update(&mut app, Message::ConsoleText(EditKey::Backspace));
+        assert_eq!(app.instrument.as_ref().unwrap().view_model().console.edit.unwrap().1, "Recor");
+        let _ = update(&mut app, Message::ConsoleText(EditKey::Enter));
+        assert_eq!(app.instrument.as_ref().unwrap().numpad_appearance()[0][1].name, "Recor");
+
+        press(&mut app, 0x65);
+        assert!(app.instrument.as_ref().unwrap().console_editing());
+        app.escape_pressed();
+        assert!(!app.instrument.as_ref().unwrap().console_editing());
+        assert!(app.instrument.as_ref().unwrap().console_active());
+        let before = app.instrument.as_ref().unwrap().view_model().console;
+        press(&mut app, 0x28);
+        assert_ne!(app.instrument.as_ref().unwrap().view_model().console.cursor, before.cursor);
+    }
+
+    #[test]
     fn terminal_mappings_save_load_duplicate_rename_and_delete_with_text_prompts() {
         let directory = std::env::temp_dir().join(format!("computharp-terminal-maps-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&directory);
