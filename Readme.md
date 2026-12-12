@@ -20,6 +20,9 @@ Inspirations: Eigenharp, AXiS 64, Linnstrument, and all the Accessible Digital
 Musical Instruments I developed during my research at the Laboratorio di
 Informatica Musicale at the University of Milan.
 
+[Watch an older Computharp demo](https://youtu.be/N1C0BRsdLoM?si=eZikazb9DQ1D49c1)
+(the video shows an earlier version).
+
 ![Computharp interface](docs/computharp-screenshot.png)
 
 ## Installation
@@ -66,9 +69,6 @@ instrument, with touchpad and **PMP (Poor Man's Pedal)** support.
 - Presets support import/export, duplication and renaming. Display preferences,
   keyboard assignments, scale and H/V are autosaved; general reset preserves
   saved presets.
-
-[Watch an older Computharp demo](https://youtu.be/N1C0BRsdLoM?si=eZikazb9DQ1D49c1)
-(the video shows an earlier version).
 
 ## Getting started
 
