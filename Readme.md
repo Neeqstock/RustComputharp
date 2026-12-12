@@ -2,7 +2,9 @@
   <img src="RustComputharp/computharp/ComputharpLogo.png" alt="Computharp logo" width="160">
 </p>
 
-# Computharp
+# RustComputharp
+
+Computharp, rewritten in Rust. Original project: [https://github.com/Neeqstock/Computharp](https://github.com/Neeqstock/Computharp)
 
 A computer is already a musical instrument: it just needs the right software.
 What should "playing the computer" feel like? This is my answer and
