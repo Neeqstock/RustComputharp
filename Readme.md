@@ -51,7 +51,7 @@ from that limitation. Windows hardware validation remains necessary.
 ## Features
 
 Computharp turns one or two computer keyboards into an isomorphic MIDI
-instrument, with touchpad and **PMP (Poor Man's Pedal)** support.
+instrument, with touchpad and **PMP ([Poor Man's Pedal](https://github.com/Neeqstock/PoorMansPedal/))** support.
 
 - Four play modes: **Keyboard**, **Bow**, **Pad** and **Guitar**.
 - Multiplayer with independent modes, MIDI outputs and channels; shared scale
