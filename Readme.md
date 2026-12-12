@@ -20,6 +20,8 @@ Inspirations: Eigenharp, AXiS 64, Linnstrument, and all the Accessible Digital
 Musical Instruments I developed during my research at the Laboratorio di
 Informatica Musicale at the University of Milan.
 
+![Computharp interface](docs/computharp-screenshot.png)
+
 ## Installation
 
 Computharp sends MIDI; it does not synthesize audio itself. Connect a MIDI
