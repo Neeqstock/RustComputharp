@@ -5,7 +5,8 @@ use crate::Instrument;
 use std::fmt;
 use std::str::FromStr;
 
-pub const NUMPAD_KEYS: usize = 12;
+pub const NUMPAD_KEYS: usize = 17;
+pub const CARD_KEYS: usize = 11;
 pub const MAX_PAD_NAME_CHARS: usize = 12;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -72,12 +73,20 @@ pub fn numpad_index(code: u16) -> Option<usize> {
         0x60..=0x69 => Some((code - 0x60) as usize),
         0x6E => Some(10),
         0x6F => Some(11),
+        0x6A => Some(12),
+        0x6D => Some(13),
+        0x6B => Some(14),
+        0x24 => Some(15),
+        0x23 => Some(16),
         _ => None,
     }
 }
 
 pub fn numpad_key_label(index: usize) -> String {
-    match index { 10 => ".".into(), 11 => "/".into(), _ => index.to_string() }
+    match index {
+        10 => ".".into(), 11 => "/".into(), 12 => "*".into(), 13 => "-".into(),
+        14 => "+".into(), 15 => "Home".into(), 16 => "End".into(), _ => index.to_string(),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -86,6 +95,55 @@ pub enum NumpadBinding {
     Disabled,
     Note { note: u8, velocity: u8, toggle: bool },
     Cc { controller: u8, on: u8, off: u8, toggle: bool },
+    Bank { selection: MidiSelection },
+    Program { selection: MidiSelection },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MidiSelection {
+    Previous,
+    Next,
+    Set(u8),
+}
+
+impl MidiSelection {
+    pub fn label(self) -> String {
+        match self {
+            Self::Previous => "Previous".into(),
+            Self::Next => "Next".into(),
+            Self::Set(value) => value.to_string(),
+        }
+    }
+
+    pub fn stepped(self, delta: i32) -> Self {
+        let current = match self { Self::Previous => 0, Self::Next => 1, Self::Set(value) => i32::from(value) + 2 };
+        match (current + delta).clamp(0, 129) {
+            0 => Self::Previous,
+            1 => Self::Next,
+            value => Self::Set((value - 2) as u8),
+        }
+    }
+
+    fn apply(self, current: u8) -> u8 {
+        match self {
+            Self::Previous => current.wrapping_add(127) % 128,
+            Self::Next => current.wrapping_add(1) % 128,
+            Self::Set(value) => value,
+        }
+    }
+
+    fn key(self) -> String {
+        match self { Self::Previous => "previous".into(), Self::Next => "next".into(), Self::Set(value) => value.to_string() }
+    }
+
+    fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "previous" => Ok(Self::Previous),
+            "next" => Ok(Self::Next),
+            _ => value.parse::<u8>().ok().filter(|value| *value <= 127).map(Self::Set)
+                .ok_or_else(|| "Invalid bank or program selection".into()),
+        }
+    }
 }
 
 impl NumpadBinding {
@@ -95,6 +153,8 @@ impl NumpadBinding {
             Self::Note { note, velocity, .. } if note <= 127 && (1..=127).contains(&velocity) => Ok(()),
             Self::Cc { controller, on, off, .. }
                 if controller <= 127 && on <= 127 && off <= 127 && on != off => Ok(()),
+            Self::Bank { selection } | Self::Program { selection }
+                if !matches!(selection, MidiSelection::Set(128..=255)) => Ok(()),
             _ => Err("Invalid numpad note or CC values".into()),
         }
     }
@@ -115,7 +175,8 @@ impl NumpadConfig {
     pub fn validate(self) -> Result<(), String> {
         for ((binding, sources), events) in self.keys.into_iter().zip(self.sources).zip(self.cc_events) {
             binding.validate()?;
-            if (matches!(binding, NumpadBinding::Disabled) && sources != PadSources::default())
+            if (matches!(binding, NumpadBinding::Disabled | NumpadBinding::Bank { .. } | NumpadBinding::Program { .. })
+                    && sources != PadSources::default())
                 || (matches!(binding, NumpadBinding::Note { .. }) && sources.off != ValueSource::Fixed)
                 || (!matches!(binding, NumpadBinding::Cc { .. }) && events != CcEvents::default())
             {
@@ -147,6 +208,8 @@ impl fmt::Display for NumpadConfig {
                         write!(f, ":{}:{}", self.sources[index].on.key(), self.sources[index].off.key())?;
                     }
                 }
+                NumpadBinding::Bank { selection } => write!(f, ";bank:{}", selection.key())?,
+                NumpadBinding::Program { selection } => write!(f, ";program:{}", selection.key())?,
             }
         }
         Ok(())
@@ -157,8 +220,8 @@ impl FromStr for NumpadConfig {
     type Err = String;
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         let fields = text.split(';').collect::<Vec<_>>();
-        if fields.len() != 11 && fields.len() != NUMPAD_KEYS + 1 {
-            return Err("Numpad mapping requires a mode and ten or twelve keys".into());
+        if ![11, 13, NUMPAD_KEYS + 1].contains(&fields.len()) {
+            return Err("Numpad mapping requires a mode and ten, twelve or seventeen keys".into());
         }
         match fields[0] { "midi" | "scale" => {}, _ => return Err("Invalid numpad mode".into()) };
         let mut keys = [NumpadBinding::Disabled; NUMPAD_KEYS];
@@ -190,6 +253,8 @@ impl FromStr for NumpadConfig {
                     cc_events[index] = CcEvents { on: toggle(send_on)?, off: toggle(send_off)? };
                     NumpadBinding::Cc { controller: number(controller)?, on: number(on)?, off: number(off)?, toggle: toggle(mode)? }
                 },
+                ["bank", selection] => NumpadBinding::Bank { selection: MidiSelection::parse(selection)? },
+                ["program", selection] => NumpadBinding::Program { selection: MidiSelection::parse(selection)? },
                 _ => return Err(format!("Invalid numpad key {index}")),
             };
             if matches!(parts.as_slice(), ["cc", _, _, _, _]) {
@@ -202,8 +267,109 @@ impl FromStr for NumpadConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NumpadCard {
+    pub id: u64,
+    pub name: String,
+    pub player: usize,
+    pub config: NumpadConfig,
+    pub appearance: [PadAppearance; NUMPAD_KEYS],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NumpadDeck {
+    pub cards: Vec<NumpadCard>,
+    pub selected: [u64; 2],
+    pub fixed: [NumpadConfig; 2],
+    pub fixed_appearance: [[PadAppearance; NUMPAD_KEYS]; 2],
+}
+
+impl Default for NumpadDeck {
+    fn default() -> Self {
+        Self {
+            cards: (0..2).map(|player| NumpadCard {
+                id: player as u64 + 1, name: format!("KB{} default", player + 1), player,
+                config: Default::default(), appearance: Default::default(),
+            }).collect(),
+            selected: [1, 2], fixed: Default::default(), fixed_appearance: Default::default(),
+        }
+    }
+}
+
+impl NumpadDeck {
+    pub fn from_legacy(configs: [NumpadConfig; 2], appearance: [[PadAppearance; NUMPAD_KEYS]; 2]) -> Self {
+        let mut deck = Self::default();
+        for player in 0..2 {
+            for index in 0..NUMPAD_KEYS {
+                let (config, look) = if index < CARD_KEYS {
+                    let card = &mut deck.cards[player];
+                    (&mut card.config, &mut card.appearance)
+                } else {
+                    (&mut deck.fixed[player], &mut deck.fixed_appearance[player])
+                };
+                config.keys[index] = configs[player].keys[index];
+                config.sources[index] = configs[player].sources[index];
+                config.cc_events[index] = configs[player].cc_events[index];
+                look[index] = appearance[player][index].clone();
+            }
+        }
+        deck
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        for (index, card) in self.cards.iter().enumerate() {
+            if card.id == 0 || card.player >= 2 || self.cards[..index].iter().any(|other| other.id == card.id) {
+                return Err("Invalid or duplicate keypad card identity/keyboard".into());
+            }
+            PadAppearance { name: card.name.clone(), color: None }.validate()?;
+            if card.name.trim().is_empty() { return Err("Type a keypad card name".into()); }
+            card.config.validate()?;
+            for look in &card.appearance { look.validate()?; }
+            for key in CARD_KEYS..NUMPAD_KEYS {
+                if card.config.keys[key] != NumpadBinding::Disabled
+                    || card.config.sources[key] != PadSources::default()
+                    || card.config.cc_events[key] != CcEvents::default()
+                    || card.appearance[key] != PadAppearance::default()
+                { return Err("Card cannot contain fixed-key assignments".into()); }
+            }
+        }
+        for player in 0..2 {
+            if !self.cards.iter().any(|card| card.id == self.selected[player] && card.player == player) {
+                return Err("Each keyboard needs an assigned, selected keypad card".into());
+            }
+            self.fixed[player].validate()?;
+            for look in &self.fixed_appearance[player] { look.validate()?; }
+            for key in 0..CARD_KEYS {
+                if self.fixed[player].keys[key] != NumpadBinding::Disabled
+                    || self.fixed[player].sources[key] != PadSources::default()
+                    || self.fixed[player].cc_events[key] != CcEvents::default()
+                    || self.fixed_appearance[player][key] != PadAppearance::default()
+                { return Err("Fixed mappings cannot contain card-key assignments".into()); }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn effective(&self) -> ([NumpadConfig; 2], [[PadAppearance; NUMPAD_KEYS]; 2]) {
+        let mut configs = self.fixed;
+        let mut appearance = self.fixed_appearance.clone();
+        for player in 0..2 {
+            if let Some(card) = self.cards.iter().find(|card| card.id == self.selected[player] && card.player == player) {
+                for key in 0..CARD_KEYS {
+                    configs[player].keys[key] = card.config.keys[key];
+                    configs[player].sources[key] = card.config.sources[key];
+                    configs[player].cc_events[key] = card.config.cc_events[key];
+                    appearance[player][key] = card.appearance[key].clone();
+                }
+            }
+        }
+        (configs, appearance)
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct NumpadState {
+    deck: NumpadDeck,
     configs: [NumpadConfig; 2],
     down: [[bool; NUMPAD_KEYS]; 2],
     active: [[bool; NUMPAD_KEYS]; 2],
@@ -211,16 +377,23 @@ pub(crate) struct NumpadState {
     last_cc: [[Option<u8>; NUMPAD_KEYS]; 2],
     routes: [NumpadRoute; 2],
     appearance: [[PadAppearance; NUMPAD_KEYS]; 2],
+    selections: [[BankProgram; 16]; 2],
+}
+
+#[derive(Clone, Copy, Default)]
+struct BankProgram {
+    bank: u8,
+    program: u8,
 }
 
 pub fn validate_numpad_configurations(
-    configs: [NumpadConfig; 2], mappings: [OutputMapping; 6], multiplayer: bool,
+    configs: [NumpadConfig; 2], mappings: [OutputMapping; 8], multiplayer: bool,
 ) -> Result<(), String> {
     validate_numpad_routing(configs, mappings, multiplayer, [1, 2], &Default::default())
 }
 
 pub fn validate_numpad_routing(
-    configs: [NumpadConfig; 2], mappings: [OutputMapping; 6], multiplayer: bool,
+    configs: [NumpadConfig; 2], mappings: [OutputMapping; 8], multiplayer: bool,
     keyboard_channels: [u8; 2], routes: &[NumpadRoute; 2],
 ) -> Result<(), String> {
     for config in configs { config.validate()?; }
@@ -235,7 +408,9 @@ pub fn validate_numpad_routing(
             for other_player in 0..2 {
                 let same_output = match (&routes[player].destination, &routes[other_player].destination) {
                     (None, None) => !multiplayer || other_player == player,
-                    (Some(a), Some(b)) => a == b && (a != crate::midi::NUMPAD_VIRTUAL_OUTPUT || player == other_player),
+                    (Some(a), Some(b)) => a == b
+                        && (!matches!(a.as_str(), crate::midi::NUMPAD_VIRTUAL_OUTPUT | crate::midi::NUMPAD_LINUX_OUTPUT)
+                            || player == other_player),
                     _ => false,
                 };
                 if !same_output || channels[player] != channels[other_player] { continue; }
@@ -263,13 +438,159 @@ pub fn validate_numpad_routing(
     Ok(())
 }
 
+pub fn validate_deck_routing(
+    deck: &NumpadDeck, mappings: [OutputMapping; 8], separate: bool,
+    keyboard_channels: [u8; 2], routes: &[NumpadRoute; 2],
+) -> Result<(), String> {
+    deck.validate()?;
+    for first in deck.cards.iter().filter(|card| card.player == 0) {
+        for second in deck.cards.iter().filter(|card| card.player == 1) {
+            let mut configs = deck.fixed;
+            for (player, card) in [first, second].into_iter().enumerate() {
+                configs[player].keys[..CARD_KEYS].copy_from_slice(&card.config.keys[..CARD_KEYS]);
+                configs[player].sources[..CARD_KEYS].copy_from_slice(&card.config.sources[..CARD_KEYS]);
+                configs[player].cc_events[..CARD_KEYS].copy_from_slice(&card.config.cc_events[..CARD_KEYS]);
+            }
+            validate_numpad_routing(configs, mappings, separate, keyboard_channels, routes)?;
+        }
+    }
+    Ok(())
+}
+
 impl Instrument {
+    pub fn numpad_deck(&self) -> &NumpadDeck { &self.numpad.deck }
+
+    pub(crate) fn clear_numpad_selections(&mut self) {
+        self.numpad.selections = [[BankProgram::default(); 16]; 2];
+    }
+
+    pub fn swap_numpad_card_keys(&mut self, player: usize, first: usize, second: usize) -> Result<(), String> {
+        if player >= 2 || first >= CARD_KEYS || second >= CARD_KEYS {
+            return Err("Choose two keys in the active card".into());
+        }
+        if first == second { return Err("Choose a different destination key".into()); }
+        let mut deck = self.numpad.deck.clone();
+        let id = deck.selected[player];
+        let card = deck.cards.iter_mut().find(|card| card.id == id)
+            .ok_or("Selected keypad card not found")?;
+        card.config.keys.swap(first, second);
+        card.config.sources.swap(first, second);
+        card.config.cc_events.swap(first, second);
+        card.appearance.swap(first, second);
+        self.set_numpad_deck(deck)
+    }
+
+    pub fn set_numpad_deck(&mut self, deck: NumpadDeck) -> Result<(), String> {
+        validate_deck_routing(&deck, self.output_mappings(), self.multiplayer_enabled() || cfg!(target_os = "linux"),
+            self.numpad_keyboard_channels(self.multiplayer_enabled()), &self.numpad.routes)?;
+        let (configs, appearance) = deck.effective();
+        for player in 0..2 {
+            for key in 0..NUMPAD_KEYS {
+                if (key < CARD_KEYS && self.numpad.deck.selected[player] != deck.selected[player])
+                    || self.numpad.configs[player].keys[key] != configs[player].keys[key]
+                    || self.numpad.configs[player].sources[key] != configs[player].sources[key]
+                    || self.numpad.configs[player].cc_events[key] != configs[player].cc_events[key]
+                {
+                    self.reset_numpad_key(player, key);
+                }
+            }
+        }
+        self.numpad.deck = deck;
+        self.numpad.configs = configs;
+        self.numpad.appearance = appearance;
+        Ok(())
+    }
+
+    pub fn select_numpad_card(&mut self, id: u64) -> Result<(), String> {
+        let mut deck = self.numpad.deck.clone();
+        let player = deck.cards.iter().find(|card| card.id == id)
+            .ok_or("Keypad card not found")?.player;
+        deck.selected[player] = id;
+        self.set_numpad_deck(deck)
+    }
+
+    pub fn cycle_numpad_card(&mut self, player: usize, forward: bool) -> Result<(), String> {
+        if player >= 2 { return Err("Invalid keypad keyboard".into()); }
+        let ids = self.numpad.deck.cards.iter().filter(|card| card.player == player)
+            .map(|card| card.id).collect::<Vec<_>>();
+        let index = ids.iter().position(|id| *id == self.numpad.deck.selected[player])
+            .ok_or("Selected keypad card not found")?;
+        let next = if forward { (index + 1) % ids.len() } else { (index + ids.len() - 1) % ids.len() };
+        self.select_numpad_card(ids[next])?;
+        self.console.preview_numpad_player = Some(player);
+        self.console.show_scale_types = false;
+        Ok(())
+    }
+
+    pub fn create_numpad_card(&mut self, name: String, player: usize, duplicate: Option<u64>) -> Result<u64, String> {
+        if player >= 2 { return Err("Invalid keypad keyboard".into()); }
+        let mut deck = self.numpad.deck.clone();
+        let id = deck.cards.iter().map(|card| card.id).max().unwrap_or(0)
+            .checked_add(1).ok_or("Keypad card identity limit reached")?;
+        let mut card = match duplicate {
+            Some(source) => deck.cards.iter().find(|card| card.id == source).cloned().ok_or("Keypad card not found")?,
+            None => NumpadCard { id, name: name.clone(), player, config: Default::default(), appearance: Default::default() },
+        };
+        card.id = id;
+        card.name = name;
+        card.player = player;
+        deck.cards.push(card);
+        deck.selected[player] = id;
+        self.set_numpad_deck(deck)?;
+        Ok(id)
+    }
+
+    pub fn rename_numpad_card(&mut self, id: u64, name: String) -> Result<(), String> {
+        let mut deck = self.numpad.deck.clone();
+        deck.cards.iter_mut().find(|card| card.id == id).ok_or("Keypad card not found")?.name = name;
+        self.set_numpad_deck(deck)
+    }
+
+    pub fn move_numpad_card(&mut self, id: u64, forward: bool) -> Result<(), String> {
+        let mut deck = self.numpad.deck.clone();
+        let index = deck.cards.iter().position(|card| card.id == id).ok_or("Keypad card not found")?;
+        let next = if forward { (index + 1).min(deck.cards.len() - 1) } else { index.saturating_sub(1) };
+        deck.cards.swap(index, next);
+        self.set_numpad_deck(deck)
+    }
+
+    pub fn assign_numpad_card(&mut self, id: u64, player: usize) -> Result<(), String> {
+        if player >= 2 { return Err("Invalid keypad keyboard".into()); }
+        let mut deck = self.numpad.deck.clone();
+        let card = deck.cards.iter_mut().find(|card| card.id == id).ok_or("Keypad card not found")?;
+        let old = card.player;
+        if old == player { return Ok(()); }
+        card.player = player;
+        if deck.selected[old] == id {
+            deck.selected[old] = deck.cards.iter().find(|card| card.player == old)
+                .ok_or("Cannot transfer the last card of a keyboard")?.id;
+        }
+        deck.selected[player] = id;
+        self.set_numpad_deck(deck)
+    }
+
+    pub fn delete_numpad_card(&mut self, id: u64) -> Result<(), String> {
+        let mut deck = self.numpad.deck.clone();
+        let index = deck.cards.iter().position(|card| card.id == id).ok_or("Keypad card not found")?;
+        let player = deck.cards.remove(index).player;
+        if deck.selected[player] == id {
+            deck.selected[player] = deck.cards.iter().find(|card| card.player == player)
+                .ok_or("Cannot delete the last card of a keyboard")?.id;
+        }
+        self.set_numpad_deck(deck)
+    }
+
     pub fn numpad_configs(&self) -> [NumpadConfig; 2] { self.numpad.configs }
     pub fn numpad_appearance(&self) -> [[PadAppearance; NUMPAD_KEYS]; 2] { self.numpad.appearance.clone() }
     pub fn set_numpad_appearance(&mut self, appearance: [[PadAppearance; NUMPAD_KEYS]; 2]) -> Result<(), String> {
         for pad in appearance.iter().flatten() { pad.validate()?; }
-        self.numpad.appearance = appearance;
-        Ok(())
+        let mut deck = self.numpad.deck.clone();
+        for player in 0..2 {
+            let card = deck.cards.iter_mut().find(|card| card.id == deck.selected[player]).expect("selected card");
+            card.appearance[..CARD_KEYS].clone_from_slice(&appearance[player][..CARD_KEYS]);
+            deck.fixed_appearance[player][CARD_KEYS..].clone_from_slice(&appearance[player][CARD_KEYS..]);
+        }
+        self.set_numpad_deck(deck)
     }
     pub fn numpad_routes(&self) -> [NumpadRoute; 2] { self.numpad.routes.clone() }
     pub fn numpad_output_choices(&self) -> Vec<String> { self.midi_port.numpad_output_choices() }
@@ -285,11 +606,12 @@ impl Instrument {
         if self.numpad.routes[player] == route { return Ok(()); }
         let mut routes = self.numpad.routes.clone();
         routes[player] = route.clone();
-        validate_numpad_routing(self.numpad.configs, self.output_mappings(), self.multiplayer_enabled(),
-            [self.player_channel(0).expect("player 1"), self.player_channel(1).expect("player 2")], &routes)?;
+        validate_deck_routing(&self.numpad.deck, self.output_mappings(), self.multiplayer_enabled() || cfg!(target_os = "linux"),
+            self.numpad_keyboard_channels(self.multiplayer_enabled()), &routes)?;
         self.reset_numpad_player(player);
         if self.numpad.routes[player].destination != route.destination {
             self.midi_port.configure_numpad_output(player, route.destination.as_deref())?;
+            self.numpad.selections[player] = [BankProgram::default(); 16];
         }
         self.numpad.routes[player] = route;
         Ok(())
@@ -301,21 +623,40 @@ impl Instrument {
         })
     }
 
-    pub fn set_numpad_configs(&mut self, configs: [NumpadConfig; 2]) -> Result<(), String> {
-        self.validate_numpad_routing(configs, self.output_mappings(), self.multiplayer_enabled())?;
-        if configs != self.numpad.configs {
-            self.reset_numpad();
-            self.numpad.configs = configs;
-        }
+    fn numpad_keyboard_channels(&self, multiplayer: bool) -> [u8; 2] {
+        if multiplayer { [self.player_channel(0).expect("KB1"), self.player_channel(1).expect("KB2")] }
+        else { [1, 1] }
+    }
 
-        Ok(())
+    pub fn set_numpad_configs(&mut self, configs: [NumpadConfig; 2]) -> Result<(), String> {
+        let mut deck = self.numpad.deck.clone();
+        for player in 0..2 {
+            let card = deck.cards.iter_mut().find(|card| card.id == deck.selected[player]).expect("selected card");
+            for key in 0..NUMPAD_KEYS {
+                let target = if key < CARD_KEYS { &mut card.config } else { &mut deck.fixed[player] };
+                target.keys[key] = configs[player].keys[key];
+                target.sources[key] = configs[player].sources[key];
+                target.cc_events[key] = configs[player].cc_events[key];
+            }
+        }
+        self.set_numpad_deck(deck)
     }
 
     pub(crate) fn validate_numpad_routing(
-        &self, configs: [NumpadConfig; 2], mappings: [OutputMapping; 6], multiplayer: bool,
+        &self, configs: [NumpadConfig; 2], mappings: [OutputMapping; 8], multiplayer: bool,
     ) -> Result<(), String> {
-        validate_numpad_routing(configs, mappings, multiplayer,
-            [self.player_channel(0).expect("player 1"), self.player_channel(1).expect("player 2")],
+        let mut deck = self.numpad.deck.clone();
+        for player in 0..2 {
+            let card = deck.cards.iter_mut().find(|card| card.id == deck.selected[player]).expect("selected card");
+            for key in 0..NUMPAD_KEYS {
+                let target = if key < CARD_KEYS { &mut card.config } else { &mut deck.fixed[player] };
+                target.keys[key] = configs[player].keys[key];
+                target.sources[key] = configs[player].sources[key];
+                target.cc_events[key] = configs[player].cc_events[key];
+            }
+        }
+        validate_deck_routing(&deck, mappings, multiplayer || cfg!(target_os = "linux"),
+            self.numpad_keyboard_channels(multiplayer),
             &self.numpad.routes)
     }
 
@@ -338,9 +679,29 @@ impl Instrument {
         }
         if previous == down || blocked { return true; }
         let binding = self.numpad.configs[player].keys[digit];
+        if let NumpadBinding::Bank { selection } | NumpadBinding::Program { selection } = binding {
+            if down {
+                let channel = self.numpad_channel(player);
+                let state = &mut self.numpad.selections[player][usize::from(channel - 1)];
+                let is_bank = matches!(binding, NumpadBinding::Bank { .. });
+                if is_bank { state.bank = selection.apply(state.bank); }
+                else { state.program = selection.apply(state.program); }
+                let BankProgram { bank, program } = *state;
+                let previous = self.selected_surface();
+                self.select_surface(Self::player_source(player));
+                let dedicated = self.numpad.routes[player].destination.is_some();
+                if is_bank {
+                    self.midi_port.send_numpad_message(player, dedicated, [0xB0 | (channel - 1), 0, bank]);
+                }
+                self.midi_port.numpad_program_change(player, dedicated, channel, program);
+                self.select_surface(previous);
+            }
+            return true;
+        }
         let toggle = match binding {
             NumpadBinding::Disabled => return true,
             NumpadBinding::Note { toggle, .. } | NumpadBinding::Cc { toggle, .. } => toggle,
+            NumpadBinding::Bank { .. } | NumpadBinding::Program { .. } => unreachable!(),
         };
         let desired = if toggle {
             if !down { return true; }
@@ -364,7 +725,7 @@ impl Instrument {
         let mode = if self.multiplayer.active_player == Some(player) { self.bow_mode }
             else { self.mode_for_source(controller) };
         if mode == BowModeView::Off { return Some(keyboard_default); }
-        self.numpad_axis(controller, source == ValueSource::X)
+        self.numpad_axis(controller, source == ValueSource::X, mode == BowModeView::PadHold)
     }
 
     fn send_numpad(&mut self, player: usize, digit: usize, binding: NumpadBinding, active: bool, safety: bool) {
@@ -403,8 +764,12 @@ impl Instrument {
                 self.midi_port.cancel_numpad_cc_live(owner);
                 let value = value.expect("CC value");
                 self.midi_port.send_numpad_message(player, dedicated, [0xB0 | (channel - 1), controller, value]);
+                if controller == 0 {
+                    self.numpad.selections[player][usize::from(channel - 1)].bank = value;
+                }
                 self.numpad.last_cc[player][digit] = active.then_some(value);
             }
+            NumpadBinding::Bank { .. } | NumpadBinding::Program { .. } => unreachable!(),
         }
         self.select_surface(previous);
     }
@@ -424,6 +789,9 @@ impl Instrument {
             let channel = self.numpad_channel(player);
             let dedicated = self.numpad.routes[player].destination.is_some();
             self.midi_port.numpad_cc_live((player * NUMPAD_KEYS + digit) as u8, controller, value, channel, dedicated);
+            if controller == 0 {
+                self.numpad.selections[player][usize::from(channel - 1)].bank = value;
+            }
             self.select_surface(previous);
             self.numpad.last_cc[player][digit] = Some(value);
         }
@@ -435,13 +803,18 @@ impl Instrument {
 
     pub(crate) fn reset_numpad_player(&mut self, player: usize) {
         for digit in 0..NUMPAD_KEYS {
-            if self.numpad.active[player][digit] {
-                self.numpad.active[player][digit] = false;
-                let binding = self.numpad.configs[player].keys[digit];
-                self.send_numpad(player, digit, binding, false, true);
-            }
-            if self.numpad.down[player][digit] { self.numpad.blocked[player][digit] = true; }
+            self.reset_numpad_key(player, digit);
         }
+    }
+
+    fn reset_numpad_key(&mut self, player: usize, digit: usize) {
+        if self.numpad.active[player][digit] {
+            self.numpad.active[player][digit] = false;
+            self.send_numpad(player, digit, self.numpad.configs[player].keys[digit], false, true);
+        }
+        self.midi_port.cancel_numpad_cc_live((player * NUMPAD_KEYS + digit) as u8);
+        self.numpad.last_cc[player][digit] = None;
+        if self.numpad.down[player][digit] { self.numpad.blocked[player][digit] = true; }
     }
 
     pub(crate) fn forget_numpad_player(&mut self, player: usize) {
@@ -456,13 +829,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn bank_and_program_bindings_round_trip_and_reject_invalid_values() {
+        let mut config = NumpadConfig::default();
+        config.keys[0] = NumpadBinding::Bank { selection: MidiSelection::Previous };
+        config.keys[1] = NumpadBinding::Program { selection: MidiSelection::Next };
+        config.keys[11] = NumpadBinding::Bank { selection: MidiSelection::Set(127) };
+        assert_eq!(config.to_string().parse::<NumpadConfig>().unwrap(), config);
+        assert!(config.to_string().replace("bank:127", "bank:128").parse::<NumpadConfig>().is_err());
+        config.sources[0].on = ValueSource::X;
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
     fn legacy_modes_preserve_ten_bindings_and_new_keys_default_to_disabled() {
         for mode in ["scale", "midi"] {
             let legacy = format!("{mode};note:98:100:false;cc:8:127:0:true;off;off;off;off;off;off;off;off");
             let mut config: NumpadConfig = legacy.parse().unwrap();
             assert_eq!(config.keys[0], NumpadBinding::Note { note: 98, velocity: 100, toggle: false });
             assert_eq!(config.keys[1], NumpadBinding::Cc { controller: 8, on: 127, off: 0, toggle: true });
-            assert_eq!(config.keys[10..], [NumpadBinding::Disabled; 2]);
+            assert_eq!(config.keys[10..], [NumpadBinding::Disabled; NUMPAD_KEYS - 10]);
             assert_eq!(config.sources, [PadSources::default(); NUMPAD_KEYS]);
             assert_eq!(config.cc_events[1], CcEvents { on: true, off: true });
             config.keys[11] = NumpadBinding::Note { note: 127, velocity: 1, toggle: true };
@@ -500,7 +885,7 @@ mod tests {
         let mut configs = [NumpadConfig::default(); 2];
         let cc = NumpadBinding::Cc { controller: 11, on: 100, off: 0, toggle: false };
         configs[0].keys[0] = cc;
-        let mappings = [OutputMapping::default(); 6];
+        let mappings = [OutputMapping::default(); 8];
         let mut routes = [NumpadRoute::default(), NumpadRoute::default()];
         assert!(validate_numpad_routing(configs, mappings, false, [1, 2], &routes).is_err());
         routes[0].channel = Some(2);
@@ -511,7 +896,48 @@ mod tests {
         routes[0].destination = Some(crate::midi::NUMPAD_VIRTUAL_OUTPUT.into());
         routes[1].destination = Some(crate::midi::NUMPAD_VIRTUAL_OUTPUT.into());
         assert!(validate_numpad_routing(configs, mappings, false, [1, 2], &routes).is_ok());
+        routes[0].destination = Some(crate::midi::NUMPAD_LINUX_OUTPUT.into());
+        routes[1].destination = Some(crate::midi::NUMPAD_LINUX_OUTPUT.into());
+        assert!(validate_numpad_routing(configs, mappings, false, [1, 2], &routes).is_ok());
         configs[0].keys[1] = cc;
         assert!(validate_numpad_routing(configs, mappings, false, [1, 2], &routes).is_err());
+    }
+
+    #[test]
+    fn deck_migration_splits_card_and_fixed_keys_without_losing_appearance() {
+        let mut configs = [NumpadConfig::default(); 2];
+        let binding = NumpadBinding::Cc { controller: 30, on: 100, off: 0, toggle: false };
+        configs[0].keys[10] = binding;
+        configs[0].keys[11] = binding;
+        configs[0].cc_events[10].off = true;
+        let mut appearance: [[PadAppearance; NUMPAD_KEYS]; 2] = Default::default();
+        appearance[0][11] = PadAppearance { name: "Stop".into(), color: Some([10, 20, 30]) };
+        let deck = NumpadDeck::from_legacy(configs, appearance.clone());
+        deck.validate().unwrap();
+        assert_eq!(deck.cards[0].config.keys[10], binding);
+        assert_eq!(deck.cards[0].config.keys[11], NumpadBinding::Disabled);
+        assert_eq!(deck.fixed[0].keys[11], binding);
+        assert_eq!(deck.effective(), (configs, appearance));
+    }
+
+    #[test]
+    fn alternative_cards_can_reuse_ccs_but_fixed_keys_and_other_routes_cannot() {
+        let mut deck = NumpadDeck::default();
+        let cc = NumpadBinding::Cc { controller: 30, on: 100, off: 0, toggle: false };
+        deck.cards[0].config.keys[0] = cc;
+        let mut duplicate = deck.cards[0].clone();
+        duplicate.id = 3;
+        deck.cards.push(duplicate);
+        let mappings = [OutputMapping::default(); 8];
+        let routes = Default::default();
+        validate_deck_routing(&deck, mappings, false, [1, 2], &routes).unwrap();
+        deck.fixed[0].keys[11] = cc;
+        assert!(validate_deck_routing(&deck, mappings, false, [1, 2], &routes).is_err());
+        deck.fixed[0].keys[11] = NumpadBinding::Disabled;
+        deck.cards[1].config.keys[0] = cc;
+        assert!(validate_deck_routing(&deck, mappings, false, [1, 2], &routes).is_err());
+        validate_deck_routing(&deck, mappings, true, [1, 2], &routes).unwrap();
+        deck.selected[1] = 3;
+        assert!(deck.validate().is_err());
     }
 }

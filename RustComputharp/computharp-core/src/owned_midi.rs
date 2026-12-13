@@ -6,7 +6,7 @@ pub(crate) struct OwnedMidi {
     inner: Box<dyn MidiPort>,
     source: ControlSource,
     channels: [u8; 2],
-    notes: [[[u32; 128]; 16]; 5],
+    notes: [[[u64; 128]; 16]; 5],
     multiplayer: bool,
 }
 
@@ -15,17 +15,17 @@ impl OwnedMidi {
         Self { inner, source: ControlSource::Touchpad, channels: [1, 1], notes: [[[0; 128]; 16]; 5], multiplayer: false }
     }
 
-    fn on(&mut self, owner: u32, note: u8, velocity: u8) {
+    fn on(&mut self, owner: u64, note: u8, velocity: u8) {
         let channel = usize::from(self.channels[self.source.index()] - 1);
-        let bank = if self.multiplayer { self.source.index() + 1 } else { 0 };
+        let bank = if self.multiplayer || cfg!(target_os = "linux") { self.source.index() + 1 } else { 0 };
         let mask = &mut self.notes[bank][channel][usize::from(note)];
         if *mask == 0 { self.inner.note_on(note, velocity); }
         *mask |= owner;
     }
 
-    fn off(&mut self, owner: u32, note: u8) {
+    fn off(&mut self, owner: u64, note: u8) {
         let channel = usize::from(self.channels[self.source.index()] - 1);
-        let bank = if self.multiplayer { self.source.index() + 1 } else { 0 };
+        let bank = if self.multiplayer || cfg!(target_os = "linux") { self.source.index() + 1 } else { 0 };
         let mask = &mut self.notes[bank][channel][usize::from(note)];
         if *mask & owner == 0 { return; }
         *mask &= !owner;
@@ -41,18 +41,21 @@ impl MidiPort for OwnedMidi {
     fn send_numpad_message(&mut self, player: usize, dedicated: bool, message: [u8; 3]) {
         self.inner.send_numpad_message(player, dedicated, message);
     }
+    fn numpad_program_change(&mut self, player: usize, dedicated: bool, channel: u8, program: u8) {
+        self.inner.numpad_program_change(player, dedicated, channel, program);
+    }
     fn numpad_note_on(&mut self, owner: u8, note: u8, velocity: u8, channel: u8, dedicated: bool) {
         let player = usize::from(owner) / crate::numpad::NUMPAD_KEYS;
-        let bank = if dedicated { player + 3 } else if self.multiplayer { player + 1 } else { 0 };
+        let bank = if dedicated { player + 3 } else if self.multiplayer || cfg!(target_os = "linux") { player + 1 } else { 0 };
         let mask = &mut self.notes[bank][usize::from(channel - 1)][usize::from(note)];
         if *mask == 0 { self.inner.numpad_note_on(owner, note, velocity, channel, dedicated); }
-        *mask |= 1u32 << (owner + 1);
+        *mask |= 1u64 << (owner + 1);
     }
     fn numpad_note_off(&mut self, owner: u8, note: u8, channel: u8, dedicated: bool) {
         let player = usize::from(owner) / crate::numpad::NUMPAD_KEYS;
-        let bank = if dedicated { player + 3 } else if self.multiplayer { player + 1 } else { 0 };
+        let bank = if dedicated { player + 3 } else if self.multiplayer || cfg!(target_os = "linux") { player + 1 } else { 0 };
         let mask = &mut self.notes[bank][usize::from(channel - 1)][usize::from(note)];
-        let owner = 1u32 << (owner + 1);
+        let owner = 1u64 << (owner + 1);
         if *mask & owner == 0 { return; }
         *mask &= !owner;
         if *mask == 0 {
@@ -72,6 +75,7 @@ impl MidiPort for OwnedMidi {
         Ok(())
     }
     fn set_control_touch(&mut self, started_at: Option<Duration>) { self.inner.set_control_touch(started_at); }
+    fn end_control_touch_hold(&mut self) { self.inner.end_control_touch_hold(); }
     fn set_output_channel(&mut self, channel: u8) -> Result<(), String> {
         self.inner.set_output_channel(channel)?;
         self.channels[self.source.index()] = channel;
@@ -96,11 +100,11 @@ impl MidiPort for OwnedMidi {
     fn note_off(&mut self, note: u8) { self.off(1, note); }
     fn note_on_key(&mut self, owner: u8, note: u8, velocity: u8) {
         assert!(usize::from(owner) < 2 * crate::numpad::NUMPAD_KEYS && note < 128);
-        self.on(1u32 << (owner + 1), note, velocity);
+        self.on(1u64 << (owner + 1), note, velocity);
     }
     fn note_off_key(&mut self, owner: u8, note: u8) {
         assert!(usize::from(owner) < 2 * crate::numpad::NUMPAD_KEYS && note < 128);
-        self.off(1u32 << (owner + 1), note);
+        self.off(1u64 << (owner + 1), note);
     }
     fn set_pressure(&mut self, value: u8) { self.inner.set_pressure(value); }
     fn set_modulation(&mut self, value: u8) { self.inner.set_modulation(value); }

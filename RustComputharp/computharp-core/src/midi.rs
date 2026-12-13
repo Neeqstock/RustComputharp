@@ -17,6 +17,7 @@ pub struct NumpadRoute {
 }
 
 pub const NUMPAD_VIRTUAL_OUTPUT: &str = "Dedicated virtual output";
+pub const NUMPAD_LINUX_OUTPUT: &str = "Independent keypad output";
 
 /// Trait for MIDI output ports.
 /// Converted from NITHdmis.Modules.MIDI.IMidiModule.
@@ -29,6 +30,9 @@ pub trait MidiPort: Send + 'static {
     fn send_numpad_message(&mut self, _player: usize, dedicated: bool, message: [u8; 3]) {
         if dedicated { eprintln!("Cannot send MIDI: separate numpad output is unsupported"); }
         else { self.send_message(message[0], message[1], message[2]); }
+    }
+    fn numpad_program_change(&mut self, _player: usize, _dedicated: bool, _channel: u8, _program: u8) {
+        eprintln!("Cannot send MIDI program change: unsupported by this MIDI backend");
     }
     fn numpad_note_on(&mut self, owner: u8, note: u8, velocity: u8, channel: u8, dedicated: bool) {
         self.send_numpad_message(usize::from(owner) / crate::numpad::NUMPAD_KEYS, dedicated,
@@ -48,6 +52,7 @@ pub trait MidiPort: Send + 'static {
         else { Ok(()) }
     }
     fn set_control_touch(&mut self, _started_at: Option<std::time::Duration>) {}
+    fn end_control_touch_hold(&mut self) { self.set_control_touch(None); }
     fn set_output_channel(&mut self, channel: u8) -> Result<(), String> {
         if channel == 1 { Ok(()) } else {
             Err("This MIDI output does not support changing channel".into())

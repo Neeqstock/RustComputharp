@@ -123,6 +123,7 @@ pub struct PfpState {
     surface: SurfaceState,
     other_surface: SurfaceState,
     source: ControlSource,
+    held_source: Option<ControlSource>,
     inversions: [AxisInversion; 2],
     touchpad_settings: TouchpadSettings,
 }
@@ -147,6 +148,7 @@ struct SurfaceState {
     modulation: u8,
     multitouch_distance: Option<u8>,
     multitouch_area: Option<u8>,
+    held_position: Option<(f64, f64)>,
     bow_seeded_at: Option<Duration>,
     expression_reset: bool,
     modulation_reset: bool,
@@ -169,6 +171,7 @@ impl Default for SurfaceState {
             modulation: 0,
             multitouch_distance: None,
             multitouch_area: None,
+            held_position: None,
             bow_seeded_at: None,
             expression_reset: true,
             modulation_reset: true,
@@ -183,7 +186,7 @@ impl Default for PfpState {
             input: PfpInputMonitor::default(), vibrato: true, error: None, held: Vec::new(),
             virtual_touches: Vec::new(), blocked_pmp_note: None, blocked_touchpad: false,
             surface: SurfaceState::default(), other_surface: SurfaceState::default(),
-            source: ControlSource::Touchpad, inversions: [AxisInversion::default(); 2],
+            source: ControlSource::Touchpad, held_source: None, inversions: [AxisInversion::default(); 2],
             touchpad_settings: TouchpadSettings::default(),
         }
     }
@@ -207,7 +210,7 @@ impl Instrument {
             .map_or_else(Default::default, |index| self.output_mappings[index])
     }
 
-    pub fn output_mappings(&self) -> [crate::midi::OutputMapping; 6] {
+    pub fn output_mappings(&self) -> [crate::midi::OutputMapping; 8] {
         self.output_mappings
     }
 
@@ -227,7 +230,7 @@ impl Instrument {
         }
         mapping.validate_for_source(source)?;
         let index = BowModeView::MAPPING_SLOTS.iter().position(|slot| *slot == (mode, source))
-            .ok_or("Select Bow, Pad or Guitar to map MIDI output")?;
+            .ok_or("Select Bow, Pad, Guitar or Pad Hold to map MIDI output")?;
         let mut proposed = self.output_mappings;
         proposed[index] = mapping;
         self.validate_numpad_routing(
@@ -248,6 +251,7 @@ impl Instrument {
 
     pub fn set_bow_mode(&mut self, mode: BowModeView) {
         self.console.show_scale_types = false;
+        self.console.preview_numpad_player = None;
         if mode == self.bow_mode {
             return;
         }
@@ -262,13 +266,18 @@ impl Instrument {
             self.bow_mode = mode;
             self.pressure = if mode == BowModeView::Off { 127 } else { 0 };
             if mode == BowModeView::Off { self.midi_port.restore_keyboard_controls(); }
+            if mode == BowModeView::PadHold { self.initialize_pad_hold(); }
             return;
         }
         let pfp_transition = mode.is_touch_gated() || self.bow_mode.is_touch_gated();
         if pfp_transition {
             self.reset_pfp_touch();
-            for note in self.notes_on.drain(..) {
-                self.midi_port.note_off(note.pitch_value() as u8);
+            if cfg!(target_os = "linux") && !self.multiplayer.enabled {
+                self.sync_routed_notes(Default::default(), 127);
+            } else {
+                for note in self.notes_on.drain(..) {
+                    self.midi_port.note_off(note.pitch_value() as u8);
+                }
             }
             for note in self.drone_notes.drain(..) {
                 self.midi_port.note_off(note.pitch_value() as u8);
@@ -293,6 +302,21 @@ impl Instrument {
                 self.midi_port.reset_multitouch_distance();
                 self.midi_port.reset_multitouch_area();
             }
+        }
+        if mode == BowModeView::PadHold {
+            for source in ControlSource::ALL {
+                self.select_surface(source);
+                self.initialize_pad_hold();
+            }
+        }
+    }
+
+    fn initialize_pad_hold(&mut self) {
+        self.midi_port.restore_keyboard_controls();
+        if self.source_output_mapping(BowModeView::PadHold, self.pfp.source).expression
+            == crate::midi::OutputDestination::Cc(11)
+        {
+            self.pfp.surface.pressure = 127;
         }
     }
 
@@ -322,7 +346,7 @@ impl Instrument {
         self.pfp.blocked_pmp_note = None;
     }
 
-    /// Last X/modulation value sent for the current touch (0 when none).
+    /// X/modulation for the current touch, or the last held value in Pad Hold.
     pub fn pfp_modulation(&self) -> u8 {
         self.surface(self.playing_source()).modulation
     }
@@ -354,7 +378,7 @@ impl Instrument {
         self.pfp.virtual_touches.clear();
         self.pfp.blocked_touchpad = false;
         self.pfp.blocked_pmp_note = None;
-        if self.bow_mode.is_touch_gated() {
+        if self.bow_mode.notes_require_touch() {
             self.drone_notes.clear();
         }
         for source in ControlSource::ALL {
@@ -376,7 +400,7 @@ impl Instrument {
 
     fn reset_surface(&mut self) {
         self.reset_numpad_player(self.pfp.source.index());
-        if self.bow_mode.is_touch_gated()
+        if self.bow_mode.notes_require_touch()
             && (self.multiplayer.active_player.is_some() || !self.pfp.other_surface.active)
             && !self.virtual_touch_active()
         {
@@ -395,9 +419,9 @@ impl Instrument {
 
     pub(crate) fn selected_surface(&self) -> ControlSource { self.pfp.source }
 
-    pub(crate) fn numpad_axis(&self, source: ControlSource, x_axis: bool) -> Option<u8> {
+    pub(crate) fn numpad_axis(&self, source: ControlSource, x_axis: bool, hold: bool) -> Option<u8> {
         let surface = self.surface(source);
-        if !surface.active { return None; }
+        if !surface.active && !hold { return None; }
         let axis = if x_axis { &surface.x } else { &surface.y };
         axis.sample.map(|(value, _)| value.round().clamp(0.0, 127.0) as u8)
     }
@@ -428,7 +452,10 @@ impl Instrument {
                 ControlSource::Touchpad => ControlSource::Pmp,
                 ControlSource::Pmp => ControlSource::Touchpad,
             }
-        } else { ControlSource::Touchpad }
+        } else {
+            self.pfp.held_source.filter(|source| self.mode_for_source(*source) == BowModeView::PadHold)
+                .unwrap_or(ControlSource::Touchpad)
+        }
     }
 
     pub fn output_pressure(&self) -> u8 {
@@ -436,7 +463,24 @@ impl Instrument {
         else { self.surface(self.playing_source()).pressure }
     }
 
+    pub fn output_held(&self) -> bool {
+        let source = self.playing_source();
+        self.pfp.held_source == Some(source) && !self.surface(source).active
+            && self.mode_for_source(source) == BowModeView::PadHold
+    }
+
     pub fn touchpad_pressure(&self) -> u8 { self.touchpad_surface().pressure }
+
+    pub fn touchpad_held_position(&self) -> Option<(f64, f64)> {
+        let surface = self.touchpad_surface();
+        if self.mode_for_source(ControlSource::Touchpad) == BowModeView::PadHold
+            && !surface.active && surface.started_at.is_none()
+        {
+            surface.held_position
+        } else {
+            None
+        }
+    }
 
     pub fn axis_inversion(&self, source: ControlSource) -> AxisInversion {
         self.pfp.inversions[source.index()]
@@ -456,47 +500,72 @@ impl Instrument {
 
     // A normal lift silences output but retains the explicitly latched drone pitches.
     fn end_pfp_touch(&mut self) {
-        self.end_surface(false);
+        self.end_surface(false, false);
     }
 
-    fn end_surface(&mut self, keep_contacts: bool) {
+    fn lift_pfp_touch(&mut self, keep_contacts: bool) {
+        self.end_surface(keep_contacts, self.bow_mode == BowModeView::PadHold);
+    }
+
+    fn end_surface(&mut self, keep_contacts: bool, hold_values: bool) {
+        if !hold_values && self.pfp.held_source == Some(self.pfp.source) {
+            self.pfp.held_source = None;
+        } else if hold_values && self.pfp.surface.started_at.is_some() {
+            self.pfp.held_source = Some(self.pfp.source);
+        }
         if self.bow_mode.is_touch_gated() {
-            if (self.multiplayer.active_player.is_some() || !self.pfp.other_surface.active)
+            if self.bow_mode.notes_require_touch()
+                && (self.multiplayer.active_player.is_some() || !self.pfp.other_surface.active)
                 && !self.virtual_touch_active()
             {
-                for note in self.notes_on.drain(..) {
-                    self.midi_port.note_off(note.pitch_value() as u8);
+                if cfg!(target_os = "linux") && !self.multiplayer.enabled {
+                    self.sync_routed_notes(Default::default(), 127);
+                } else {
+                    for note in self.notes_on.drain(..) {
+                        self.midi_port.note_off(note.pitch_value() as u8);
+                    }
                 }
             }
-            if self.pfp.surface.pressure != 0 || self.source_output_mapping(self.bow_mode, self.pfp.source).expression
+            if !hold_values && (self.pfp.surface.pressure != 0 || self.source_output_mapping(self.bow_mode, self.pfp.source).expression
                 == crate::midi::OutputDestination::PitchBend
-            {
+            ) {
                 self.midi_port.reset_expression();
             }
-            self.pfp.surface.pressure = 0;
+            if !hold_values { self.pfp.surface.pressure = 0; }
             self.pressure = if self.multiplayer.active_player.is_some() { 0 }
                 else { self.pfp.other_surface.pressure };
-            self.midi_port.reset_modulation();
-            self.midi_port.reset_multitouch_distance();
-            self.midi_port.reset_multitouch_area();
+            if !hold_values {
+                self.midi_port.reset_modulation();
+                self.midi_port.reset_multitouch_distance();
+                self.midi_port.reset_multitouch_area();
+            }
         }
         self.pfp.surface.touch_note = None;
         self.pfp.surface.pending_since = None;
         self.pfp.surface.midi_position = [None; 2];
         self.pfp.surface.active = false;
-        self.pfp.surface.x = Axis::default();
-        self.pfp.surface.y = Axis::default();
+        let x = hold_values.then_some(self.pfp.surface.x.sample).flatten();
+        let y = hold_values.then_some(self.pfp.surface.y.sample).flatten();
+        self.pfp.surface.x = Axis { sample: x, ..Axis::default() };
+        self.pfp.surface.y = Axis { sample: y, ..Axis::default() };
+        if !hold_values { self.pfp.surface.onset_velocity = 127; }
         self.pfp.surface.smoothed_pressure = 0.0;
         self.pfp.surface.bow_seeded_at = None;
         self.pfp.surface.last_tick = None;
-        self.pfp.surface.modulation = 0;
-        self.pfp.surface.multitouch_distance = None;
-        self.pfp.surface.multitouch_area = None;
+        if !hold_values {
+            self.pfp.surface.modulation = 0;
+            self.pfp.surface.multitouch_distance = None;
+            self.pfp.surface.multitouch_area = None;
+            self.pfp.surface.held_position = None;
+        }
         self.pfp.surface.expression_reset = true;
         self.pfp.surface.modulation_reset = true;
         if !keep_contacts {
             self.pfp.surface.started_at = None;
-            if self.bow_mode.is_touch_gated() { self.midi_port.set_control_touch(None); }
+            if self.bow_mode.is_touch_gated() {
+                if hold_values { self.midi_port.end_control_touch_hold(); }
+                else { self.midi_port.set_control_touch(None); }
+            }
         }
     }
 
@@ -512,7 +581,7 @@ impl Instrument {
     }
 
     pub(crate) fn set_virtual_touch(&mut self, id: KeyboardId, pressed: bool) {
-        if !self.bow_mode.is_touch_gated() { return; }
+        if !self.bow_mode.notes_require_touch() { return; }
         if pressed {
             if !self.pfp.virtual_touches.contains(&id) { self.pfp.virtual_touches.push(id); }
         } else {
@@ -524,7 +593,11 @@ impl Instrument {
         {
             self.sync_pfp_notes();
         } else {
-            for note in self.notes_on.drain(..) { self.midi_port.note_off(note.pitch_value() as u8); }
+            if cfg!(target_os = "linux") && !self.multiplayer.enabled {
+                self.sync_routed_notes(Default::default(), 127);
+            } else {
+                for note in self.notes_on.drain(..) { self.midi_port.note_off(note.pitch_value() as u8); }
+            }
         }
     }
 
@@ -554,6 +627,9 @@ impl Instrument {
             }
             for note in notes { self.midi_port.note_off(note.pitch_value() as u8); }
             self.pfp.held.retain(|(keyboard, _)| *keyboard != id);
+            if self.bow_mode == BowModeView::PadHold {
+                self.sync_pfp_notes();
+            }
             self.alt_selector = false;
             self.octave_pedal = false;
             let keyboard = if player == 0 { &self.primary_keyboard } else { &self.secondary_keyboard };
@@ -573,7 +649,12 @@ impl Instrument {
         for note in std::mem::take(&mut self.drone_notes) {
             if !notes.contains(&note) { notes.push(note); }
         }
-        for note in notes { self.midi_port.note_off(note.pitch_value() as u8); }
+        if cfg!(target_os = "linux") {
+            self.routed_drones = Default::default();
+            self.sync_routed_notes(Default::default(), 127);
+        } else {
+            for note in notes { self.midi_port.note_off(note.pitch_value() as u8); }
+        }
         self.pfp.held.clear();
         for (id, keyboard) in [
             (KeyboardId::Primary, &self.primary_keyboard), (KeyboardId::Secondary, &self.secondary_keyboard),
@@ -584,8 +665,14 @@ impl Instrument {
                 }
             }
         }
-        for cc in [64, 120, 123] { self.midi_port.set_control_change(cc, 0); }
-        self.midi_port.restore_keyboard_controls();
+        let previous = self.selected_surface();
+        for source in ControlSource::ALL {
+            if cfg!(target_os = "linux") { self.select_surface(source); }
+            for cc in [64, 120, 123] { self.midi_port.set_control_change(cc, 0); }
+            self.midi_port.restore_keyboard_controls();
+            if !cfg!(target_os = "linux") { break; }
+        }
+        self.select_surface(previous);
     }
 
     pub(crate) fn pfp_keyboard_changed(&mut self, id: KeyboardId) {
@@ -617,13 +704,15 @@ impl Instrument {
     }
 
     pub(crate) fn sync_pfp_notes(&mut self) {
-        if !self.pfp.surface.active
+        if self.bow_mode.notes_require_touch() && !self.pfp.surface.active
             && (self.multiplayer.active_player.is_some() || !self.pfp.other_surface.active)
             && !self.virtual_touch_active()
         {
             return;
         }
         let mut desired = self.drone_notes.clone();
+        let mut routed: [Vec<MidiNotes>; 2] = std::array::from_fn(|player|
+            self.routed_drones[player].iter().copied().filter(|note| self.drone_notes.contains(note)).collect());
         let mut strings: Vec<(KeyboardId, usize, u16, MidiNotes)> = Vec::new();
         let guitar = self.bow_mode.is_guitar();
         let row_monophony = guitar;
@@ -639,23 +728,31 @@ impl Instrument {
                         strings.push((id, row, code, note));
                     }
                 } else {
+                    if id != KeyboardId::NaK {
+                        let notes = &mut routed[usize::from(id == KeyboardId::Secondary)];
+                        if !notes.contains(&note) { notes.push(note); }
+                    }
                     if !desired.contains(&note) {
                         desired.push(note);
                     }
                 }
             }
         }
-        for (_, _, _, note) in strings {
+        for (id, _, _, note) in strings {
+            if id != KeyboardId::NaK {
+                let notes = &mut routed[usize::from(id == KeyboardId::Secondary)];
+                if !notes.contains(&note) { notes.push(note); }
+            }
             if !desired.contains(&note) {
                 desired.push(note);
             }
         }
-        self.notes_on.retain(|note| {
+        if !(cfg!(target_os = "linux") && !self.multiplayer.enabled) { self.notes_on.retain(|note| {
             if desired.contains(note) { true } else {
                 self.midi_port.note_off(note.pitch_value() as u8);
                 false
             }
-        });
+        }); }
         let surface = if self.multiplayer.active_player.is_some() { &self.pfp.surface }
             else { self.surface(self.playing_source()) };
         let velocity = if self.virtual_touch_active() {
@@ -665,6 +762,10 @@ impl Instrument {
         } else {
             surface.y.sample.map_or(surface.onset_velocity, |(y, _)| (y as u8).max(1))
         };
+        if cfg!(target_os = "linux") && !self.multiplayer.enabled {
+            self.sync_routed_notes(routed, velocity);
+            return;
+        }
         for note in desired {
             if !self.notes_on.contains(&note) {
                 self.midi_port.note_on(note.pitch_value() as u8, velocity);
@@ -733,7 +834,8 @@ impl Instrument {
                 let position = self.pfp.surface.midi_position.map(|sample| {
                     sample.filter(|(_, time)| at.saturating_sub(*time) <= ONSET_TIMEOUT)
                 });
-                self.end_pfp_touch();
+                if self.bow_mode == BowModeView::PadHold { self.lift_pfp_touch(false); }
+                else { self.end_pfp_touch(); }
                 self.pfp.error = None;
                 self.pfp.surface.touch_note = Some(data1);
                 self.pfp.surface.pending_since = Some(at);
@@ -744,7 +846,7 @@ impl Instrument {
                     position[0].map(|(x, _)| x), position[1].map(|(y, _)| y), at,
                 );
             }
-            0x80 | 0x90 if self.pfp.surface.touch_note == Some(data1) => self.end_pfp_touch(),
+            0x80 | 0x90 if self.pfp.surface.touch_note == Some(data1) => self.lift_pfp_touch(false),
             0xB0 if data1 == config.x_cc || data1 == config.y_cc => {
                 let x_axis = data1 == config.x_cc;
                 let value = f64::from(data2) / 127.0;
@@ -884,19 +986,24 @@ impl Instrument {
         }
         let Some((x, y)) = frame.position else {
             if self.pfp.surface.active {
-                self.end_surface(!frame.contacts.is_empty());
+                self.lift_pfp_touch(!frame.contacts.is_empty());
             }
             self.update_multitouch_controls(&frame.contacts);
             if frame.contacts.is_empty() {
                 self.pfp.surface.started_at = None;
-                self.midi_port.set_control_touch(None);
+                if self.bow_mode == BowModeView::PadHold { self.midi_port.end_control_touch_hold(); }
+                else { self.midi_port.set_control_touch(None); }
             }
             return Ok(());
         };
         if !self.pfp.surface.active {
-            self.end_pfp_touch();
+            if self.bow_mode == BowModeView::PadHold { self.lift_pfp_touch(false); }
+            else { self.end_pfp_touch(); }
             self.pfp.surface.started_at = Some(frame.at);
             self.midi_port.set_control_touch(Some(frame.at));
+        }
+        if self.bow_mode == BowModeView::PadHold {
+            self.pfp.surface.held_position = Some((x, y));
         }
         self.process_surface_position(Some(x), Some(y), frame.at);
         self.update_multitouch_controls(&frame.contacts);
@@ -911,20 +1018,25 @@ impl Instrument {
             let hull = crate::input::multitouch_hull(contacts);
             (crate::input::multitouch_area(&hull).min(1.0) * 127.0).round() as u8
         });
-        // Reset the outgoing control before sending the new gesture's value.
-        if distance.is_none() && self.pfp.surface.multitouch_distance.is_some() {
+        if self.bow_mode != BowModeView::PadHold
+            && distance.is_none() && self.pfp.surface.multitouch_distance.is_some() {
             self.midi_port.reset_multitouch_distance();
         }
-        if area.is_none() && self.pfp.surface.multitouch_area.is_some() {
+        if self.bow_mode != BowModeView::PadHold
+            && area.is_none() && self.pfp.surface.multitouch_area.is_some() {
             self.midi_port.reset_multitouch_area();
         }
         if distance != self.pfp.surface.multitouch_distance {
             if let Some(value) = distance { self.midi_port.set_multitouch_distance(value); }
-            self.pfp.surface.multitouch_distance = distance;
+            if distance.is_some() || self.bow_mode != BowModeView::PadHold {
+                self.pfp.surface.multitouch_distance = distance;
+            }
         }
         if area != self.pfp.surface.multitouch_area {
             if let Some(value) = area { self.midi_port.set_multitouch_area(value); }
-            self.pfp.surface.multitouch_area = area;
+            if area.is_some() || self.bow_mode != BowModeView::PadHold {
+                self.pfp.surface.multitouch_area = area;
+            }
         }
     }
 
@@ -1110,19 +1222,23 @@ mod tests {
         let (mut instrument, out) = setup(BowModeView::Off);
         key(&mut instrument, 0x5A, KeyPressState::Down);
         instrument.process_key_event("secondary", 0x5A, KeyPressState::Down);
-        assert_eq!(out.notes(), [(60, 127)]);
+        assert_eq!(out.notes(), if cfg!(target_os = "linux") { vec![(60, 127), (60, 127)] } else { vec![(60, 127)] });
         key(&mut instrument, 0x20, KeyPressState::Down);
         key(&mut instrument, 0x20, KeyPressState::Down);
-        assert_eq!(out.notes(), [(60, 0), (48, 127)]);
+        assert_eq!(out.notes(), if cfg!(target_os = "linux") {
+            vec![(60, 0), (48, 127), (60, 0), (48, 127)]
+        } else { vec![(60, 0), (48, 127)] });
         key(&mut instrument, 0x58, KeyPressState::Down);
         assert_eq!(out.notes(), [(49, 127)]);
         instrument.process_key_event("secondary", 0x20, KeyPressState::Down);
         key(&mut instrument, 0x20, KeyPressState::Up);
         assert!(out.notes().is_empty());
         instrument.process_key_event("secondary", 0x20, KeyPressState::Up);
-        assert_eq!(out.notes(), [(48, 0), (49, 0), (60, 127), (61, 127)]);
+        assert_eq!(out.notes(), if cfg!(target_os = "linux") {
+            vec![(48, 0), (49, 0), (60, 127), (61, 127), (48, 0), (60, 127)]
+        } else { vec![(48, 0), (49, 0), (60, 127), (61, 127)] });
         key(&mut instrument, 0x5A, KeyPressState::Up);
-        assert!(out.notes().is_empty());
+        assert_eq!(out.notes(), if cfg!(target_os = "linux") { vec![(60, 0)] } else { vec![] });
         instrument.process_key_event("secondary", 0x5A, KeyPressState::Up);
         key(&mut instrument, 0x58, KeyPressState::Up);
         assert_eq!(out.notes(), [(60, 0), (61, 0)]);
@@ -1130,15 +1246,60 @@ mod tests {
     }
 
     #[test]
-    fn play_mode_shortcut_requires_enter_and_ignores_repeat() {
+    fn play_mode_shortcut_requires_right_control_and_ignores_repeat() {
         let (mut instrument, _) = setup(BowModeView::Off);
         key(&mut instrument, 0xDC, KeyPressState::Down);
         key(&mut instrument, 0xDC, KeyPressState::Up);
         assert_eq!(instrument.bow_mode, BowModeView::Off);
-        key(&mut instrument, 0x0D, KeyPressState::Down);
+        key(&mut instrument, 0xA3, KeyPressState::Down);
         key(&mut instrument, 0xDC, KeyPressState::Down);
         key(&mut instrument, 0xDC, KeyPressState::Down);
         assert_eq!(instrument.bow_mode, BowModeView::Bow);
+    }
+
+    #[test]
+    fn selector_legends_track_each_keyboard_and_hide_while_console_is_open() {
+        let (mut instrument, _) = setup(BowModeView::Off);
+        instrument.process_key_event("secondary", 0xA3, KeyPressState::Down);
+        let view = instrument.view_model();
+        assert!(!view.primary_keyboard.selector_active);
+        assert!(view.secondary_keyboard.selector_active);
+        instrument.set_console_active(true);
+        assert!(!instrument.view_model().secondary_keyboard.selector_active);
+        instrument.set_console_active(false);
+        assert!(instrument.view_model().secondary_keyboard.selector_active);
+        instrument.process_key_event("secondary", 0xA3, KeyPressState::Up);
+        assert!(!instrument.view_model().secondary_keyboard.selector_active);
+    }
+
+    #[test]
+    fn degree_labels_cycle_in_menu_and_follow_effective_pitches_and_tonic() {
+        use crate::console::ConsoleKey;
+        use crate::music::{AbsNotes, ScaleCodes};
+        use crate::view_model::KeyLabels;
+        let (mut instrument, _) = setup(BowModeView::Off);
+        assert_eq!(instrument.view_model().primary_keyboard.rows[0][0].scale_degree, None);
+        instrument.set_console_active(true);
+        instrument.console_input(ConsoleKey::Digit(8));
+        instrument.console_input(ConsoleKey::Digit(1));
+        assert_eq!(instrument.view_model().keyboard_display.labels, KeyLabels::Notes);
+        instrument.console_input(ConsoleKey::Right);
+        assert_eq!(instrument.view_model().keyboard_display.labels, KeyLabels::Degrees);
+        assert_eq!(instrument.view_model().console.preview.entries, ["Physical keys", "Note names", "Scale degrees"]);
+        instrument.console_input(ConsoleKey::Minus);
+        assert_eq!(instrument.view_model().keyboard_display.labels, KeyLabels::Notes);
+        instrument.set_scale_selection(Some(AbsNotes::C), ScaleCodes::Dorian);
+        instrument.primary_keyboard.transp = 3;
+        instrument.secondary_keyboard.transp = 6;
+        let view = instrument.view_model();
+        assert_eq!(view.primary_keyboard.rows[0][0].scale_degree, Some("♭3"));
+        assert_eq!(view.secondary_keyboard.rows[0][0].scale_degree, Some("♯4"));
+        instrument.primary_keyboard.octave = -2;
+        assert_eq!(instrument.view_model().primary_keyboard.rows[0][0].scale_degree, Some("♭3"));
+        instrument.set_scale_selection(Some(AbsNotes::D), ScaleCodes::Maj);
+        assert_eq!(instrument.view_model().primary_keyboard.rows[0][0].scale_degree, Some("♭2"));
+        instrument.primary_keyboard.octave = 20;
+        assert_eq!(instrument.view_model().primary_keyboard.rows[0][0].scale_degree, None);
     }
 
     #[test]
@@ -1226,7 +1387,7 @@ mod tests {
 
     #[test]
     fn touch_drones_survive_normal_lift_but_not_resets_or_mode_changes() {
-        for mode in BowModeView::ALL.into_iter().filter(|mode| mode.is_touch_gated()) {
+        for mode in BowModeView::ALL.into_iter().filter(|mode| mode.notes_require_touch()) {
             let (mut instrument, out) = setup(mode);
             key(&mut instrument, 0x5A, KeyPressState::Down);
             let start = |instrument: &mut Instrument, ms| if mode.is_touch_gated() {
@@ -1280,6 +1441,7 @@ mod tests {
         use crate::music::ScaleCodes;
         let (mut instrument, out) = setup(BowModeView::Off);
         instrument.set_scale_selection(None, *ScaleCodes::ALL.last().unwrap());
+        key(&mut instrument, 0xA3, KeyPressState::Down);
         for (code, index) in [(0x6B, 0), (0x6D, ScaleCodes::ALL.len() - 1)] {
             key(&mut instrument, code, KeyPressState::Down);
             key(&mut instrument, code, KeyPressState::Up);
@@ -1319,8 +1481,163 @@ mod tests {
     }
 
     #[test]
+    fn pad_hold_lifts_preserve_notes_and_controls_but_panic_stops_notes() {
+        for pmp in [false, true] {
+            let (mut instrument, out) = setup(BowModeView::PadHold);
+            key(&mut instrument, 0x5A, KeyPressState::Down);
+            if pmp { touch(&mut instrument, 90, 0); }
+            else { pad(&mut instrument, Some((0.3, 0.3)), 0); }
+            assert!(out.take().iter().any(|message| matches!(message, Output::Note(60, 127))));
+            if pmp { midi(&mut instrument, [0x80, 36, 0], 10); }
+            else { pad(&mut instrument, None, 10); }
+            assert!(out.take().is_empty());
+            assert!(out.multitouch().iter().all(|message| !matches!(message,
+                MultitouchOutput::ResetDistance | MultitouchOutput::ResetArea)));
+            instrument.midi_panic();
+            let events = out.take();
+            assert!(events.contains(&Output::Note(60, 0)));
+            assert!(events.iter().any(|message| matches!(message, Output::Modulation(0) | Output::Expression(0))));
+        }
+    }
+
+    #[test]
+    fn pad_hold_plays_notes_without_touch_and_does_not_retrigger_on_touch_changes() {
+        let (mut instrument, out) = setup(BowModeView::PadHold);
+        key(&mut instrument, 0x5A, KeyPressState::Down);
+        assert_eq!(out.notes(), [(60, 127)]);
+        pad(&mut instrument, Some((0.2, 0.3)), 1);
+        pad(&mut instrument, None, 2);
+        touch(&mut instrument, 90, 3);
+        midi(&mut instrument, [0x80, 36, 0], 10);
+        assert!(out.notes().is_empty());
+        key(&mut instrument, 0x5A, KeyPressState::Up);
+        assert_eq!(out.notes(), [(60, 0)]);
+        key(&mut instrument, 0x58, KeyPressState::Down);
+        assert_eq!(out.notes(), [(61, 90)]);
+        instrument.set_console_active(true);
+        assert_eq!(out.notes(), [(61, 0)]);
+    }
+
+    #[test]
+    fn pad_hold_uses_current_and_retained_y_for_note_velocity() {
+        for pmp in [false, true] {
+            let (mut instrument, out) = setup(BowModeView::PadHold);
+            if pmp { touch(&mut instrument, 32, 0); }
+            else { pad(&mut instrument, Some((0.2, 0.75)), 0); }
+            key(&mut instrument, 0x5A, KeyPressState::Down);
+            assert_eq!(out.notes(), [(60, 32)]);
+            key(&mut instrument, 0x5A, KeyPressState::Up);
+            if pmp { midi(&mut instrument, [0xB0, 41, 90], 3); }
+            else { pad(&mut instrument, Some((0.2, 1.0 - 90.0 / 127.0)), 3); }
+            key(&mut instrument, 0x58, KeyPressState::Down);
+            assert_eq!(out.notes(), [(60, 0), (61, 90)]);
+            if pmp { midi(&mut instrument, [0x80, 36, 0], 10); }
+            else { pad(&mut instrument, None, 10); }
+            key(&mut instrument, 0x58, KeyPressState::Up);
+            key(&mut instrument, 0x5A, KeyPressState::Down);
+            assert_eq!(out.notes(), [(61, 0), (60, 90)]);
+            key(&mut instrument, 0x5A, KeyPressState::Up);
+            if pmp { touch(&mut instrument, 0, 11); }
+            else { pad(&mut instrument, Some((0.2, 1.0)), 11); }
+            key(&mut instrument, 0x58, KeyPressState::Down);
+            assert_eq!(out.notes(), [(60, 0), (61, 1)]);
+            key(&mut instrument, 0x58, KeyPressState::Up);
+            if pmp { midi(&mut instrument, [0x80, 36, 0], 20); }
+            else { pad(&mut instrument, None, 20); }
+            if pmp { instrument.reset_pfp_input(); }
+            else { instrument.reset_touchpad_touch(); }
+            key(&mut instrument, 0x58, KeyPressState::Down);
+            assert_eq!(out.notes(), [(61, 0), (61, 127)]);
+        }
+    }
+
+    #[test]
+    fn pad_hold_matches_pad_notes_and_controls_during_touch() {
+        for pmp in [false, true] {
+            let mut outputs = Vec::new();
+            for mode in [BowModeView::Pad, BowModeView::PadHold] {
+                let (mut instrument, out) = setup(mode);
+                if pmp { touch(&mut instrument, 32, 0); }
+                else { pad(&mut instrument, Some((0.2, 0.75)), 0); }
+                out.take();
+                key(&mut instrument, 0x5A, KeyPressState::Down);
+                if pmp { midi(&mut instrument, [0xB0, 41, 90], 3); }
+                else { pad(&mut instrument, Some((0.2, 1.0 - 90.0 / 127.0)), 3); }
+                key(&mut instrument, 0x58, KeyPressState::Down);
+                outputs.push(out.take());
+            }
+            assert_eq!(outputs[0], outputs[1], "pmp: {pmp}");
+        }
+    }
+
+    #[test]
+    fn pad_hold_drone_is_not_gated_by_controller_contact() {
+        let (mut instrument, out) = setup(BowModeView::PadHold);
+        key(&mut instrument, 0x5A, KeyPressState::Down);
+        assert_eq!(out.notes(), [(60, 127)]);
+        key(&mut instrument, 0xA2, KeyPressState::Down);
+        key(&mut instrument, 0xA2, KeyPressState::Up);
+        key(&mut instrument, 0x5A, KeyPressState::Up);
+        pad(&mut instrument, Some((0.3, 0.4)), 1);
+        pad(&mut instrument, None, 2);
+        assert!(out.notes().is_empty());
+        key(&mut instrument, 0xA2, KeyPressState::Down);
+        key(&mut instrument, 0xA2, KeyPressState::Up);
+        assert_eq!(out.notes(), [(60, 0)]);
+    }
+
+    #[test]
+    fn pad_hold_retains_multitouch_values_when_contact_count_changes() {
+        let (mut instrument, out) = setup(BowModeView::PadHold);
+        for (ms, contacts) in [
+            (0, vec![(0.0, 0.0), (1.0, 0.0), (0.0, 1.0)]),
+            (1, vec![(0.0, 0.0), (1.0, 0.0)]),
+            (2, vec![(0.0, 0.0)]),
+        ] {
+            instrument.process_touchpad(TouchpadFrame {
+                position: Some((0.5, 0.5)), contacts, at: Duration::from_millis(ms),
+            }).unwrap();
+        }
+        pad(&mut instrument, None, 3);
+        let events = out.multitouch();
+        assert!(events.iter().any(|event| matches!(event, MultitouchOutput::Area(_))));
+        assert!(events.iter().any(|event| matches!(event, MultitouchOutput::Distance(_))));
+        assert!(!events.iter().any(|event| matches!(event,
+            MultitouchOutput::ResetDistance | MultitouchOutput::ResetArea)));
+        let view = instrument.view_model();
+        assert_eq!(view.multitouch_distance, Some(127));
+        assert_eq!(view.multitouch_area, Some(64));
+        instrument.reset_touchpad_touch();
+        assert_eq!(out.multitouch(), [MultitouchOutput::ResetDistance, MultitouchOutput::ResetArea]);
+        let view = instrument.view_model();
+        assert_eq!((view.multitouch_distance, view.multitouch_area), (None, None));
+    }
+
+    #[test]
+    fn pad_hold_retains_last_raw_touchpad_position_until_reset() {
+        let (mut instrument, _) = setup(BowModeView::PadHold);
+        assert_eq!(instrument.view_model().touchpad_held_position, None);
+        pad(&mut instrument, Some((0.2, 0.7)), 1);
+        assert_eq!(instrument.view_model().touchpad_held_position, None);
+        pad(&mut instrument, None, 2);
+        assert_eq!(instrument.view_model().touchpad_held_position, Some((0.2, 0.7)));
+        pad(&mut instrument, Some((0.8, 0.3)), 3);
+        assert_eq!(instrument.view_model().touchpad_held_position, None);
+        pad(&mut instrument, None, 4);
+        assert_eq!(instrument.view_model().touchpad_held_position, Some((0.8, 0.3)));
+        instrument.midi_panic();
+        assert_eq!(instrument.view_model().touchpad_held_position, None);
+        pad(&mut instrument, Some((0.4, 0.6)), 5);
+        pad(&mut instrument, None, 6);
+        instrument.set_bow_mode(BowModeView::Pad);
+        pad(&mut instrument, Some((0.2, 0.7)), 7);
+        pad(&mut instrument, None, 8);
+        assert_eq!(instrument.view_model().touchpad_held_position, None);
+    }
+
+    #[test]
     fn virtual_touch_sends_only_full_velocity_notes_and_respects_guitar_rows() {
-        for mode in BowModeView::ALL.into_iter().filter(|mode| mode.is_touch_gated()) {
+        for mode in BowModeView::ALL.into_iter().filter(|mode| mode.notes_require_touch()) {
             let (mut instrument, out) = setup(mode);
             for code in [0x5A, 0x58, 0x41] { key(&mut instrument, code, KeyPressState::Down); }
             assert!(out.take().is_empty());
@@ -1391,6 +1708,7 @@ mod tests {
             key(&mut instrument, 0x5A, KeyPressState::Up);
             key(&mut instrument, 0x58, KeyPressState::Down);
             out.take();
+            key(&mut instrument, 0xA3, KeyPressState::Down);
             key(&mut instrument, 0x6A, KeyPressState::Down);
             assert_eq!(out.notes(), [(60, 0), (61, 0)]);
             assert!(instrument.notes_on.is_empty() && instrument.drone_notes.is_empty());
@@ -1401,6 +1719,7 @@ mod tests {
             if mode.is_touch_gated() { key(&mut instrument, 0x08, KeyPressState::Down); }
             assert!(out.take().is_empty(), "Held/repeated keys must not revive a panic-cleared note");
             key(&mut instrument, 0x6A, KeyPressState::Up);
+            key(&mut instrument, 0xA3, KeyPressState::Up);
             key(&mut instrument, 0x58, KeyPressState::Up);
             if mode.is_touch_gated() {
                 key(&mut instrument, 0x08, KeyPressState::Up);
@@ -1418,7 +1737,9 @@ mod tests {
         pad(&mut instrument, Some((0.5, 0.5)), 0);
         touch(&mut instrument, 80, 10);
         out.take();
+        key(&mut instrument, 0xA3, KeyPressState::Down);
         key(&mut instrument, 0x6A, KeyPressState::Down);
+        key(&mut instrument, 0xA3, KeyPressState::Up);
         assert_eq!(out.notes(), [(60, 0)]);
         key(&mut instrument, 0x5A, KeyPressState::Up);
         key(&mut instrument, 0x5A, KeyPressState::Down);
@@ -1612,13 +1933,13 @@ mod tests {
         let view = instrument.view_model().console;
         assert!(view.entries[2].current);
 
-        // Arrows wrap, left and 0 go back; out of range digits are ignored.
+        // Arrows wrap; Backspace goes back; out of range digits are ignored.
         instrument.process_key_event("primary", 0x26, KeyPressState::Down);
         assert_eq!(instrument.view_model().console.cursor, 1);
         assert_eq!(instrument.bow_mode, BowModeView::Pad, "Arrows only select");
         instrument.console_input(ConsoleKey::Digit(9));
         assert_eq!(instrument.view_model().console.cursor, 1);
-        instrument.process_key_event("primary", 0x60, KeyPressState::Down);
+        instrument.process_key_event("primary", 0x08, KeyPressState::Down);
         assert_eq!(instrument.view_model().console.breadcrumb, "computharp");
         instrument.process_key_event("primary", 0x26, KeyPressState::Down);
         assert_eq!(instrument.view_model().console.cursor, 8, "Up from the first entry wraps to General reset");
@@ -1658,7 +1979,7 @@ mod tests {
         let preview = instrument.console_view().preview;
         assert_eq!(preview.entries[preview.selected], "CC12 (Effect control 1)");
 
-        instrument.console_input(ConsoleKey::Digit(0));
+        instrument.console_input(ConsoleKey::Back);
         instrument.console_input(ConsoleKey::Digit(6));
         instrument.console_input(ConsoleKey::Digit(2));
         let preview = instrument.console_view().preview;
@@ -1677,7 +1998,7 @@ mod tests {
             instrument.process_key_event("primary", code, KeyPressState::Down);
             instrument.process_key_event("primary", code, KeyPressState::Up);
         };
-        let (right, left, down, enter) = (0x27, 0x25, 0x28, crate::input::NUMPAD_ENTER);
+        let (right, minus, down, enter) = (0x27, 0x6D, 0x28, crate::input::NUMPAD_ENTER);
         let view = |instrument: &Instrument| instrument.view_model().console;
         press(&mut instrument, 0x66);
         assert_eq!(view(&instrument).breadcrumb, "computharp > music");
@@ -1693,11 +2014,11 @@ mod tests {
         assert_eq!(instrument.scale, Some(crate::music::Scale::new(AbsNotes::C, ScaleCodes::Dorian)));
         press(&mut instrument, right);
         assert_eq!(instrument.view_model().scale.unwrap().name, "C# dorian");
-        press(&mut instrument, left);
-        press(&mut instrument, left);
+        press(&mut instrument, minus);
+        press(&mut instrument, minus);
         assert!(instrument.scale.is_none());
-        press(&mut instrument, left);
-        assert_eq!(instrument.scale.unwrap().root, AbsNotes::B, "Left from off wraps to B");
+        press(&mut instrument, minus);
+        assert_eq!(instrument.scale.unwrap().root, AbsNotes::B, "Minus from off wraps to B");
 
         // Cycling modes wraps through every scale, ending on chromatic then major again.
         press(&mut instrument, down);
@@ -1705,8 +2026,8 @@ mod tests {
             press(&mut instrument, right);
         }
         assert_eq!(instrument.scale.unwrap().code, ScaleCodes::Dorian);
-        press(&mut instrument, left);
-        press(&mut instrument, left);
+        press(&mut instrument, minus);
+        press(&mut instrument, minus);
         assert_eq!(instrument.scale.unwrap().code, ScaleCodes::Chrom);
 
         press(&mut instrument, down);
@@ -1714,8 +2035,8 @@ mod tests {
         assert_eq!(instrument.layout_preset(), LayoutPreset::AccordionC);
         press(&mut instrument, enter);
         assert_eq!(instrument.layout_preset(), LayoutPreset::AccordionB);
-        press(&mut instrument, left);
-        press(&mut instrument, left);
+        press(&mut instrument, minus);
+        press(&mut instrument, minus);
         assert_eq!(instrument.layout_preset(), LayoutPreset::Computharp);
 
         press(&mut instrument, down);
@@ -1734,7 +2055,7 @@ mod tests {
         }
         assert_eq!(instrument.v_rule, 12);
         for _ in 0..30 {
-            press(&mut instrument, left);
+            press(&mut instrument, minus);
         }
         assert_eq!(instrument.v_rule, -12);
         assert_eq!(view(&instrument).entries[4].value.as_deref(), Some("-12"));
@@ -1757,10 +2078,10 @@ mod tests {
             instrument.process_key_event("secondary", 0x58, KeyPressState::Down);
             instrument.process_key_event("secondary", 0x58, KeyPressState::Up);
             assert_eq!(instrument.view_model().last_note, MidiNotes::from_pitch_value(49));
-            key(&mut instrument, 0x0D, KeyPressState::Down);
+            key(&mut instrument, 0xA3, KeyPressState::Down);
             key(&mut instrument, 0x43, KeyPressState::Down);
             key(&mut instrument, 0x43, KeyPressState::Up);
-            key(&mut instrument, 0x0D, KeyPressState::Up);
+            key(&mut instrument, 0xA3, KeyPressState::Up);
             assert_eq!(instrument.view_model().last_note, MidiNotes::from_pitch_value(49));
             instrument.set_console_active(true);
             key(&mut instrument, 0x63, KeyPressState::Down);
@@ -1834,7 +2155,7 @@ mod tests {
             assert!(messages.contains(&(63, 0)));
             assert!(messages.iter().any(|&(note, velocity)| note == 65 && velocity > 0));
             key(&mut instrument, 0x41, KeyPressState::Up);
-            assert!(out.notes().is_empty());
+            assert_eq!(out.notes(), if cfg!(target_os = "linux") { vec![(65, 0)] } else { vec![] });
             instrument.process_key_event("secondary", 0x41, KeyPressState::Up);
             assert!(out.notes().contains(&(65, 0)));
         }
@@ -1882,7 +2203,7 @@ mod tests {
         key(&mut instrument, 0x5A, KeyPressState::Down);
         touch(&mut instrument, 90, 0);
         assert_eq!(out.notes(), [(60, 90)]);
-        key(&mut instrument, 0x0D, KeyPressState::Down);
+        key(&mut instrument, 0xA3, KeyPressState::Down);
         assert!(instrument.alt_selector);
         instrument.set_console_active(true);
         assert_eq!(out.notes(), [(60, 0)]);
@@ -2097,14 +2418,20 @@ mod tests {
             assert!(out.notes().is_empty(), "Keys alone must not start notes");
             if source == ControlSource::Pmp { touch(&mut instrument, 80, 0); }
             else { pad(&mut instrument, Some((0.5, 1.0 - 80.0 / 127.0)), 0); }
-            assert_eq!(out.notes(), [(61, 80), (63, 80)], "{source}");
+            assert_eq!(out.notes(), if cfg!(target_os = "linux") {
+                vec![(61, 80), (63, 80), (61, 80)]
+            } else { vec![(61, 80), (63, 80)] }, "{source}");
             key(&mut instrument, 0x58, KeyPressState::Up);
-            assert_eq!(out.notes(), [(60, 80)], "The released row falls back to its still-held key");
+            assert_eq!(out.notes(), if cfg!(target_os = "linux") {
+                vec![(61, 0), (60, 80)]
+            } else { vec![(60, 80)] }, "The released row falls back to its still-held key");
             key(&mut instrument, 0x5A, KeyPressState::Up);
             assert_eq!(out.notes(), [(60, 0)]);
             instrument.process_key_event("secondary", 0x58, KeyPressState::Up);
             key(&mut instrument, 0x41, KeyPressState::Up);
-            assert_eq!(out.notes(), [(61, 0), (63, 0)]);
+            let mut stopped = out.notes();
+            stopped.sort();
+            assert_eq!(stopped, [(61, 0), (63, 0)]);
             assert!(instrument.notes_on.is_empty());
             key(&mut instrument, 0x5A, KeyPressState::Down);
             key(&mut instrument, 0x5A, KeyPressState::Up);
@@ -2407,14 +2734,19 @@ mod tests {
             key(&mut instrument, 0x5A, KeyPressState::Down);
             assert!(out.notes().is_empty(), "Auto-repeat must not change last-key priority");
             key(&mut instrument, 0x58, KeyPressState::Up);
-            assert_eq!(out.notes(), [(61, 0)], "Fallback to 60 must not retrigger its other owner");
+            assert_eq!(out.notes(), if cfg!(target_os = "linux") {
+                vec![(61, 0), (60, 80)]
+            } else { vec![(61, 0)] }, "Only KB1's string changes; KB2 retains its own note");
             key(&mut instrument, 0x53, KeyPressState::Up);
             assert_eq!(out.notes(), [(64, 0), (63, 80)], "Only the affected row should change");
             key(&mut instrument, 0x5A, KeyPressState::Up);
-            assert!(out.notes().is_empty(), "Another keyboard's string still owns 60");
+            assert_eq!(out.notes(), if cfg!(target_os = "linux") { vec![(60, 0)] } else { vec![] },
+                "KB2's string remains on its own output");
             instrument.process_key_event("secondary", 0x5A, KeyPressState::Up);
             key(&mut instrument, 0x41, KeyPressState::Up);
-            assert_eq!(out.notes(), [(60, 0), (63, 0)]);
+            let mut stopped = out.notes();
+            stopped.sort();
+            assert_eq!(stopped, [(60, 0), (63, 0)]);
             assert!(instrument.notes_on.is_empty());
             key(&mut instrument, 0x42, KeyPressState::Down);
             assert_eq!(out.notes(), [(64, 80)]);
@@ -2565,12 +2897,12 @@ mod tests {
         key(&mut instrument, 0x5A, KeyPressState::Down);
         instrument.process_key_event("secondary", 0x5A, KeyPressState::Down);
         touch(&mut instrument, 90, 0);
-        assert_eq!(out.notes(), [(60, 90)]);
+        assert_eq!(out.notes(), if cfg!(target_os = "linux") { vec![(60, 90), (60, 90)] } else { vec![(60, 90)] });
         key(&mut instrument, 0x5A, KeyPressState::Up);
-        assert!(out.notes().is_empty());
-        key(&mut instrument, 0x0D, KeyPressState::Down);
+        assert_eq!(out.notes(), if cfg!(target_os = "linux") { vec![(60, 0)] } else { vec![] });
+        key(&mut instrument, 0xA3, KeyPressState::Down);
         key(&mut instrument, 0x58, KeyPressState::Down);
-        key(&mut instrument, 0x0D, KeyPressState::Up);
+        key(&mut instrument, 0xA3, KeyPressState::Up);
         key(&mut instrument, 0x58, KeyPressState::Up);
         assert!(out.notes().is_empty());
         instrument.process_key_event("secondary", 0x5A, KeyPressState::Up);

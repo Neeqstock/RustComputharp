@@ -182,11 +182,11 @@ impl<Message> canvas::Program<Message> for TouchShape {
 /// Black XY pad with a continuous centre cross and a dot for the touch.
 pub fn xy_pad<'a, M: 'a>(label: &'a str, point: Option<(f64, f64)>, size: f32) -> Element<'a, M> {
     let points: Vec<_> = point.into_iter().collect();
-    xy_pad_contacts(label, &points, size)
+    xy_pad_contacts(label, &points, size, false)
 }
 
 pub fn xy_pad_contacts<'a, M: 'a>(
-    label: &'a str, points: &[(f64, f64)], size: f32,
+    label: &'a str, points: &[(f64, f64)], size: f32, held: bool,
 ) -> Element<'a, M> {
     let line = |width: Length, height: Length| container(Space::new(width, height))
         .style(|_| container::Style::default().background(DIM));
@@ -208,6 +208,7 @@ pub fn xy_pad_contacts<'a, M: 'a>(
     ];
     for (index, (left, top)) in xy_dot_offsets(points, size).into_iter().enumerate() {
         let color = DOT_COLORS[index % DOT_COLORS.len()];
+        let color = if held { with_alpha(color, 0.5) } else { color };
         layers = layers.push(container(container(Space::new(DOT, DOT)).style(move |_| container::Style {
             background: Some(color.into()),
             border: Border { radius: (DOT / 2.0).into(), ..Default::default() },

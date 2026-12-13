@@ -1,18 +1,19 @@
 use computharp_core::pfp::{AxisInversion, PfpConfig, TouchpadSettings};
-use computharp_core::view_model::{BowModeView, ControlSource};
+use computharp_core::view_model::BowModeView;
 use computharp_core::midi::{NumpadRoute, OutputMapping};
-use computharp_core::numpad::{NumpadConfig, PadAppearance, NUMPAD_KEYS, validate_numpad_routing};
-use computharp_core::view_model::{GuitarVoicing, KeyboardDisplay, KeyboardLegends, KeyboardProfile, KeyColorScheme};
+use computharp_core::numpad::{NumpadCard, NumpadConfig, NumpadDeck, PadAppearance, NUMPAD_KEYS, validate_deck_routing};
+use computharp_core::view_model::{GuitarVoicing, KeyboardDisplay, KeyboardLegends, KeyboardProfile, KeyColorScheme, KeyLabels};
 use computharp_core::output_guard::{DEFAULT_EXPRESSION_HZ, validate_rate};
 use computharp_core::music::{AbsNotes, ScaleCodes};
 use computharp_core::layout::{validate_rules, validate_row_offsets, ROW_COUNT};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-pub(crate) const MAPPING_KEYS: [&str; 3] = ["pfp_bow", "pfp_pad", "pfp_guitar"];
-pub(crate) const OUTPUT_KEYS: [&str; 6] = [
+pub(crate) const MAPPING_KEYS: [&str; 4] = ["pfp_bow", "pfp_pad", "pfp_guitar", "pfp_pad_hold"];
+pub(crate) const OUTPUT_KEYS: [&str; 8] = [
     "output_pfp_bow", "output_pfp_pad", "output_pfp_guitar",
     "output_touchpad_bow", "output_touchpad_pad", "output_touchpad_guitar",
+    "output_pfp_pad_hold", "output_touchpad_pad_hold",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
@@ -32,8 +33,8 @@ const INVERSION_KEYS: [&str; 4] = [
 pub struct Settings {
     pub touchpad: TouchpadSettings,
     pub expression_hz: u16,
-    pub pfp_mappings: [PfpConfig; 3],
-    pub output_mappings: [OutputMapping; 6],
+    pub pfp_mappings: [PfpConfig; 4],
+    pub output_mappings: [OutputMapping; 8],
     pub axis_inversions: [AxisInversion; 2],
     pub guitar_voicing: GuitarVoicing,
     pub x_output: bool,
@@ -50,6 +51,7 @@ pub struct Settings {
     pub player_channels: [u8; 2],
     pub numpads: [NumpadConfig; 2],
     pub numpad_appearance: [[PadAppearanceSetting; NUMPAD_KEYS]; 2],
+    pub numpad_deck: Option<NumpadDeck>,
     pub numpad_routes: [NumpadRouteSetting; 2],
     pub solo_mode: BowModeView,
     pub keyboard_octaves: [i32; 2],
@@ -74,6 +76,98 @@ pub struct NumpadRouteSetting {
 pub struct PadAppearanceSetting {
     pub name: String,
     pub color: Option<[u8; 3]>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct DeckSetting {
+    cards: Vec<CardSetting>,
+    selected: [u64; 2],
+    fixed: [String; 2],
+    fixed_appearance: [[PadAppearanceSetting; NUMPAD_KEYS]; 2],
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CardSetting {
+    id: u64,
+    name: String,
+    player: usize,
+    config: String,
+    appearance: [PadAppearanceSetting; NUMPAD_KEYS],
+}
+
+impl From<&NumpadDeck> for DeckSetting {
+    fn from(deck: &NumpadDeck) -> Self {
+        Self {
+            cards: deck.cards.iter().map(|card| CardSetting {
+                id: card.id, name: card.name.clone(), player: card.player,
+                config: card.config.to_string(),
+                appearance: card.appearance.clone().map(Into::into),
+            }).collect(),
+            selected: deck.selected,
+            fixed: deck.fixed.map(|config| config.to_string()),
+            fixed_appearance: deck.fixed_appearance.clone().map(|pads| pads.map(Into::into)),
+        }
+    }
+}
+
+impl TryFrom<DeckSetting> for NumpadDeck {
+    type Error = String;
+    fn try_from(value: DeckSetting) -> Result<Self, String> {
+        let deck = Self {
+            cards: value.cards.into_iter().map(|card| Ok(NumpadCard {
+                id: card.id, name: card.name, player: card.player, config: card.config.parse()?,
+                appearance: card.appearance.map(Into::into),
+            })).collect::<Result<_, String>>()?,
+            selected: value.selected,
+            fixed: [value.fixed[0].parse()?, value.fixed[1].parse()?],
+            fixed_appearance: value.fixed_appearance.map(|pads| pads.map(Into::into)),
+        };
+        deck.validate()?;
+        Ok(deck)
+    }
+}
+
+pub(crate) fn deserialize_appearance<'de, D: serde::Deserializer<'de>>(deserializer: D)
+    -> Result<[[PadAppearanceSetting; NUMPAD_KEYS]; 2], D::Error>
+{
+    use serde::Deserialize;
+    let rows = <Vec<Vec<PadAppearanceSetting>>>::deserialize(deserializer)?;
+    appearance_from_rows(rows).map_err(serde::de::Error::custom)
+}
+
+fn appearance_from_rows(rows: Vec<Vec<PadAppearanceSetting>>)
+    -> Result<[[PadAppearanceSetting; NUMPAD_KEYS]; 2], String>
+{
+    if rows.len() != 2 || rows.iter().any(|row| row.len() != 12 && row.len() != NUMPAD_KEYS) {
+        return Err("expected two keypad appearance arrays of 12 or 17 keys".into());
+    }
+    let mut result: [[PadAppearanceSetting; NUMPAD_KEYS]; 2] = Default::default();
+    for (target, row) in result.iter_mut().zip(rows) {
+        for (pad, value) in target.iter_mut().zip(row) { *pad = value; }
+    }
+    Ok(result)
+}
+
+impl Settings {
+    pub(crate) fn deck(&self) -> NumpadDeck {
+        self.numpad_deck.clone().unwrap_or_else(|| NumpadDeck::from_legacy(
+            self.numpads, self.numpad_appearance.clone().map(|row| row.map(Into::into))))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn migrate_linux_outputs(&mut self) -> bool {
+        let mut removed = false;
+        for route in &mut self.numpad_routes {
+            if route.destination.as_deref().is_some_and(|name| name != computharp_core::midi::NUMPAD_LINUX_OUTPUT) {
+                route.destination = None;
+                removed = true;
+            }
+        }
+        if let Some(outputs) = &mut self.midi_outputs {
+            removed |= outputs.players.take().is_some();
+        }
+        removed
+    }
 }
 
 impl From<PadAppearance> for PadAppearanceSetting {
@@ -113,8 +207,8 @@ impl Default for Settings {
         Self {
             touchpad: TouchpadSettings::default(),
             expression_hz: DEFAULT_EXPRESSION_HZ,
-            pfp_mappings: [PfpConfig::default(); 3],
-            output_mappings: [OutputMapping::default(); 6],
+            pfp_mappings: [PfpConfig::default(); 4],
+            output_mappings: [OutputMapping::default(); 8],
             axis_inversions: [AxisInversion::default(); 2],
             guitar_voicing: GuitarVoicing::default(),
             x_output: true,
@@ -131,6 +225,7 @@ impl Default for Settings {
             player_channels: [1, 2],
             numpads: [NumpadConfig::default(); 2],
             numpad_appearance: Default::default(),
+            numpad_deck: None,
             numpad_routes: Default::default(),
             solo_mode: BowModeView::Off,
             keyboard_octaves: [0; 2],
@@ -164,13 +259,14 @@ pub fn load(path: &Path) -> Result<Option<Settings>, String> {
         let mut smoothing_ms = None;
         let mut border_deadzone_percent = None;
         let mut expression_hz = None;
-        let mut mappings = [None; 3];
-        let mut output_mappings = [None; 6];
+        let mut mappings = [None; 4];
+        let mut output_mappings = [None; 8];
         let mut axis_inversions = [AxisInversion::default(); 2];
         let mut inversion_seen = [false; 4];
         let mut guitar_voicing = None;
         let mut x_output = None;
         let mut note_labels = None;
+        let mut labels = None;
         let mut centered = None;
         let mut color_saturation = None;
         let mut color_scheme = None;
@@ -191,6 +287,7 @@ pub fn load(path: &Path) -> Result<Option<Settings>, String> {
         let mut numpads = [None; 2];
         let mut numpad_routes = None;
         let mut numpad_appearance = None;
+        let mut numpad_deck = None;
         let mut solo_mode = None;
         let mut octaves = [None; 2];
         let mut transposes = [None; 2];
@@ -223,6 +320,9 @@ pub fn load(path: &Path) -> Result<Option<Settings>, String> {
                 }
                 "keyboard_note_labels" if note_labels.is_none() => {
                     note_labels = Some(value.trim().parse::<bool>().map_err(|_| "Invalid keyboard note labels")?);
+                }
+                "keyboard_labels" if labels.is_none() => {
+                    labels = Some(KeyLabels::from_key(value.trim()).ok_or("Invalid keyboard labels")?);
                 }
                 "keyboard_centered" if centered.is_none() => {
                     centered = Some(value.trim().parse::<bool>().map_err(|_| "Invalid keyboard alignment")?);
@@ -304,8 +404,14 @@ pub fn load(path: &Path) -> Result<Option<Settings>, String> {
                         .map_err(|error| format!("Invalid numpad routes: {error}"))?);
                 }
                 "numpad_appearance" if numpad_appearance.is_none() => {
-                    numpad_appearance = Some(serde_json::from_str::<[[PadAppearanceSetting; NUMPAD_KEYS]; 2]>(value.trim())
-                        .map_err(|error| format!("Invalid numpad appearance: {error}"))?);
+                    let rows = serde_json::from_str(value.trim())
+                        .map_err(|error| format!("Invalid numpad appearance: {error}"))?;
+                    numpad_appearance = Some(appearance_from_rows(rows)?);
+                }
+                "numpad_deck" if numpad_deck.is_none() => {
+                    let deck: DeckSetting = serde_json::from_str(value.trim())
+                        .map_err(|error| format!("Invalid keypad deck: {error}"))?;
+                    numpad_deck = Some(deck.try_into()?);
                 }
                 "solo_mode" if solo_mode.is_none() => {
                     solo_mode = Some(BowModeView::from_key(value.trim()).ok_or("Invalid solo mode")?);
@@ -352,7 +458,7 @@ pub fn load(path: &Path) -> Result<Option<Settings>, String> {
                             multitouch_distance: distance.parse()?,
                             multitouch_area: area.parse()?,
                         };
-                        mapping.validate_for_source(if slot < 3 { ControlSource::Pmp } else { ControlSource::Touchpad })?;
+                        mapping.validate_for_source(BowModeView::MAPPING_SLOTS[slot].1)?;
                         output_mappings[slot] = Some(mapping);
                         continue;
                     }
@@ -395,6 +501,9 @@ pub fn load(path: &Path) -> Result<Option<Settings>, String> {
             return Err("Multiplayer requires two distinct MIDI channels in 1..=16".into());
         }
         let numpads = numpads.map(|config| config.unwrap_or_default());
+        output_mappings[6] = output_mappings[6].or(output_mappings[1]);
+        output_mappings[7] = output_mappings[7].or(output_mappings[4]);
+        mappings[3] = mappings[3].or(mappings[1]);
         let output_mappings = output_mappings.map(|mapping| mapping.unwrap_or_default());
         let result = Settings {
             touchpad: settings, expression_hz: hz,
@@ -404,7 +513,7 @@ pub fn load(path: &Path) -> Result<Option<Settings>, String> {
             guitar_voicing: guitar_voicing.unwrap_or_default(),
             x_output: x_output.unwrap_or(true),
             keyboard_display: KeyboardDisplay {
-                note_labels: note_labels.unwrap_or_default(),
+                labels: labels.unwrap_or_else(|| KeyLabels::from_legacy(note_labels.unwrap_or_default())),
                 centered: centered.unwrap_or_default(),
                 color_saturation: color_saturation.unwrap_or(KeyboardDisplay::default().color_saturation),
                 color_scheme: color_scheme.unwrap_or_default(),
@@ -423,6 +532,7 @@ pub fn load(path: &Path) -> Result<Option<Settings>, String> {
             player_channels: channels,
             numpads,
             numpad_appearance: numpad_appearance.unwrap_or_default(),
+            numpad_deck,
             numpad_routes: numpad_routes.unwrap_or_default(),
             solo_mode: solo_mode.unwrap_or(BowModeView::Off),
             keyboard_octaves: octaves.map(|value| value.unwrap_or(0)),
@@ -444,8 +554,8 @@ pub(crate) fn validate(settings: &Settings) -> Result<(), String> {
     validate_rate(settings.expression_hz)?;
     validate_rules(settings.h_rule, settings.v_rule)?;
     validate_row_offsets(settings.row_offsets)?;
-    validate_numpad_routing(settings.numpads, settings.output_mappings, settings.multiplayer_enabled,
-        settings.player_channels, &settings.numpad_routes.clone().map(Into::into))?;
+    validate_deck_routing(&settings.deck(), settings.output_mappings, settings.multiplayer_enabled || cfg!(target_os = "linux"),
+        if settings.multiplayer_enabled { settings.player_channels } else { [1, 1] }, &settings.numpad_routes.clone().map(Into::into))?;
     for route in &settings.numpad_routes {
         if route.channel.is_some_and(|channel| !(1..=16).contains(&channel)) {
             return Err("Numpad MIDI channel must be between 1 and 16".into());
@@ -532,9 +642,10 @@ pub fn save(path: &Path, settings: Settings) -> Result<(), String> {
             })?;
             writeln!(file, "x_output={}", settings.x_output)?;
             writeln!(file, "keyboard_note_labels={}\nkeyboard_centered={}\nkeyboard_color_saturation={}\nkeyboard_profile={}\nkeyboard_legends={}",
-                settings.keyboard_display.note_labels, settings.keyboard_display.centered,
+                settings.keyboard_display.labels == KeyLabels::Notes, settings.keyboard_display.centered,
                 settings.keyboard_display.color_saturation, settings.keyboard_display.profile.key(),
                 settings.keyboard_display.legends.key())?;
+            writeln!(file, "keyboard_labels={}", settings.keyboard_display.labels.key())?;
             writeln!(file, "keyboard_color_scheme={}", settings.keyboard_display.color_scheme.key())?;
             writeln!(file, "scale_root={}\nscale_mode={}",
                 settings.scale_root.map_or_else(|| "off".into(), |root| (root as u8).to_string()),
@@ -550,6 +661,8 @@ pub fn save(path: &Path, settings: Settings) -> Result<(), String> {
                 settings.player_channels[0], settings.player_channels[1])?;
             writeln!(file, "numpad1={}\nnumpad2={}", settings.numpads[0], settings.numpads[1])?;
             writeln!(file, "numpad_appearance={}", serde_json::to_string(&settings.numpad_appearance)
+                .map_err(io::Error::other)?)?;
+            writeln!(file, "numpad_deck={}", serde_json::to_string(&DeckSetting::from(&settings.deck()))
                 .map_err(io::Error::other)?)?;
             writeln!(file, "numpad_routes={}", serde_json::to_string(&settings.numpad_routes)
                 .map_err(io::Error::other)?)?;
@@ -581,6 +694,55 @@ mod tests {
     use computharp_core::numpad::{NumpadBinding, PadSources, ValueSource};
 
     #[test]
+    fn deck_round_trip_keeps_order_selection_and_fixed_appearance() {
+        let mut deck = NumpadDeck::default();
+        let mut copy = deck.cards[0].clone();
+        copy.id = 42;
+        copy.name = "Alternate".into();
+        copy.config.keys[2] = NumpadBinding::Note { note: 70, velocity: 100, toggle: true };
+        deck.cards.insert(0, copy);
+        deck.selected[0] = 42;
+        deck.fixed_appearance[1][11].name = "Fixed".into();
+        let json = serde_json::to_string(&DeckSetting::from(&deck)).unwrap();
+        let loaded: NumpadDeck = serde_json::from_str::<DeckSetting>(&json).unwrap().try_into().unwrap();
+        assert_eq!(loaded, deck);
+        let mut invalid: serde_json::Value = serde_json::from_str(&json).unwrap();
+        invalid["selected"][0] = 999.into();
+        assert!(NumpadDeck::try_from(serde_json::from_value::<DeckSetting>(invalid).unwrap()).is_err());
+    }
+
+    #[test]
+    fn legacy_appearance_is_padded_and_invalid_lengths_rejected() {
+        let row = vec![PadAppearanceSetting::default(); 12];
+        let mut rows = vec![row.clone(), row];
+        rows[0][11].name = "Divide".into();
+        let loaded = appearance_from_rows(rows).unwrap();
+        assert_eq!(loaded[0][11].name, "Divide");
+        assert_eq!(loaded[0][12], PadAppearanceSetting::default());
+        let deck = NumpadDeck::from_legacy(Default::default(), loaded.map(|row| row.map(Into::into)));
+        assert_eq!(deck.fixed_appearance[0][11].name, "Divide");
+        let mut modern = vec![vec![PadAppearanceSetting::default(); NUMPAD_KEYS]; 2];
+        modern[1][16].name = "End".into();
+        assert_eq!(appearance_from_rows(modern).unwrap()[1][16].name, "End");
+        assert!(appearance_from_rows(vec![vec![PadAppearanceSetting::default(); 11]; 2]).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_migration_keeps_channels_and_shared_destination() {
+        let mut settings = Settings::default();
+        settings.numpad_routes[0] = NumpadRouteSetting { channel: Some(12), destination: Some("Dedicated virtual output".into()) };
+        settings.numpad_routes[1] = NumpadRouteSetting { channel: Some(3),
+            destination: Some(computharp_core::midi::NUMPAD_LINUX_OUTPUT.into()) };
+        settings.midi_outputs = Some(MidiOutputs { shared: Some("external synth".into()), players: Some(["a".into(), "b".into()]) });
+        assert!(settings.migrate_linux_outputs());
+        assert_eq!(settings.numpad_routes[0], NumpadRouteSetting { channel: Some(12), destination: None });
+        assert_eq!(settings.numpad_routes[1].destination.as_deref(), Some(computharp_core::midi::NUMPAD_LINUX_OUTPUT));
+        assert_eq!(settings.midi_outputs, Some(MidiOutputs { shared: Some("external synth".into()), players: None }));
+        assert!(!settings.migrate_linux_outputs());
+    }
+
+    #[test]
     fn settings_survive_reopening_and_invalid_files_are_reported() {
         let directory = std::env::temp_dir().join(format!("computharp-settings-{}", std::process::id()));
         std::fs::create_dir(&directory).unwrap();
@@ -602,7 +764,7 @@ mod tests {
                 pads
             },
             numpad_routes: [
-                NumpadRouteSetting { channel: Some(12), destination: Some("Dedicated virtual output".into()) },
+                NumpadRouteSetting { channel: Some(12), destination: Some(computharp_core::midi::NUMPAD_LINUX_OUTPUT.into()) },
                 NumpadRouteSetting { channel: Some(3), destination: Some("Synth = two".into()) },
             ],
             multiplayer_enabled: true,
@@ -611,7 +773,7 @@ mod tests {
             midi_input: MidiInputSetting::Port("PMP = port".into()),
             guitar_voicing: GuitarVoicing::FullPolyphony,
             keyboard_display: KeyboardDisplay {
-                note_labels: true,
+                labels: KeyLabels::Notes,
                 centered: true,
                 color_saturation: 35,
                 color_scheme: KeyColorScheme::Neutral,
@@ -628,6 +790,7 @@ mod tests {
                 PfpConfig { channel: 2, x_cc: 20, y_cc: 21 },
                 PfpConfig { channel: 3, x_cc: 30, y_cc: 31 },
                 PfpConfig { channel: 4, x_cc: 70, y_cc: 71 },
+                PfpConfig { channel: 5, x_cc: 72, y_cc: 73 },
             ],
             output_mappings: [
                 OutputMapping { expression: OutputDestination::PitchBend, modulation: OutputDestination::ChannelPressure, ..Default::default() },
@@ -635,6 +798,7 @@ mod tests {
                 OutputMapping::default(), OutputMapping::default(), OutputMapping::default(),
                 OutputMapping { multitouch_distance: OutputDestination::Cc(74),
                     multitouch_area: OutputDestination::ChannelPressure, ..Default::default() },
+                OutputMapping::default(), OutputMapping::default(),
             ],
             scale_root: Some(AbsNotes::D),
             scale_mode: ScaleCodes::Dorian,
@@ -666,7 +830,7 @@ mod tests {
         assert_eq!((loaded.multiplayer_enabled, loaded.player_modes, loaded.player_channels),
             (true, settings.player_modes, settings.player_channels));
         assert_eq!(loaded.pfp_mappings.map(|c| (c.channel, c.x_cc, c.y_cc)),
-            [(2, 20, 21), (3, 30, 31), (4, 70, 71)]);
+            [(2, 20, 21), (3, 30, 31), (4, 70, 71), (5, 72, 73)]);
         assert_eq!(loaded.scale_root, settings.scale_root);
         assert_eq!(loaded.scale_mode, settings.scale_mode);
         assert_eq!((loaded.h_rule, loaded.v_rule), (-2, -5));
@@ -683,13 +847,21 @@ mod tests {
         assert_eq!(loaded.expression_hz, 50);
         assert_eq!(loaded.guitar_voicing, GuitarVoicing::FullPolyphony);
         assert_eq!(loaded.output_mappings, settings.output_mappings);
+        let mut degrees = settings.clone();
+        degrees.keyboard_display.labels = KeyLabels::Degrees;
+        save(&path, degrees).unwrap();
+        assert_eq!(load(&path).unwrap().unwrap().keyboard_display.labels, KeyLabels::Degrees);
+        for (value, labels) in [("true", KeyLabels::Notes), ("false", KeyLabels::Physical)] {
+            std::fs::write(&path, format!("sensitivity=1.7\nsmoothing_ms=200\nkeyboard_note_labels={value}")).unwrap();
+            assert_eq!(load(&path).unwrap().unwrap().keyboard_display.labels, labels);
+        }
         std::fs::write(&path, "sensitivity=1.7\nsmoothing_ms=200").unwrap();
         let loaded = load(&path).unwrap().unwrap();
         assert_eq!(loaded.touchpad, updated);
         assert_eq!(loaded.expression_hz, DEFAULT_EXPRESSION_HZ);
         assert_eq!(loaded.guitar_voicing, GuitarVoicing::RowMonophony);
         assert_eq!(loaded.keyboard_display, KeyboardDisplay::default());
-        assert_eq!(loaded.output_mappings, [OutputMapping::default(); 6]);
+        assert_eq!(loaded.output_mappings, [OutputMapping::default(); 8]);
         assert_eq!(loaded.axis_inversions, [AxisInversion::default(); 2]);
         assert_eq!(loaded.scale_root, None);
         assert_eq!(loaded.scale_mode, ScaleCodes::Maj);
@@ -699,12 +871,14 @@ mod tests {
         assert_eq!(loaded.secondary_keyboard_device, None);
         assert_eq!(loaded.numpads, [NumpadConfig::default(); 2]);
         assert_eq!(loaded.pfp_mappings.map(|c| (c.channel, c.x_cc, c.y_cc)),
-            [(1, 40, 41); 3]);
+            [(1, 40, 41); 4]);
         std::fs::write(&path, "sensitivity=1.7\nsmoothing_ms=200\npfp_pad=3,30,31").unwrap();
         assert_eq!(load(&path).unwrap().unwrap().pfp_mappings.map(|c| (c.channel, c.x_cc, c.y_cc)),
-            [(1, 40, 41), (3, 30, 31), (1, 40, 41)]);
+            [(1, 40, 41), (3, 30, 31), (1, 40, 41), (3, 30, 31)]);
         std::fs::write(&path, "sensitivity=1.7\nsmoothing_ms=200\noutput_touchpad_pad=cc:74,pressure").unwrap();
-        let legacy = load(&path).unwrap().unwrap().output_mappings[4];
+        let mappings = load(&path).unwrap().unwrap().output_mappings;
+        let legacy = mappings[4];
+        assert_eq!(mappings[7], legacy);
         assert_eq!(legacy.expression, OutputDestination::Cc(74));
         assert_eq!(legacy.modulation, OutputDestination::ChannelPressure);
         assert_eq!((legacy.multitouch_distance, legacy.multitouch_area),
@@ -741,6 +915,8 @@ mod tests {
             "sensitivity=2\nsmoothing_ms=80\nborder_deadzone_percent=10\nborder_deadzone_percent=20",
             "sensitivity=2\nsmoothing_ms=80\nkeyboard_centered=maybe",
             "sensitivity=2\nsmoothing_ms=80\nkeyboard_note_labels=true\nkeyboard_note_labels=false",
+            "sensitivity=2\nsmoothing_ms=80\nkeyboard_labels=unknown",
+            "sensitivity=2\nsmoothing_ms=80\nkeyboard_labels=notes\nkeyboard_labels=degrees",
             "sensitivity=2\nsmoothing_ms=80\nkeyboard_color_saturation=101",
             "sensitivity=2\nsmoothing_ms=80\nkeyboard_profile=unknown",
             "sensitivity=2\nsmoothing_ms=80\nkeyboard_color_scheme=unknown",

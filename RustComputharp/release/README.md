@@ -68,7 +68,7 @@ slot moves it rather than assigning it twice. The startup panel reminds you:
 **Press INS / CANC to map keyboards**.
 
 Open the terminal with **Esc**, then press numpad **8 Keyboard**.
-Use **Key labels** to choose physical legends or effective note names, and
+Use **Key labels** to choose physical legends, effective note names or scale degrees, and
 **Alignment** for top-left or centered text. **Color intensity** adjusts
 colored keycaps from black at 0% to the original soft, partially desaturated palette at 100%
 (default 70%; arrows change 5%, numpad +/- 10%);
@@ -97,18 +97,42 @@ note name (for example `C` or `D#`), without the octave number. If both assigned
 keyboards have different note names, KB1 is the upper note and KB2 the lower; `-` means no playable
 note. Function-key legends remain unchanged.
 
-The terminal uses numpad **1-9** to select and immediately open/apply an entry, arrow keys to navigate or
-edit, numpad **+/-** for larger steps, **Enter** to confirm, numpad **0** or
-**Backspace** to go back, and **Esc** to return to play. **9 General reset**
+While **SEL** is held, that keyboard's note keys show the scale roots they
+select, and shortcut keys show their alternate actions (scale, MIDI output and
+panic). The other keyboard keeps its own labels; normal labels return on release.
+
+Scale degrees use the selected tonic and major-scale intervals: for example,
+in C, C is `1`, E-flat is `♭3`, F-sharp is `♯4` and B-flat is `♭7`.
+They follow each keyboard's effective pitch, including transpose and the
+octave pedal, regardless of the selected scale/mode. Without a tonic or a
+playable pitch, the label is `-`. This display choice is saved in configurations.
+
+The terminal uses numpad **1-9, 0** to select and immediately open/apply an entry:
+the tenth entry is shown as **0**, at the end of the list. **Up/Down** navigate,
+**Left/Right** edit values, numpad **+/-** changes values, **Enter** opens or
+confirms, and **Backspace** goes back. **Esc** returns to play without hiding
+the terminal: its contents turn grey, and the submenu, selected row and unapplied
+edits are retained. Press **Esc** again to focus the same menu. Inside a text
+prompt, **Esc** still cancels the prompt. **9 General reset**
 restores active settings after a confirmation; it keeps saved presets.
+Hold arrows or numpad **+/-** for rapid scrolling after a short delay. Left/Right
+repeat only on editable values, not menu actions. Notes, modifiers, numbered
+shortcuts and Enter do not repeat menu actions. Repetition stops on release,
+text entry, terminal exit or focus loss.
 Keyboard assignments and the current musical scale/root are restored on the
 next launch and are included in configuration presets.
+Keyboard input is ignored while the window is unfocused by default; focus loss
+stops notes and clears held keyboard state. While focused, **SEL + Esc** toggles
+background keyboard capture without changing terminal focus. The terminal
+reports whether it is on or off. It starts off on every launch and does not
+override touchpad focus restrictions. Keys held while capture is disabled must
+be released and pressed again.
 
-While playing, **Enter + note key** changes only
+While playing, **Right Ctrl (SEL) + note key** changes only
 the scale root, preserving the chosen scale type even when the same root is
-pressed again. Numpad **+** selects the next scale type and **-** the previous,
+pressed again. **SEL + numpad +** selects the next scale type and **SEL + numpad -** the previous,
 wrapping through the Music menu's scale list without changing the root.
-Numpad **\*** is MIDI panic/reset and leaves the scale unchanged. The menu's
+**SEL + numpad \*** is MIDI panic/reset and leaves the scale unchanged. The menu's
 Scale root can still be set to Off; **+/-** can choose its remembered type while
 it is off. Inside the terminal, numpad **+/-** keep their
 menu-editing function.
@@ -125,36 +149,57 @@ Play mode list when the terminal closes.
 ## Multiplayer and numpad MIDI
 
 Open **Keyboard > Multiplayer** to enable two independent players: KB1 uses
-the touchpad and KB2 uses PMP. Choose Keyboard, Bow, Pad or Guitar and a MIDI
+the touchpad and KB2 uses PMP. Choose Keyboard, Bow, Pad, Guitar or Pad Hold and a MIDI
 channel for each; channels must be different. Space, TOUCH, Drone and
-Enter + BOW affect their own player. Scale and H/V remain shared. With
+SEL + PMODE affect their own player. Scale and H/V remain shared. With
 multiplayer off, both keyboards and controllers retain their shared behavior.
 Each keyboard's status panel shows its MIDI output channel while multiplayer is on.
 
-On Linux, enabling multiplayer creates **Computharp KB1: KB1 output** and
-**Computharp KB2: KB2 output** as separate virtual ALSA MIDI sources. Connect
-each to its instrument using an ALSA MIDI patchbay; PipeWire must bridge ALSA
-MIDI if routing through PipeWire. The sources remain visible until the app
-closes, but only carry player messages while multiplayer is enabled. If no
-destination exists at startup, Linux creates a shared virtual MIDI output for
-single-player use.
+On Linux, one Computharp ALSA output client always exposes **KB1** and **KB2**
+as distinct virtual sources, including in single-player. Connect each to its
+instrument in an ALSA MIDI patchbay; PipeWire must bridge ALSA MIDI when used.
+The visual grouping depends on the patchbay and bridge. PMP's virtual input is
+separate. Selecting a direct destination sends both streams there in addition
+to patchbay subscriptions; routing the same synth both ways can duplicate MIDI.
+Optional independent keypad sources send only to their own subscriptions.
 
 On Windows, the MIDI backend cannot create virtual outputs. Create two distinct
 loopback destinations before enabling multiplayer. The first is the current
 output and the second is another available destination. Each keyboard's
-Page Up/Down cycles its own destination while all notes and controller contacts
+SEL + Page Up/Down cycles its own destination while all notes and controller contacts
 are released; selecting the other player's destination swaps the two. The MIDI
 panel shows both output names. The original shared output is restored when
 multiplayer is off.
 
+In **Keyboard > Keypad cards** (the last Keyboard row, reachable with arrows),
+select a card and activate, create, duplicate, rename, delete, reorder or transfer
+it. Each keyboard must retain at least one card. Active names are pinned in the
+MUSIC status panel between layout and H / V, separately for KB1/KB2; use
+**Rename card** to edit them. Page Up/Down cycles the originating keyboard's cards.
+The bottom-right context lists its card names and highlights the active card.
+Inside **Keypad cards**, it shows the complete ordered list with KB assignments,
+following the selected card while picking, reordering, renaming or transferring.
+Switching releases the old card's controls without stopping the fixed keys.
+
 In **Keyboard > Numpad MIDI**, select KB1 or KB2, then
-select a pad (0-9, . or /). Set its action to Disabled, Note or CC, adjust the note/CC
+select a pad. **Editor** switches between the active card (0-9 and .) and the
+fixed keys (/, *, -, +, Home, End). Set its action to Disabled, Note or CC, adjust the note/CC
 number and velocity or on/off values, and choose Momentary or Toggle. For CC
 pads, open **CC behavior** (row 7) to set the behavior and independently turn
 **Send on press** and **Send on release** on or off. For a loopstation that
 triggers on every CC message, choose **Momentary**, enable press, disable
 release, and use a Fixed on source. New CC bindings default to press on and
 release off. Older settings and presets retain their saved behavior.
+
+For bank and program shortcuts, choose **Bank** or **Program** under **Action**
+and set its selection to **Previous**, **Next**, or a specific number. Each key
+acts once on press, including fixed keys; holding it does not repeat. Values run
+from 0 to 127 and wrap. Bank sends CC0 (bank MSB) followed by the current
+Program Change; Program sends a two-byte Program Change. Both follow the
+keypad's output and channel. Computharp tracks each keypad/channel locally,
+starting at bank 0 and program 0; external changes are not detected. Selecting
+another keypad destination resets its tracked values. Mapping settings and
+presets save the actions, not the current bank/program.
 
 In Toggle mode, the options are **Send on activate** and **Send on deactivate**:
 successive presses change the state, while physical releases send nothing.
@@ -164,28 +209,41 @@ Note pads always send the note-off needed to prevent stuck notes.
 Note-on velocity is 1-127; CC values and note numbers are 0-127. The menu
 rejects conflicting CC mappings on the same channel and warns about channel
 mode CC120-127. When changing a CC number, arrows skip conflicting assignments.
-Unmapped pads do nothing; numpad +/- still
-change scale type and * is always global PANIC. The terminal retains its
+Unmapped pads do nothing. SEL + numpad +/- changes scale type and SEL + * is
+global PANIC; without SEL those keys use their fixed mappings. The terminal retains its
 normal navigation regardless of these assignments.
 
 Mappings, multiplayer modes and channels are autosaved
 and included in configuration presets. Safety resets release active numpad controls; held keys must be released
 before they can trigger again.
-Older ten-pad Scale/MIDI settings and presets are imported with their bindings
-intact and . and / disabled. Newly saved twelve-pad configurations require
-this version or later.
+Older ten- and twelve-pad settings and presets migrate their bindings, colors,
+names and CC behavior; / becomes fixed and newly added fixed keys are disabled.
+Full presets save card order, stable IDs, assignments, selections and fixed keys.
+Legacy mapping-only presets remain supported.
 
 In **Keyboard > Numpad routing & look** (Esc, numpad 8, then 9), select KB1 or KB2
-and choose its MIDI channel (1-16) and output independently. **Keyboard** on
+and choose its MIDI channel (1-16) and output. **Keyboard** on
 either row follows that keyboard's channel or output; this is the default for
 older settings and presets. In single-player its channel is 1. Routes are
 autosaved and included in complete configuration presets. Changing a route
 releases that numpad's active controls; release held keys before playing again.
 CC conflicts are rejected only when the output and channel are shared.
 
-On Linux, choose **Dedicated virtual output** to create
-**Computharp Keypad KB1: Keypad output** or **Computharp Keypad KB2: Keypad
-output** and connect it to a synth in the MIDI patchbay. On Windows, choose an
+In the same menu, choose **Editor > Fixed keys** and select a key to edit its
+name, palette or custom RGB color. These keys and their settings are independent
+of cards. To move a card key, choose **Active card keys**, select the source,
+open **Swap card keys**, choose the destination and confirm. The entire binding,
+its settings, name and color are swapped; Backspace cancels.
+
+On Linux, choose **Independent keypad output** to expose **KB1 keypad** or
+**KB2 keypad** as an additional source in the Computharp ALSA client. Each
+keypad can be selected independently; the default is **Follow KB1/KB2**.
+The independent source sends only to its own patchbay connections, not to the
+direct keyboard destination. Returning to **Follow** removes that source and
+its patchbay connections. Computharp saves the choice, not patchbay wiring;
+loading a configuration can recreate sources and require reconnecting them.
+Unsupported legacy keypad/player routes are removed with a warning; keypad
+channels are preserved. On Windows, choose an
 existing MIDI output (for example a loopback port); independent numpad outputs
 must not be used by either keyboard or the other numpad. To share the
 corresponding keyboard's output, choose **Keyboard** instead. Port selections
@@ -205,9 +263,10 @@ configured values. X/Y use the inverted and normalized touchpad axes for KB1
 and PMP axes for KB2, even in single-player. Changing a pad's action resets its
 sources to Fixed.
 
-In Bow, Pad and Guitar, touch the relevant surface before pressing an
-axis-driven pad. A press without the selected axis does nothing; release and
-press again after touching. Note velocity is sampled on press (minimum 1).
+In Bow, Pad, Guitar and Pad Hold, touch the relevant surface before pressing an
+axis-driven pad. In Pad Hold the last position remains available after lift.
+A press without the selected axis does nothing; release and press again after
+touching. Note velocity is sampled on press (minimum 1).
 When the CC on message is enabled, its value follows the axis while the pad is active, including in Toggle
 mode, and holds its last value when touch lifts. The off value is sampled on
 release or toggle-off; if its axis is unavailable, it sends 0. Live updates
@@ -230,8 +289,8 @@ matches a latched note, including octave, transpose and octave pedal. Other
 octaves of the same note name are not outlined. Both assigned keyboards are
 shown using their own effective pitches.
 
-In Keyboard mode, drone notes keep sounding. In touch-controlled modes, expression
-and contact gating still apply: lift silences the notes but remembers the drone;
+In Keyboard and Pad Hold modes, drone notes keep sounding. In Bow, Pad and Guitar,
+expression and contact gating still apply: lift silences the notes but remembers the drone;
 a fresh gesture plays it again. Mode changes, input/focus/capture resets and
 terminal entry clear a touch-mode drone. Drone notes are not saved across restarts.
 
@@ -253,7 +312,7 @@ H is the semitone step to the next key on the right; V is the step to the same
 column in the next row upwards (Z, A, Q, numbers, F keys). Both keyboards use
 `base pitch + row * V + column * H + row offset`, with their own transpose and octave.
 **H rule** supports -7 to 7 and **V rule** -12 to 12, excluding zero.
-Left/Right skip zero. A combination outside the named presets displays
+Right and numpad +/- skip zero. A combination outside the named presets displays
 **Customized**; a named preset is shown when its H/V match and all offsets are
 zero. H/V and offsets are saved across restarts and included in configuration
 presets.
@@ -280,12 +339,12 @@ The old fixed-pitch Accordion mapping has been replaced by these presets.
 
 The terminal's **MIDI out** menu (press **Esc**, then numpad **4**)
 maps outgoing messages independently of the **MIDI IN** channel/X-Y mapping.
-Bow, Pad and Guitar each save separate Touchpad and PMP output banks. Choose
+Bow, Pad, Guitar and Pad Hold each save separate Touchpad and PMP output banks. Choose
 **Controller mapping** in this menu to edit either bank; this does not select
 an exclusive input controller. Both remain available simultaneously. In the menu,
 **Left/Right** step the selected destination one entry at a time, numpad **+/-**
 jump by ten, edits not yet applied are marked `*`, and **Enter** (or the
-**Apply** row) validates and saves. **0** goes back; numpad keys do not change
+**Apply** row) validates and saves. **Backspace** goes back; numpad keys do not change
 scales while the terminal is open:
 
 - **Y** takes bow speed or pad/guitar Y.
@@ -322,7 +381,7 @@ entries do not automatically generate the additional messages those protocols
 need. CC120-127 are channel-mode commands, not continuous sound parameters;
 they can stop notes or reset/change the synthesizer's mode, so selecting one
 shows a warning. Use these special-purpose CCs only when the receiver expects them.
-Mapping JSON v1 now includes optional `multitouch_distance` and `multitouch_area`
+Older mapping JSON files may omit `multitouch_distance` and `multitouch_area`
 output fields. Older presets/settings retain their original routes and default
 both new bindings to Disabled.
 
@@ -331,7 +390,7 @@ both new bindings to Disabled.
 With **Controller mapping = Touchpad**, **MIDI out > 6 Multitouch distance** and
 **7 Multitouch area** use the same destination picker as X/Y:
 Disabled, Pitch bend, Channel pressure and CC0-CC127. Bindings are independent
-for Bow/Pad/Guitar, saved in settings and mapping presets, and initially Disabled.
+for Bow/Pad/Guitar/Pad Hold, saved in settings and mapping presets, and initially Disabled.
 Enabled sources must use distinct destinations.
 
 - **Exactly two fingers:** distance between normalized X/Y positions, scaled
@@ -341,9 +400,10 @@ Enabled sources must use distinct destinations.
   the contacts, excluding interior/duplicate points and avoiding crossing edges.
   Its area runs from 0 to 127 for the full normalized pad. Collinear contacts
   have area zero. The XY graph shows a white outline and light fill.
-- Switching contact counts, losing the contacts, changing mode or resetting
-  capture neutralizes inactive controls immediately: CC/pressure -> 0,
-  pitch bend -> center. A real value zero still means full bend down.
+- Switching contact counts or losing contacts neutralizes inactive controls,
+  except in Pad Hold, which retains their last values. Changing mode or resetting
+  capture neutralizes controls: CC/pressure -> 0, pitch bend -> center. A real
+  value zero still means full bend down.
 - Values use raw normalized contact coordinates, independently of Bow
   sensitivity, smoothing and deadzone. All mapped outputs share the Guard budget.
 - Extra fingers do not add notes or take over the primary musical contact.
@@ -370,16 +430,16 @@ synthesizer output to avoid MIDI feedback.
 2. On Linux, leave **Computharp:PMP input (virtual)** selected and connect PMP to
    it. To subscribe to an existing source instead, click **Refresh** next to
    **PMP input**, then select the receiver/loopback. Only one input is active.
-3. Select **Bow**, **Pad** or **Guitar** under **Play mode**. Hold **Enter**
-   and press the BOW key to cycle Keyboard, Bow, Pad and Guitar.
+3. Select **Bow**, **Pad**, **Guitar** or **Pad Hold** under **Play mode**. Hold
+   **SEL** and press PMODE to cycle the modes.
 4. In **MIDI in**, set the receiver's MIDI channel (1-16),
    X CC and Y CC (0-127), then select **Apply**. Alternatively, select **Learn X**
    or **Learn Y** and move that controller control: the next valid CC message
    sets its CC and the channel. X and Y must use distinct CCs.
 
-Each of Bow, Pad and Guitar has its own PMP input mapping, saved after **Apply** or a
+Each of Bow, Pad, Guitar and Pad Hold has its own PMP input mapping, saved after **Apply** or a
 successful Learn and restored on launch. Switching modes (including with
-Enter + BOW) loads that mode's mapping. **Reset** restores only the current mode
+SEL + PMODE) loads that mode's mapping. **Reset** restores only the current mode
 to channel 1, X CC40 and Y CC41, cancels Learn and unapplied edits, and saves
 the reset. These defaults are not a verified PMP preset. Applying, learning
 or resetting clears PMP touch and stops its sounding notes without reconnecting
@@ -441,7 +501,7 @@ mapping:
 
 Both sources now use the same surface-response processing and saved
 sensitivity, smoothing and border-deadzone settings. The controls are visible
-in Bow, Pad and Guitar. Output mappings remain per-mode and per-source.
+in Bow, Pad, Guitar and Pad Hold. Output mappings remain per-mode and per-source.
 PMP retains its incoming Y convention: higher Y CC values mean higher musical
 Y. Its physical direction depends on the phone profile; Computharp does not
 automatically detect the phone's axes. In **Surface**, choose the controller
@@ -455,6 +515,17 @@ are saved in settings and mapping presets. Lift and retouch after changing them.
 | Bow | Held keys while either controller is touched | Initial touch Y, latched until lifting | Smoothed two-axis dragging speed |
 | Pad | Held keys while either controller is touched | Current Y when each note starts | Current Y |
 | Guitar | One held note per row of each keyboard while touched | Current Y when each note starts | Current Y |
+| Pad Hold | Polyphonic held keys, independent of touch | Current Y, retained on lift | Current Y, retained on lift |
+
+Pad Hold plays notes whether or not a controller is touched, using the current or
+last retained Y for velocity (127 before the first touch). It retains the last
+mapped controller values, including X/Y and multitouch controls.
+Panic, mode changes
+and input/capture resets still reset controls. Older settings and presets
+initially copy Pad's mappings into Pad Hold. After lift, the output-level panel
+shows the retained values and marks the source as **HOLD**. The touchpad plot
+also keeps the last position as a half-transparent dot until the next touch
+or reset.
 
 Guitar uses the last-pressed held key in each row. Releasing it falls back to
 the last remaining held key; an empty row stops immediately, even while
@@ -478,8 +549,9 @@ pinned expression indicator.
 
 By default, pad/guitar X maps to modulation CC1, 0-127 after border rescaling; the synthesizer determines
 the actual vibrato sound. The **Enable pad/guitar X output** checkbox disables this source.
-Lifting or disabling the X source resets its mapped destination (CC1 to zero
-by default, pitch bend to neutral). Bow does not use this X source.
+Lifting resets its mapped destination (CC1 to zero by default, pitch bend to
+neutral), except in Pad Hold. Disabling the X source still resets it.
+Bow does not use this X source.
 ### TOUCH key and MIDI panic
 
 Backspace is labelled **TOUCH**. In Bow, Pad and Guitar, hold it to simulate
@@ -488,10 +560,10 @@ only if no other controller or keyboard TOUCH key remains held. Guitar keeps
 its per-row monophony. The virtual key sends only Note On/Off: no expression,
 modulation or other CC changes. If the synthesizer's volume/expression is at
 zero, velocity 127 alone will not make those notes audible. Keyboard mode
-remains direct; TOUCH does not affect it. Inside the terminal, Backspace still
+and Pad Hold modes remain direct; TOUCH does not affect them. Inside the terminal, Backspace still
 goes back or edits text.
 
-Numpad **\***, labelled **PANIC**, works while playing, navigating the terminal,
+**SEL + numpad \*** works while playing, navigating the terminal,
 or typing a preset name/path. It stops notes and Drone, sends sustain off
 (CC64), All Sound Off (CC120), All Notes Off (CC123), Reset All Controllers
 (CC121), full Volume/Expression and neutral modulation/pressure/bend.
@@ -510,38 +582,39 @@ the MIDI port remains connected cannot be detected automatically; **Disconnect**
 stops the current touch. Existing keyboard polling is approximately 10 ms.
 This MIDI path is independent of the legacy UDP phone receiver.
 
-## Linux touchpad in Bow, Pad and Guitar
+## Linux touchpad in touch-controlled modes
 
-Select **Bow**, **Pad** or **Guitar** under **Play mode** (also included in the Enter + BOW mode
+Select **Bow**, **Pad**, **Guitar** or **Pad Hold** under **Play mode** (also included in the SEL + PMODE mode
 cycle). No MIDI input or PMP receiver is needed. One readable Linux
 type-B multitouch touchpad is required; touchscreens and ordinary mice are not
 selected. Multiple touchpads currently produce an explicit error rather than
 silently choosing one. This mode is not implemented on Windows.
 
 - Assign keyboards with Insert/Delete. Hold note keys to select pitches.
-- All three modes default to CC11 Expression, like their PMP counterparts:
+- All four modes default to CC11 Expression, like their PMP counterparts:
 
   | Touchpad mode | Notes | Velocity | Expression (CC11 by default) |
   | --- | --- | --- | --- |
   | Bow | Held keys sound while touching | Initial Y, latched until lifting | Two-axis movement speed |
   | Pad | Held keys sound while touching | Current Y when each note starts | Current Y |
   | Guitar | One held note per physical keyboard row | Current Y when each note starts | Current Y |
+  | Pad Hold | Held keys sound independently of touch | Current Y, retained on lift | Current Y, retained on lift |
 
   By default, pad/guitar X maps linearly to CC1; **Enable pad/guitar X output** disables
   it for both touchpad and PMP. Guitar stops an empty row immediately.
   All modes share capture/pause, touch status and the output guard.
   The shared sensitivity/smoothing controls affect bow speed only, for both sources.
-- Touch the pad to start held notes; lift to stop them. Pressing/releasing keys
-  during bow/pad adds/removes notes, as in PMP bow/pad.
+- In Bow, Pad and Guitar, touch the pad to start held notes and lift to stop them.
+  Pad Hold notes play independently of touch.
 - Touchpad Y is inverted: top = 127, bottom = 0 for pad/guitar CC11 Expression.
-  Note velocity has a minimum of 1. This applies to all three touchpad modes;
+  Note velocity has a minimum of 1. This applies to all four touchpad modes;
   PMP's incoming Y direction is preserved.
 - The pinned surface-response panel has a **Border deadzone** slider from 0-25% per
   edge (default 0%, disabled). The border bands saturate coordinates at their
   endpoints: left/right give X=0/127, top/bottom give Y=127/0. Touches in the
   bands still play normally; they are not ignored. The inner area is rescaled
   linearly to the full range, so a 10% setting uses the central 80% of each axis.
-  This applies to both controllers in all three modes. Bow motion within a
+  This applies to both controllers in all four touch-controlled modes. Bow motion within a
   saturated band does not change that axis's value. Changing the slider
   re-seeds motion tracking without retriggering held notes.
 - In bow, initial Y sets note velocity (top = 127, bottom = 1), latched until lifting.
@@ -573,7 +646,7 @@ Read/write errors are shown in the pinned output bar and terminal; invalid setti
 are reported rather than silently accepted. Mode and capture state are not saved.
 
 The terminal's **MIDI out** menu also has a **Guard** row, available in every
-mode (Left/Right change it by 5, numpad +/- by 10; changes apply and save at once).
+mode (Right increases it by 5, numpad +/- changes it by 10; changes apply and save at once).
 It limits outgoing channel pressure, modulation CC1 and expression CC11 to a shared budget of
 10-100 messages/second (default 30). Lower values reduce MIDI traffic; actual
 updates may be slower because input/output polling is approximately 10 ms.
@@ -636,7 +709,7 @@ display and assignments, octave and transpose. Presets
 are plain JSON files in `computharp/mappings/` inside your configuration folder
 (`~/.config` on Linux, `%APPDATA%` on Windows), so you can copy or share them.
 
-- **Configuration/Preset** (Left/Right) picks a saved preset; **Load** applies it.
+- **Configuration/Preset** (Right or numpad +/-) picks a saved preset; **Load** applies it.
 - **Save as...** asks for a name (letters, digits, space, `-`, `_`; up to 40
   characters) and replaces a preset of the same name.
 - **Duplicate...** and **Rename...** ask for a new name and refuse existing ones.

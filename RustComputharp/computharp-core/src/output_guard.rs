@@ -19,7 +19,7 @@ pub struct OutputGuard {
     last_sent: Option<Duration>,
     sent: [Option<i16>; 10],
     pending: [Option<i16>; 10],
-    numpad_pending: [Option<(ControlSource, u8, u8, u8, Option<(usize, bool)>)>; 24],
+    numpad_pending: [Option<(ControlSource, u8, u8, u8, Option<(usize, bool)>)>; 2 * crate::numpad::NUMPAD_KEYS],
     values: [Option<i16>; 10],
     next: usize,
     mappings: [OutputMapping; 2],
@@ -33,7 +33,7 @@ impl OutputGuard {
     pub fn new(inner: Box<dyn MidiPort>) -> Self {
         Self {
             inner, clock: Instant::now(), hz: DEFAULT_EXPRESSION_HZ,
-            last_sent: None, sent: [None; 10], pending: [None; 10], numpad_pending: [None; 24],
+            last_sent: None, sent: [None; 10], pending: [None; 10], numpad_pending: [None; 2 * crate::numpad::NUMPAD_KEYS],
             values: [None; 10], next: 0,
             mappings: [OutputMapping::default(); 2], source: ControlSource::Touchpad,
             channels: [1, 1],
@@ -210,6 +210,10 @@ impl MidiPort for OutputGuard {
         self.inner.set_control_source(self.source);
         self.inner.send_numpad_message(player, dedicated, message);
     }
+    fn numpad_program_change(&mut self, player: usize, dedicated: bool, channel: u8, program: u8) {
+        self.inner.set_control_source(self.source);
+        self.inner.numpad_program_change(player, dedicated, channel, program);
+    }
     fn numpad_cc_live(&mut self, owner: u8, controller: u8, value: u8, channel: u8, dedicated: bool) {
         let player = usize::from(owner) / crate::numpad::NUMPAD_KEYS;
         self.numpad_pending[usize::from(owner)] =
@@ -272,6 +276,21 @@ impl MidiPort for OutputGuard {
             }
             self.touches[self.source.index()] = None;
         }
+    }
+    fn end_control_touch_hold(&mut self) {
+        let at = self.clock.elapsed();
+        let source = self.source.index();
+        for control in 1..=4 {
+            let kind = self.kind(control);
+            let destination = self.destination(kind);
+            let channel = self.stream_channel(kind);
+            if self.pending[kind].is_some() && self.owner(destination, channel) == Some(kind) {
+                self.send(kind, self.pending[kind].expect("pending value"), at);
+            }
+            self.pending[kind] = None;
+            self.values[kind] = None;
+        }
+        self.touches[source] = None;
     }
     fn set_output_mapping(&mut self, mapping: OutputMapping) -> Result<(), String> {
         mapping.validate()?;
@@ -358,7 +377,7 @@ impl MidiPort for OutputGuard {
     fn restore_output_selections(&mut self, selections: &MidiOutputSelections) -> Result<(), String> {
         self.inner.restore_output_selections(selections)?;
         self.pending = [None; 10];
-        self.numpad_pending = [None; 24];
+        self.numpad_pending = [None; 2 * crate::numpad::NUMPAD_KEYS];
         self.sent = [None; 10];
         self.values = [None; 10];
         self.touches = [None; 2];
@@ -368,7 +387,7 @@ impl MidiPort for OutputGuard {
     fn set_output_device(&mut self, index: usize) -> bool {
         if !self.inner.set_output_device(index) { return false; }
         self.pending = [None; 10];
-        self.numpad_pending = [None; 24];
+        self.numpad_pending = [None; 2 * crate::numpad::NUMPAD_KEYS];
         self.sent = [None; 10];
         self.values = [None; 10];
         self.touches = [None; 2];
@@ -555,6 +574,46 @@ mod tests {
     }
 
     #[test]
+    fn bank_and_program_keys_send_correct_messages_on_the_keypad_route() {
+        use crate::keyboard::KeyPressState::{Down, Up};
+        use crate::midi::NumpadRoute;
+        use crate::numpad::{MidiSelection, NumpadBinding};
+        let messages = Arc::new(Mutex::new(Vec::new()));
+        let port = RouteRecorder { source: ControlSource::Touchpad, channel: 1, separated: false,
+            reject_channel: None, messages: messages.clone() };
+        let mut instrument = crate::Instrument::new(Box::new(OutputGuard::new(Box::new(port))));
+        instrument.set_primary_device("first".into());
+        let mut deck = instrument.numpad_deck().clone();
+        deck.cards[0].config.keys[1] = NumpadBinding::Program { selection: MidiSelection::Set(127) };
+        deck.cards[0].config.keys[2] = NumpadBinding::Program { selection: MidiSelection::Next };
+        deck.cards[0].config.keys[3] = NumpadBinding::Bank { selection: MidiSelection::Previous };
+        deck.cards[0].config.keys[4] = NumpadBinding::Bank { selection: MidiSelection::Next };
+        deck.cards[0].config.keys[5] = NumpadBinding::Cc { controller: 0, on: 4, off: 0, toggle: false };
+        deck.fixed[0].keys[11] = NumpadBinding::Program { selection: MidiSelection::Previous };
+        instrument.set_numpad_deck(deck).unwrap();
+        instrument.set_numpad_route(0, NumpadRoute { channel: Some(5), destination: Some("dedicated".into()) }).unwrap();
+        messages.lock().unwrap().clear();
+        for code in [0x61, 0x62, 0x63, 0x64, 0x65, 0x64, 0x6F] {
+            instrument.process_key_event("first", code, Down);
+            instrument.process_key_event("first", code, Down);
+            instrument.process_key_event("first", code, Up);
+        }
+        let actual: Vec<_> = messages.lock().unwrap().iter().map(|(_, message)| message.clone()).collect();
+        assert_eq!(actual, [
+            vec![0xC4, 127], vec![0xC4, 0],
+            vec![0xB4, 0, 127], vec![0xC4, 0],
+            vec![0xB4, 0, 0], vec![0xC4, 0],
+            vec![0xB4, 0, 4], vec![0xB4, 0, 5], vec![0xC4, 0],
+            vec![0xC4, 127],
+        ]);
+        instrument.set_numpad_route(0, NumpadRoute { channel: Some(5), destination: None }).unwrap();
+        messages.lock().unwrap().clear();
+        instrument.process_key_event("first", 0x62, Down);
+        instrument.process_key_event("first", 0x62, Up);
+        assert_eq!(*messages.lock().unwrap(), [(None, vec![0xC4, 1])]);
+    }
+
+    #[test]
     fn shared_keypad_note_remains_sounding_until_last_owner_releases() {
         use crate::keyboard::KeyPressState::{Down, Up};
         use crate::numpad::{NumpadBinding, NumpadConfig};
@@ -584,13 +643,13 @@ mod tests {
             let start = guard.clock.elapsed();
             guard.last_sent = Some(start);
             guard.set_control_source(ControlSource::Pmp);
-            guard.numpad_cc_live(12, 30, 50, 9, true);
-            guard.numpad_cc_live(12, 30, 70, 9, true);
+            guard.numpad_cc_live(crate::numpad::NUMPAD_KEYS as u8, 30, 50, 9, true);
+            guard.numpad_cc_live(crate::numpad::NUMPAD_KEYS as u8, 30, 70, 9, true);
             guard.set_control_source(ControlSource::Touchpad);
             guard.flush_at(start + Duration::from_millis(40));
             assert_eq!(*messages.lock().unwrap(), [(Some(ControlSource::Pmp), vec![0xB8, 30, 70])]);
-            guard.numpad_cc_live(12, 30, 90, 9, true);
-            guard.cancel_numpad_cc_live(12);
+            guard.numpad_cc_live(crate::numpad::NUMPAD_KEYS as u8, 30, 90, 9, true);
+            guard.cancel_numpad_cc_live(crate::numpad::NUMPAD_KEYS as u8);
             guard.flush_at(start + Duration::from_secs(2));
             assert_eq!(messages.lock().unwrap().len(), 1);
     }
@@ -606,6 +665,14 @@ mod tests {
                 self.messages.lock().unwrap().push((Some(source), message.to_vec()));
             } else {
                 self.record(message.to_vec());
+            }
+        }
+        fn numpad_program_change(&mut self, player: usize, dedicated: bool, channel: u8, program: u8) {
+            if dedicated {
+                let source = if player == 0 { ControlSource::Touchpad } else { ControlSource::Pmp };
+                self.messages.lock().unwrap().push((Some(source), vec![0xC0 | (channel - 1), program]));
+            } else {
+                self.record(vec![0xC0 | (channel - 1), program]);
             }
         }
         fn set_control_source(&mut self, source: ControlSource) { self.source = source; }
@@ -639,6 +706,32 @@ mod tests {
                 else if self.separated { "player1" } else { "shared" }.into())
         }
         fn set_output_device(&mut self, _: usize) -> bool { true }
+    }
+
+    #[test]
+    fn multiplayer_play_mode_cycles_while_selector_remains_held() {
+        use crate::keyboard::KeyPressState::{Down, Up};
+        use crate::view_model::BowModeView;
+        let port = RouteRecorder { source: ControlSource::Touchpad, channel: 1, separated: false,
+            reject_channel: None, messages: Arc::new(Mutex::new(Vec::new())) };
+        let mut instrument = crate::Instrument::new(Box::new(OutputGuard::new(Box::new(port))));
+        instrument.set_primary_device("first".into());
+        instrument.set_secondary_device("second".into());
+        instrument.set_multiplayer_enabled(true).unwrap();
+        for (device, player) in [("first", 0), ("second", 1)] {
+            instrument.process_key_event(device, 0xA3, Down);
+            for mode in [BowModeView::Bow, BowModeView::Pad, BowModeView::Guitar, BowModeView::PadHold, BowModeView::Off] {
+                instrument.process_key_event(device, 0xDC, Down);
+                instrument.process_key_event(device, 0xDC, Down);
+                assert_eq!(instrument.player_mode(player), Some(mode));
+                assert_eq!(instrument.player_mode(1 - player), Some(BowModeView::Off));
+                instrument.process_key_event(device, 0xDC, Up);
+            }
+            instrument.process_key_event(device, 0xA3, Up);
+            instrument.process_key_event(device, 0xDC, Down);
+            instrument.process_key_event(device, 0xDC, Up);
+            assert_eq!(instrument.player_mode(player), Some(BowModeView::Off));
+        }
     }
 
     #[test]
@@ -729,6 +822,144 @@ mod tests {
     }
 
     #[test]
+    fn pad_and_pad_hold_send_the_same_pitch_to_each_players_own_route() {
+        use crate::input::TouchpadFrame;
+        use crate::keyboard::KeyPressState::{Down, Up};
+        use crate::view_model::BowModeView;
+
+        for player in 0..2 {
+            for mode in [BowModeView::Pad, BowModeView::PadHold] {
+                let messages = Arc::new(Mutex::new(Vec::new()));
+                let port = RouteRecorder { source: ControlSource::Touchpad, channel: 1, separated: false,
+                    reject_channel: None, messages: messages.clone() };
+                let mut instrument = crate::Instrument::new(Box::new(OutputGuard::new(Box::new(port))));
+                instrument.set_primary_device("first".into());
+                instrument.set_secondary_device("second".into());
+                instrument.set_multiplayer_enabled(true).unwrap();
+                instrument.set_player_mode(player, mode).unwrap();
+                let (device, source) = if player == 0 { ("first", ControlSource::Touchpad) }
+                    else { ("second", ControlSource::Pmp) };
+                let status = 0x90 | player as u8;
+                messages.lock().unwrap().clear();
+                if player == 0 {
+                    instrument.process_touchpad(TouchpadFrame {
+                        position: Some((0.5, 0.5)), contacts: vec![(0.5, 0.5)],
+                        at: Duration::from_secs(1),
+                    }).unwrap();
+                } else {
+                    instrument.process_pfp_midi(&[0x90, 36, 100], Duration::from_secs(1));
+                    instrument.process_pfp_midi(&[0xB0, 40, 64], Duration::from_millis(1001));
+                    instrument.process_pfp_midi(&[0xB0, 41, 64], Duration::from_millis(1002));
+                }
+                instrument.process_key_event(device, 0x5A, Down);
+                instrument.process_key_event(device, 0x5A, Up);
+                let notes: Vec<_> = messages.lock().unwrap().iter().filter(|(_, message)| {
+                    message.len() == 3 && message[0] & 0xF0 == 0x90
+                }).cloned().collect();
+                assert_eq!(notes, [
+                    (Some(source), vec![status, 60, 64]),
+                    (Some(source), vec![status, 60, 0]),
+                ], "player {player}, {mode}");
+            }
+        }
+    }
+
+    #[test]
+    fn pad_hold_keypad_axis_bindings_use_retained_surface_values() {
+        use crate::input::TouchpadFrame;
+        use crate::keyboard::KeyPressState::{Down, Up};
+        use crate::numpad::{NumpadBinding, NumpadConfig, ValueSource};
+        use crate::view_model::BowModeView;
+
+        for player in 0..2 {
+            let messages = Arc::new(Mutex::new(Vec::new()));
+            let port = RouteRecorder { source: ControlSource::Touchpad, channel: 1, separated: false,
+                reject_channel: None, messages: messages.clone() };
+            let mut instrument = crate::Instrument::new(Box::new(OutputGuard::new(Box::new(port))));
+            instrument.set_primary_device("first".into());
+            instrument.set_secondary_device("second".into());
+            instrument.set_multiplayer_enabled(true).unwrap();
+            instrument.set_player_mode(player, BowModeView::PadHold).unwrap();
+            let mut configs = [NumpadConfig::default(); 2];
+            configs[player].keys[1] = NumpadBinding::Note { note: 70, velocity: 127, toggle: false };
+            configs[player].sources[1].on = ValueSource::Y;
+            configs[player].keys[2] = NumpadBinding::Cc { controller: 30, on: 127, off: 0, toggle: false };
+            configs[player].sources[2].on = ValueSource::X;
+            instrument.set_numpad_configs(configs).unwrap();
+            let (device, source) = if player == 0 { ("first", ControlSource::Touchpad) }
+                else { ("second", ControlSource::Pmp) };
+            messages.lock().unwrap().clear();
+            instrument.process_key_event(device, 0x61, Down);
+            instrument.process_key_event(device, 0x61, Up);
+            assert!(messages.lock().unwrap().is_empty());
+            if player == 0 {
+                instrument.process_touchpad(TouchpadFrame {
+                    position: Some((0.25, 0.75)), contacts: vec![(0.25, 0.75)],
+                    at: Duration::from_secs(1),
+                }).unwrap();
+                instrument.process_touchpad(TouchpadFrame {
+                    position: None, contacts: vec![], at: Duration::from_millis(1010),
+                }).unwrap();
+            } else {
+                instrument.process_pfp_midi(&[0x90, 36, 100], Duration::from_secs(1));
+                instrument.process_pfp_midi(&[0xB0, 40, 32], Duration::from_millis(1001));
+                instrument.process_pfp_midi(&[0xB0, 41, 32], Duration::from_millis(1002));
+                instrument.process_pfp_midi(&[0x80, 36, 0], Duration::from_millis(1010));
+            }
+            messages.lock().unwrap().clear();
+            instrument.process_key_event(device, 0x61, Down);
+            instrument.process_key_event(device, 0x61, Up);
+            instrument.process_key_event(device, 0x62, Down);
+            let wire = messages.lock().unwrap().clone();
+            assert!(wire.contains(&(Some(source), vec![0x90 | player as u8, 70, 32])), "{wire:?}");
+            assert!(wire.contains(&(Some(source), vec![0xB0 | player as u8, 30, 32])), "{wire:?}");
+        }
+    }
+
+    #[test]
+    fn multiplayer_pad_hold_keeps_each_players_controls_on_lift_and_resets_on_panic() {
+        use crate::input::TouchpadFrame;
+        use crate::keyboard::KeyPressState::Down;
+        use crate::view_model::BowModeView;
+        let messages = Arc::new(Mutex::new(Vec::new()));
+        let port = RouteRecorder { source: ControlSource::Touchpad, channel: 1, separated: false,
+            reject_channel: None, messages: messages.clone() };
+        let mut instrument = crate::Instrument::new(Box::new(OutputGuard::new(Box::new(port))));
+        instrument.set_primary_device("first".into());
+        instrument.set_secondary_device("second".into());
+        instrument.set_multiplayer_enabled(true).unwrap();
+        instrument.set_player_mode(0, BowModeView::PadHold).unwrap();
+        instrument.set_player_mode(1, BowModeView::PadHold).unwrap();
+        instrument.process_key_event("first", 0x5A, Down);
+        instrument.process_key_event("second", 0x5A, Down);
+        instrument.process_touchpad(TouchpadFrame {
+            position: Some((0.5, 0.5)), contacts: vec![(0.5, 0.5)], at: Duration::from_secs(1),
+        }).unwrap();
+        instrument.process_pfp_midi(&[0x90, 36, 100], Duration::from_secs(1));
+        instrument.process_pfp_midi(&[0xB0, 40, 50], Duration::from_millis(1001));
+        instrument.process_pfp_midi(&[0xB0, 41, 90], Duration::from_millis(1002));
+        messages.lock().unwrap().clear();
+        instrument.process_touchpad(TouchpadFrame {
+            position: None, contacts: vec![], at: Duration::from_millis(1010),
+        }).unwrap();
+        instrument.process_pfp_midi(&[0x80, 36, 0], Duration::from_millis(1011));
+        let wire = messages.lock().unwrap().clone();
+        for (source, channel) in [(ControlSource::Touchpad, 0), (ControlSource::Pmp, 1)] {
+            assert!(!wire.contains(&(Some(source), vec![0x90 | channel, 60, 0])));
+            assert!(!wire.iter().any(|(route, message)| *route == Some(source)
+                && message.len() == 3 && message[0] == 0xB0 | channel
+                && [1, 11].contains(&message[1]) && message[2] == 0));
+        }
+        messages.lock().unwrap().clear();
+        instrument.midi_panic();
+        let wire = messages.lock().unwrap();
+        for (source, channel) in [(ControlSource::Touchpad, 0), (ControlSource::Pmp, 1)] {
+            assert!(wire.iter().any(|(route, message)| *route == Some(source)
+                && message == &[0xB0 | channel, 1, 0]));
+        }
+    }
+
+    #[test]
     fn failed_multiplayer_transition_restores_shared_output() {
         use crate::keyboard::KeyPressState::Down;
         use crate::Instrument;
@@ -759,11 +990,13 @@ mod tests {
         instrument.set_player_mode(1, BowModeView::Pad).unwrap();
         for keyboard in ["first", "second"] {
             messages.lock().unwrap().clear();
+            instrument.process_key_event(keyboard, 0xA3, Down);
             instrument.process_key_event(keyboard, 0x21, Down);
             let wire = messages.lock().unwrap().clone();
             assert!(wire.contains(&(Some(ControlSource::Touchpad), vec![0xB0, 11, 127])));
             assert!(wire.contains(&(Some(ControlSource::Pmp), vec![0xB1, 11, 0])));
             instrument.process_key_event(keyboard, 0x21, Up);
+            instrument.process_key_event(keyboard, 0xA3, Up);
         }
     }
 
@@ -803,6 +1036,187 @@ mod tests {
         fn refresh_interfaces(&mut self) -> Result<(), String> { Ok(()) }
         fn get_current_device_name(&self) -> Option<String> { None }
         fn set_output_device(&mut self, _: usize) -> bool { true }
+    }
+
+    #[test]
+    fn hold_release_flushes_pending_mapped_values_without_neutralizing_them() {
+        let messages = Arc::new(Mutex::new(Vec::new()));
+        let port = ChannelRecorder { channel: 1, messages: messages.clone() };
+        let mut guard = OutputGuard::new(Box::new(port));
+        guard.set_output_mapping(OutputMapping {
+            expression: OutputDestination::PitchBend,
+            modulation: OutputDestination::Cc(30),
+            multitouch_distance: OutputDestination::ChannelPressure,
+            multitouch_area: OutputDestination::Cc(31),
+        }).unwrap();
+        messages.lock().unwrap().clear();
+        guard.set_control_touch(Some(Duration::ZERO));
+        guard.last_sent = Some(guard.clock.elapsed());
+        guard.set_modulation(80);
+        guard.set_expression(100);
+        guard.set_multitouch_distance(70);
+        guard.set_multitouch_area(60);
+        assert!(messages.lock().unwrap().is_empty());
+        guard.end_control_touch_hold();
+        let held = messages.lock().unwrap().clone();
+        assert_eq!(held.len(), 4);
+        assert!(held.contains(&vec![0xB0, 30, 80]));
+        assert!(held.contains(&vec![0xB0, 31, 60]));
+        assert!(held.contains(&vec![0xD0, 70]));
+        assert!(held.iter().any(|message| message[0] == 0xE0 && message != &[0xE0, 0, 64]));
+        messages.lock().unwrap().clear();
+        guard.set_control_touch(Some(Duration::from_secs(1)));
+        assert!(messages.lock().unwrap().is_empty());
+        guard.set_control_touch(None);
+        assert!(messages.lock().unwrap().contains(&vec![0xE0, 0, 64]));
+    }
+
+    #[test]
+    fn hold_release_does_not_send_a_pending_value_from_a_non_owner() {
+        let messages = Arc::new(Mutex::new(Vec::new()));
+        let port = ChannelRecorder { channel: 1, messages: messages.clone() };
+        let mut guard = OutputGuard::new(Box::new(port));
+        guard.last_sent = Some(guard.clock.elapsed());
+        guard.set_control_touch(Some(Duration::ZERO));
+        guard.set_modulation(40);
+        guard.set_control_source(ControlSource::Pmp);
+        guard.set_control_touch(Some(Duration::from_millis(1)));
+        guard.set_modulation(100);
+        guard.set_control_source(ControlSource::Touchpad);
+        guard.end_control_touch_hold();
+        assert!(messages.lock().unwrap().is_empty());
+        guard.set_control_source(ControlSource::Pmp);
+        guard.end_control_touch_hold();
+        assert_eq!(*messages.lock().unwrap(), [vec![0xB0, 1, 100]]);
+    }
+
+    #[test]
+    fn pad_hold_displays_the_values_actually_sent_after_touchpad_and_pmp_lift() {
+        use crate::input::TouchpadFrame;
+        use crate::keyboard::KeyPressState::Down;
+        use crate::view_model::BowModeView;
+
+        for source in ControlSource::ALL {
+            let messages = Arc::new(Mutex::new(Vec::new()));
+            let port = ChannelRecorder { channel: 1, messages: messages.clone() };
+            let mut instrument = crate::Instrument::new(Box::new(OutputGuard::new(Box::new(port))));
+            instrument.set_primary_device("first".into());
+            instrument.set_bow_mode(BowModeView::PadHold);
+            instrument.process_key_event("first", 0x5A, Down);
+            messages.lock().unwrap().clear();
+            let (x, y) = if source == ControlSource::Touchpad {
+                instrument.process_touchpad(TouchpadFrame {
+                    position: Some((0.25, 0.25)), contacts: vec![(0.25, 0.25)],
+                    at: Duration::from_secs(1),
+                }).unwrap();
+                instrument.process_touchpad(TouchpadFrame {
+                    position: None, contacts: vec![], at: Duration::from_millis(1010),
+                }).unwrap();
+                instrument.process_touchpad(TouchpadFrame {
+                    position: None, contacts: vec![], at: Duration::from_millis(1020),
+                }).unwrap();
+                (32, 95)
+            } else {
+                instrument.process_pfp_midi(&[0x90, 36, 100], Duration::from_secs(1));
+                instrument.process_pfp_midi(&[0xB0, 40, 37], Duration::from_millis(1001));
+                instrument.process_pfp_midi(&[0xB0, 41, 90], Duration::from_millis(1002));
+                instrument.process_pfp_midi(&[0x80, 36, 0], Duration::from_millis(1010));
+                instrument.process_pfp_midi(&[0xB0, 41, 0], Duration::from_millis(1011));
+                (37, 90)
+            };
+            let view = instrument.view_model();
+            assert_eq!((view.output_source, view.modulation, view.pressure), (source, x, y));
+            assert!(view.output_held);
+            let wire = messages.lock().unwrap().clone();
+            assert!(!wire.contains(&vec![0x90, 60, 0]), "{source:?}: {wire:?}");
+            for (cc, value) in [(1, x), (11, y)] {
+                assert_eq!(wire.iter().rev().find(|msg| msg.len() == 3 && msg[0] == 0xB0 && msg[1] == cc),
+                    Some(&vec![0xB0, cc, value]), "{source:?}: {wire:?}");
+            }
+            instrument.midi_panic();
+            let view = instrument.view_model();
+            assert_eq!((view.modulation, view.pressure), (0, 0));
+            assert!(!view.output_held);
+        }
+    }
+
+    #[test]
+    fn pad_hold_starts_with_full_expression_and_plays_before_touch() {
+        use crate::keyboard::KeyPressState::{Down, Up};
+        use crate::view_model::BowModeView;
+        let messages = Arc::new(Mutex::new(Vec::new()));
+        let port = ChannelRecorder { channel: 1, messages: messages.clone() };
+        let mut instrument = crate::Instrument::new(Box::new(OutputGuard::new(Box::new(port))));
+        instrument.set_primary_device("first".into());
+        messages.lock().unwrap().clear();
+        instrument.set_bow_mode(BowModeView::PadHold);
+        assert_eq!(messages.lock().unwrap().iter().rev()
+            .find(|message| message.len() == 3 && message[0] == 0xB0 && message[1] == 11),
+            Some(&vec![0xB0, 11, 127]));
+        assert_eq!(instrument.view_model().pressure, 127);
+        messages.lock().unwrap().clear();
+        instrument.process_key_event("first", 0x5A, Down);
+        instrument.process_key_event("first", 0x5A, Up);
+        assert_eq!(*messages.lock().unwrap(), [vec![0x90, 60, 127], vec![0x90, 60, 0]]);
+    }
+
+    #[test]
+    fn unfocused_terminal_keeps_its_menu_but_routes_keys_to_the_instrument() {
+        use crate::console::ConsoleKey;
+        use crate::keyboard::KeyPressState::{Down, Up};
+        use crate::numpad::{NumpadBinding, NumpadConfig};
+        use crate::view_model::BowModeView;
+
+        let messages = Arc::new(Mutex::new(Vec::new()));
+        let port = ChannelRecorder { channel: 1, messages: messages.clone() };
+        let mut instrument = crate::Instrument::new(Box::new(OutputGuard::new(Box::new(port))));
+        instrument.set_primary_device("first".into());
+        let mut configs = [NumpadConfig::default(); 2];
+        configs[0].keys[1] = NumpadBinding::Note { note: 70, velocity: 100, toggle: false };
+        instrument.set_numpad_configs(configs).unwrap();
+        instrument.set_console_active(true);
+        instrument.console_input(ConsoleKey::Digit(6));
+        instrument.console_input(ConsoleKey::Down);
+        let menu = instrument.console_view();
+        instrument.toggle_console();
+        messages.lock().unwrap().clear();
+        for key in [0x5A, 0x61] {
+            instrument.process_key_event("first", key, Down);
+            instrument.process_key_event("first", key, Up);
+        }
+        assert_eq!(*messages.lock().unwrap(), [
+            vec![0x90, 60, 127], vec![0x90, 60, 0],
+            vec![0x90, 70, 100], vec![0x90, 70, 0],
+        ]);
+        instrument.process_key_event("first", 0xA3, Down);
+        instrument.process_key_event("first", 0xDC, Down);
+        instrument.process_key_event("first", 0xDC, Up);
+        instrument.process_key_event("first", 0xA3, Up);
+        assert_eq!(instrument.bow_mode, BowModeView::Bow);
+        instrument.toggle_console();
+        assert_eq!(instrument.console_view().breadcrumb, menu.breadcrumb);
+        assert_eq!(instrument.console_view().cursor, menu.cursor);
+    }
+
+    #[test]
+    fn swapping_a_held_card_note_stops_it_and_requires_a_fresh_press() {
+        use crate::keyboard::KeyPressState::{Down, Up};
+        use crate::numpad::NumpadBinding;
+        let messages = Arc::new(Mutex::new(Vec::new()));
+        let port = ChannelRecorder { channel: 1, messages: messages.clone() };
+        let mut instrument = crate::Instrument::new(Box::new(OutputGuard::new(Box::new(port))));
+        instrument.set_primary_device("first".into());
+        let mut deck = instrument.numpad_deck().clone();
+        deck.cards[0].config.keys[1] = NumpadBinding::Note { note: 60, velocity: 100, toggle: false };
+        instrument.set_numpad_deck(deck).unwrap();
+        messages.lock().unwrap().clear();
+        instrument.process_key_event("first", 0x61, Down);
+        instrument.swap_numpad_card_keys(0, 1, 2).unwrap();
+        instrument.process_key_event("first", 0x61, Up);
+        assert_eq!(*messages.lock().unwrap(), [vec![0x90, 60, 100], vec![0x90, 60, 0]]);
+        instrument.process_key_event("first", 0x62, Down);
+        instrument.process_key_event("first", 0x62, Up);
+        assert_eq!(&messages.lock().unwrap()[2..], [vec![0x90, 60, 100], vec![0x90, 60, 0]]);
     }
 
     #[test]
@@ -1308,15 +1722,15 @@ mod tests {
         let cc = NumpadBinding::Cc { controller: 30, on: 127, off: 0, toggle: false };
         configs[0].keys[0] = cc;
         configs[1].keys[0] = cc;
-        assert!(validate_numpad_configurations(configs, [OutputMapping::default(); 6], false).is_err());
-        assert!(validate_numpad_configurations(configs, [OutputMapping::default(); 6], true).is_ok());
+        assert!(validate_numpad_configurations(configs, [OutputMapping::default(); 8], false).is_err());
+        assert!(validate_numpad_configurations(configs, [OutputMapping::default(); 8], true).is_ok());
         configs[0].keys[1] = cc;
-        assert!(validate_numpad_configurations(configs, [OutputMapping::default(); 6], true).is_err());
+        assert!(validate_numpad_configurations(configs, [OutputMapping::default(); 8], true).is_err());
         configs[0].keys[1] = NumpadBinding::Disabled;
         configs[0].keys[11] = cc;
-        assert!(validate_numpad_configurations(configs, [OutputMapping::default(); 6], true).is_err());
+        assert!(validate_numpad_configurations(configs, [OutputMapping::default(); 8], true).is_err());
         configs[0].keys[11] = NumpadBinding::Disabled;
-        let mut mappings = [OutputMapping::default(); 6];
+        let mut mappings = [OutputMapping::default(); 8];
         mappings[3].expression = OutputDestination::Cc(30);
         assert!(validate_numpad_configurations(configs, mappings, true).is_err());
     }
@@ -1331,12 +1745,12 @@ mod tests {
         instrument.set_primary_device("first".into());
         instrument.set_secondary_device("second".into());
         instrument.set_multiplayer_enabled(true).unwrap();
-        instrument.process_key_event("first", 0x0D, Down);
+        instrument.process_key_event("first", 0xA3, Down);
         instrument.process_key_event("second", 0x5A, Down);
         assert!(messages.lock().unwrap().contains(&vec![0x91, 60, 127]));
         instrument.toggle_console();
         messages.lock().unwrap().clear();
-        instrument.process_key_event("first", 0x0D, Up);
+        instrument.process_key_event("first", 0xA3, Up);
         instrument.process_key_event("first", 0x5A, Down);
         assert!(!messages.lock().unwrap().iter().any(|message| message[0] == 0x90 && message[2] != 0));
         instrument.toggle_console();
@@ -1406,6 +1820,7 @@ mod tests {
                 assert!(instrument.console_editing());
             }
             out.1.lock().unwrap().clear();
+            instrument.process_key_event("keyboard", 0xA3, KeyPressState::Down);
             instrument.process_key_event("keyboard", 0x6A, KeyPressState::Down);
             let wire = out.1.lock().unwrap().clone();
             for cc in [64, 120, 121, 123] { assert!(wire.contains(&vec![0xB0, cc, 0]), "CC{cc} not reset"); }
@@ -1416,7 +1831,147 @@ mod tests {
             assert_eq!(instrument.scale_selection(), (Some(AbsNotes::D), ScaleCodes::Dorian));
             assert_eq!(instrument.console_editing(), editing);
             instrument.process_key_event("keyboard", 0x6A, KeyPressState::Up);
+            instrument.process_key_event("keyboard", 0xA3, KeyPressState::Up);
         }
+    }
+
+    #[test]
+    fn keypad_cards_reorder_transfer_and_preserve_fixed_controls_on_switch() {
+        use crate::keyboard::KeyPressState::{Down, Up};
+        use crate::numpad::NumpadBinding;
+        use crate::Instrument;
+        let out = Recorder::default();
+        let mut instrument = Instrument::new(Box::new(OutputGuard::new(Box::new(out.clone()))));
+        instrument.set_primary_device("keyboard".into());
+        let first = instrument.numpad_deck().selected[0];
+        let mut configs = instrument.numpad_configs();
+        configs[0].keys[0] = NumpadBinding::Note { note: 60, velocity: 100, toggle: false };
+        configs[0].keys[11] = NumpadBinding::Note { note: 61, velocity: 100, toggle: true };
+        instrument.set_numpad_configs(configs).unwrap();
+        let second = instrument.create_numpad_card("Loop".into(), 0, Some(first)).unwrap();
+        instrument.move_numpad_card(second, false).unwrap();
+        instrument.rename_numpad_card(second, "Solo".into()).unwrap();
+        instrument.select_numpad_card(first).unwrap();
+        out.1.lock().unwrap().clear();
+        instrument.process_key_event("keyboard", 0x60, Down);
+        instrument.process_key_event("keyboard", 0x6F, Down);
+        instrument.process_key_event("keyboard", 0x6F, Up);
+        assert_eq!(out.1.lock().unwrap().len(), 2);
+        instrument.process_key_event("keyboard", 0x22, Down);
+        assert_eq!(instrument.numpad_deck().selected[0], second);
+        assert_eq!(out.1.lock().unwrap().last().unwrap(), &vec![0x90, 60, 0]);
+        instrument.process_key_event("keyboard", 0x22, Down);
+        assert_eq!(instrument.numpad_deck().selected[0], second, "repeat must not cycle again");
+        instrument.process_key_event("keyboard", 0x60, Down);
+        assert_eq!(out.1.lock().unwrap().len(), 3, "held card key is blocked");
+        instrument.process_key_event("keyboard", 0x60, Up);
+        instrument.process_key_event("keyboard", 0x60, Down);
+        assert_eq!(out.1.lock().unwrap().len(), 4);
+        instrument.process_key_event("keyboard", 0x60, Up);
+        instrument.assign_numpad_card(second, 1).unwrap();
+        assert_eq!(instrument.numpad_deck().selected[1], second);
+        assert_eq!(instrument.numpad_deck().selected[0], first);
+        assert!(instrument.delete_numpad_card(first).is_err());
+        instrument.delete_numpad_card(second).unwrap();
+        assert_eq!(instrument.numpad_deck().cards.len(), 2);
+        instrument.process_key_event("keyboard", 0x6F, Down);
+        assert!(out.1.lock().unwrap().contains(&vec![0x90, 61, 0]), "fixed toggle survived card changes");
+    }
+
+    #[test]
+    fn selector_chords_never_send_fixed_midi_or_orphan_releases() {
+        use crate::keyboard::KeyPressState::{Down, Up};
+        use crate::numpad::NumpadBinding;
+        use crate::Instrument;
+        let out = Recorder::default();
+        let mut instrument = Instrument::new(Box::new(OutputGuard::new(Box::new(out.clone()))));
+        instrument.set_primary_device("keyboard".into());
+        let mut configs = instrument.numpad_configs();
+        configs[0].keys[14] = NumpadBinding::Cc { controller: 30, on: 127, off: 0, toggle: false };
+        configs[0].cc_events[14].off = true;
+        instrument.set_numpad_configs(configs).unwrap();
+        out.1.lock().unwrap().clear();
+        let before = instrument.scale_selection();
+        instrument.process_key_event("keyboard", 0xA3, Down);
+        instrument.process_key_event("keyboard", 0x6B, Down);
+        instrument.process_key_event("keyboard", 0xA3, Up);
+        instrument.process_key_event("keyboard", 0x6B, Up);
+        assert_ne!(instrument.scale_selection(), before);
+        assert!(out.1.lock().unwrap().is_empty());
+        instrument.process_key_event("keyboard", 0x6B, Down);
+        instrument.process_key_event("keyboard", 0xA3, Down);
+        instrument.process_key_event("keyboard", 0x6B, Up);
+        instrument.process_key_event("keyboard", 0xA3, Up);
+        assert_eq!(*out.1.lock().unwrap(), [vec![0xB0, 30, 127], vec![0xB0, 30, 0]]);
+        instrument.process_key_event("keyboard", 0x0D, Down);
+        instrument.process_key_event("keyboard", crate::input::NUMPAD_ENTER, Down);
+        assert!(!instrument.alt_selector);
+    }
+
+    #[test]
+    fn card_switch_cancels_live_cc_but_preserves_fixed_cc_updates() {
+        use crate::input::TouchpadFrame;
+        use crate::keyboard::KeyPressState::{Down, Up};
+        use crate::numpad::{NumpadBinding, ValueSource};
+        use crate::view_model::BowModeView;
+        use crate::Instrument;
+        let out = Recorder::default();
+        let mut instrument = Instrument::new(Box::new(out.clone()));
+        instrument.set_primary_device("keyboard".into());
+        instrument.set_bow_mode(BowModeView::Pad);
+        let first = instrument.numpad_deck().selected[0];
+        let mut configs = instrument.numpad_configs();
+        for (key, controller) in [(0, 30), (11, 31)] {
+            configs[0].keys[key] = NumpadBinding::Cc { controller, on: 127, off: 0, toggle: true };
+            configs[0].sources[key].on = ValueSource::Y;
+            configs[0].cc_events[key].off = true;
+        }
+        instrument.set_numpad_configs(configs).unwrap();
+        let second = instrument.create_numpad_card("Next".into(), 0, None).unwrap();
+        instrument.select_numpad_card(first).unwrap();
+        let frame = |y, ms| TouchpadFrame { position: Some((0.5, y)), contacts: vec![], at: Duration::from_millis(ms) };
+        instrument.process_touchpad(frame(0.5, 0)).unwrap();
+        for key in [0x60, 0x6F] {
+            instrument.process_key_event("keyboard", key, Down);
+            instrument.process_key_event("keyboard", key, Up);
+        }
+        instrument.process_touchpad(frame(0.2, 1)).unwrap();
+        out.1.lock().unwrap().clear();
+        instrument.select_numpad_card(second).unwrap();
+        instrument.process_touchpad(frame(0.1, 100)).unwrap();
+        instrument.tick_pfp(Duration::from_millis(100));
+        let wire = out.1.lock().unwrap();
+        assert!(wire.contains(&vec![0xB0, 30, 0]));
+        assert!(!wire.iter().any(|message| message.len() == 3 && message[0] == 0xB0 && message[1] == 30 && message[2] > 0));
+        assert!(wire.iter().any(|message| message.len() == 3 && message[0] == 0xB0 && message[1] == 31 && message[2] > 0), "{wire:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn keyboard_and_last_fixed_key_use_independent_owners_without_multiplayer() {
+        use crate::keyboard::KeyPressState::{Down, Up};
+        use crate::numpad::{NumpadBinding, NUMPAD_KEYS};
+        use crate::Instrument;
+        let messages = Arc::new(Mutex::new(Vec::new()));
+        let port = RouteRecorder { source: ControlSource::Touchpad, channel: 1, separated: true,
+            reject_channel: None, messages: messages.clone() };
+        let mut instrument = Instrument::new(Box::new(OutputGuard::new(Box::new(port))));
+        instrument.set_primary_device("first".into());
+        instrument.set_secondary_device("second".into());
+        let mut configs = instrument.numpad_configs();
+        configs[1].keys[NUMPAD_KEYS - 1] = NumpadBinding::Note { note: 60, velocity: 100, toggle: false };
+        instrument.set_numpad_configs(configs).unwrap();
+        messages.lock().unwrap().clear();
+        instrument.process_key_event("first", 0x5A, Down);
+        instrument.process_key_event("second", 0x5A, Down);
+        instrument.process_key_event("second", 0x23, Down);
+        assert_eq!(messages.lock().unwrap().len(), 2);
+        instrument.process_key_event("first", 0x5A, Up);
+        assert_eq!(messages.lock().unwrap().last().unwrap(), &(Some(ControlSource::Touchpad), vec![0x90, 60, 0]));
+        instrument.process_key_event("second", 0x5A, Up);
+        assert_eq!(messages.lock().unwrap().len(), 3, "fixed key still owns KB2 note");
+        instrument.process_key_event("second", 0x23, Up);
+        assert_eq!(messages.lock().unwrap().last().unwrap(), &(Some(ControlSource::Pmp), vec![0x90, 60, 0]));
     }
 
     #[test]

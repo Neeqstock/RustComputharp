@@ -2,12 +2,9 @@
 //! Implements the MidiPort trait for sending MIDI note on/off, pressure, modulation, etc.
 
 use computharp_core::midi::{MidiOutputSelections, MidiPort};
-#[cfg(target_os = "linux")]
-use computharp_core::midi::NUMPAD_VIRTUAL_OUTPUT;
 use computharp_core::view_model::ControlSource;
+#[cfg(not(target_os = "linux"))]
 use midir::{MidiOutput, MidiOutputConnection, MidiOutputPort};
-#[cfg(target_os = "linux")]
-use midir::os::unix::VirtualOutput;
 #[cfg(not(target_os = "linux"))]
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Duration;
@@ -17,25 +14,12 @@ use std::time::Instant;
 #[cfg(target_os = "linux")]
 mod alsa_input;
 #[cfg(target_os = "linux")]
+mod alsa_output;
+#[cfg(target_os = "linux")]
 pub use alsa_input::AlsaInput as MidirInput;
 
 #[cfg(target_os = "linux")]
 const SHARED_VIRTUAL_NAME: &str = "Computharp: MIDI output";
-
-#[cfg(target_os = "linux")]
-fn ensure_shared_virtual<T>(
-    connection: &mut Option<T>,
-    current_name: &mut Option<String>,
-    create: impl FnOnce() -> Result<T, String>,
-) -> Result<(), String> {
-    if current_name.as_deref() == Some(SHARED_VIRTUAL_NAME) && connection.is_some() {
-        return Ok(());
-    }
-    let replacement = create()?;
-    *connection = Some(replacement);
-    *current_name = Some(SHARED_VIRTUAL_NAME.into());
-    Ok(())
-}
 
 #[cfg(any(test, not(target_os = "linux")))]
 fn validate_player_selections(enabled: bool, players: &Option<[String; 2]>) -> Result<(), String> {
@@ -131,30 +115,50 @@ impl MidirInput {
 /// Note: midir's `MidiOutput::connect(self, ...)` consumes the `MidiOutput`,
 /// so we create a fresh `MidiOutput` each time we (re)connect to a port.
 pub struct MidirPort {
+    #[cfg(target_os = "linux")]
+    output: alsa_output::AlsaOutput,
+    #[cfg(not(target_os = "linux"))]
     connection: Option<MidiOutputConnection>,
+    #[cfg(not(target_os = "linux"))]
     ports: Vec<(MidiOutputPort, String)>,
+    #[cfg(target_os = "linux")]
+    ports: Vec<(alsa::seq::Addr, String)>,
     current_port_name: Option<String>,
     channel: u8,
     source: ControlSource,
+    #[cfg(not(target_os = "linux"))]
     player_connections: Option<[MidiOutputConnection; 2]>,
+    #[cfg(not(target_os = "linux"))]
     player_names: [Option<String>; 2],
     multiplayer_output_enabled: bool,
+    #[cfg(not(target_os = "linux"))]
     numpad_connections: [Option<MidiOutputConnection>; 2],
+    #[cfg(not(target_os = "linux"))]
     numpad_names: [Option<String>; 2],
 }
 
 impl MidirPort {
     pub fn new() -> Result<Self, Box<dyn std::error::Error>> {
         let mut this = Self {
+            #[cfg(target_os = "linux")]
+            output: alsa_output::AlsaOutput::new()?,
+            #[cfg(not(target_os = "linux"))]
             connection: None,
             ports: Vec::new(),
+            #[cfg(target_os = "linux")]
+            current_port_name: Some(SHARED_VIRTUAL_NAME.into()),
+            #[cfg(not(target_os = "linux"))]
             current_port_name: None,
             channel: 1,
             source: ControlSource::Touchpad,
+            #[cfg(not(target_os = "linux"))]
             player_connections: None,
+            #[cfg(not(target_os = "linux"))]
             player_names: [None, None],
             multiplayer_output_enabled: false,
+            #[cfg(not(target_os = "linux"))]
             numpad_connections: [None, None],
+            #[cfg(not(target_os = "linux"))]
             numpad_names: [None, None],
         };
         this.refresh_ports()?;
@@ -169,6 +173,28 @@ impl MidirPort {
         Ok(this)
     }
 
+    fn send_numpad_bytes(&mut self, player: usize, dedicated: bool, message: &[u8]) {
+        #[cfg(target_os = "linux")]
+        {
+            match alsa_output::numpad_source(player, dedicated) {
+                Ok(source) => if let Err(error) = self.output.send(source, message) {
+                    eprintln!("Numpad MIDI send failed: {error}");
+                },
+                Err(error) => eprintln!("Cannot send MIDI: {error}"),
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            if !dedicated { self.send(message); return; }
+            match self.numpad_connections.get_mut(player).and_then(Option::as_mut) {
+                Some(connection) => if let Err(error) = connection.send(message) {
+                    eprintln!("Numpad MIDI send failed: {error}");
+                },
+                None => eprintln!("Cannot send MIDI: numpad output is not connected"),
+            }
+        }
+    }
+
     fn note_status(&self) -> u8 {
         0x90 | (self.channel - 1)
     }
@@ -178,6 +204,12 @@ impl MidirPort {
     }
 
     fn send(&mut self, message: &[u8]) {
+        #[cfg(target_os = "linux")]
+        if let Err(error) = self.output.send(self.source.index(), message) {
+            eprintln!("MIDI send failed: {error}");
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
         let connection = if self.multiplayer_output_enabled {
             self.player_connections.as_mut().map(|players| &mut players[self.source.index()])
         } else {
@@ -191,9 +223,11 @@ impl MidirPort {
             }
             None => eprintln!("Cannot send MIDI message: no output is connected"),
         }
+        }
     }
 
     /// Enumerate available MIDI output ports and cache their names.
+    #[cfg(not(target_os = "linux"))]
     fn enumerate_ports() -> Result<Vec<(MidiOutputPort, String)>, Box<dyn std::error::Error>> {
         let midi_output = MidiOutput::new("Computharp")?;
         midi_output.ports().into_iter()
@@ -203,6 +237,7 @@ impl MidirPort {
     }
 
     /// Connect to the port at the given index.
+    #[cfg(not(target_os = "linux"))]
     fn connect_port(&mut self, index: usize) -> Result<(), Box<dyn std::error::Error>> {
         let midi_output = MidiOutput::new("Computharp")?;
         let (port, name) = self.ports.get(index).ok_or("Port index out of range")?;
@@ -214,25 +249,9 @@ impl MidirPort {
 
     #[cfg(target_os = "linux")]
     pub fn connect_virtual_fallback(&mut self) -> Result<(), String> {
-        ensure_shared_virtual(&mut self.connection, &mut self.current_port_name, Self::create_virtual_fallback)
-    }
-
-    #[cfg(target_os = "linux")]
-    fn create_virtual_fallback() -> Result<MidiOutputConnection, String> {
-        let output = MidiOutput::new("Computharp").map_err(|error| error.to_string())?;
-        output.create_virtual("MIDI output")
-            .map_err(|error| format!("Could not create shared virtual MIDI output: {error}"))
-    }
-
-    #[cfg(target_os = "linux")]
-    fn create_player_outputs(&self) -> Result<([MidiOutputConnection; 2], [Option<String>; 2]), String> {
-        let create = |client, port| -> Result<MidiOutputConnection, String> {
-            MidiOutput::new(client).map_err(|error| error.to_string())?
-                .create_virtual(port).map_err(|error| error.to_string())
-        };
-        let first = create("Computharp KB1", "KB1 output")?;
-        let second = create("Computharp KB2", "KB2 output")?;
-        Ok(([first, second], [Some("Computharp KB1: KB1 output".into()), Some("Computharp KB2: KB2 output".into())]))
+        self.output.set_destination(None)?;
+        self.current_port_name = Some(SHARED_VIRTUAL_NAME.into());
+        Ok(())
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -254,30 +273,29 @@ impl MidirPort {
 impl MidiPort for MidirPort {
     fn numpad_output_choices(&self) -> Vec<String> {
         #[cfg(target_os = "linux")]
-        { vec![NUMPAD_VIRTUAL_OUTPUT.into()] }
+        { vec![computharp_core::midi::NUMPAD_LINUX_OUTPUT.into()] }
         #[cfg(not(target_os = "linux"))]
         { self.ports.iter().map(|(_, name)| name.clone()).collect() }
     }
 
     fn configure_numpad_output(&mut self, player: usize, destination: Option<&str>) -> Result<(), String> {
         if player >= 2 { return Err("Invalid numpad player".into()); }
+        #[cfg(target_os = "linux")]
+        {
+            match destination {
+                None => self.output.configure_keypad(player, false),
+                Some(computharp_core::midi::NUMPAD_LINUX_OUTPUT) => self.output.configure_keypad(player, true),
+                Some(name) => Err(format!("Unsupported Linux keypad MIDI output '{name}'")),
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
         if self.numpad_names[player].as_deref() == destination { return Ok(()); }
         let Some(destination) = destination else {
             self.numpad_connections[player] = None;
             self.numpad_names[player] = None;
             return Ok(());
         };
-        #[cfg(target_os = "linux")]
-        let connection = {
-            if destination != NUMPAD_VIRTUAL_OUTPUT {
-                return Err("Linux numpads use dedicated virtual MIDI outputs".into());
-            }
-            let client = format!("Computharp Keypad KB{}", player + 1);
-            MidiOutput::new(&client).map_err(|error| error.to_string())?
-                .create_virtual("Keypad output")
-                .map_err(|error| format!("Could not create numpad MIDI output: {error}"))?
-        };
-        #[cfg(not(target_os = "linux"))]
         let connection = {
             if self.current_port_name.as_deref() == Some(destination)
                 || self.player_names.iter().any(|name| name.as_deref() == Some(destination))
@@ -296,27 +314,31 @@ impl MidiPort for MidirPort {
         self.numpad_connections[player] = Some(connection);
         self.numpad_names[player] = Some(destination.into());
         Ok(())
+        }
     }
 
     fn send_numpad_message(&mut self, player: usize, dedicated: bool, message: [u8; 3]) {
-        if !dedicated { self.send(&message); return; }
-        match self.numpad_connections.get_mut(player).and_then(Option::as_mut) {
-            Some(connection) => if let Err(error) = connection.send(&message) {
-                eprintln!("Numpad MIDI send failed: {error}");
-            },
-            None => eprintln!("Cannot send MIDI: numpad output is not connected"),
-        }
+        self.send_numpad_bytes(player, dedicated, &message);
+    }
+
+    fn numpad_program_change(&mut self, player: usize, dedicated: bool, channel: u8, program: u8) {
+        self.send_numpad_bytes(player, dedicated, &[0xC0 | (channel - 1), program]);
     }
 
     fn set_control_source(&mut self, source: ControlSource) { self.source = source; }
 
     fn set_multiplayer_outputs(&mut self, enabled: bool) -> Result<(), String> {
+        #[cfg(target_os = "linux")]
+        {
+            self.multiplayer_output_enabled = enabled;
+            return Ok(());
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
         if enabled == self.multiplayer_output_enabled { return Ok(()); }
         if enabled && self.player_connections.is_none() {
-            #[cfg(not(target_os = "linux"))]
             self.refresh_ports().map_err(|error| error.to_string())?;
             let (connections, names) = self.create_player_outputs()?;
-            #[cfg(not(target_os = "linux"))]
             if names.iter().flatten().any(|name| self.numpad_names.iter().flatten().any(|pad| pad == name)) {
                 return Err("A multiplayer output is already used by a numpad".into());
             }
@@ -325,6 +347,7 @@ impl MidiPort for MidirPort {
         }
         self.multiplayer_output_enabled = enabled;
         Ok(())
+        }
     }
     fn set_output_channel(&mut self, channel: u8) -> Result<(), String> {
         if !(1..=16).contains(&channel) {
@@ -390,6 +413,15 @@ impl MidiPort for MidirPort {
     }
 
     fn get_device_name_for_source(&self, source: ControlSource) -> Option<String> {
+        #[cfg(target_os = "linux")]
+        {
+            if self.current_port_name.as_deref() == Some(SHARED_VIRTUAL_NAME) {
+                Some(format!("Computharp:KB{}", source.index() + 1))
+            } else {
+                self.current_port_name.clone()
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
         if self.multiplayer_output_enabled { self.player_names[source.index()].clone() }
         else { self.current_port_name.clone() }
     }
@@ -407,19 +439,28 @@ impl MidiPort for MidirPort {
     }
 
     fn restore_output_selections(&mut self, selections: &MidiOutputSelections) -> Result<(), String> {
+        #[cfg(target_os = "linux")]
+        {
+            if selections.players.is_some() {
+                return Err("Linux player outputs are fixed virtual sources; use a MIDI patchbay".into());
+            }
+            if selections.shared.as_deref() == Some(SHARED_VIRTUAL_NAME) {
+                return self.connect_virtual_fallback();
+            }
+            let ports = self.output.destinations()?;
+            let destination = alsa_output::resolve_destination(&ports, selections.shared.as_deref())?;
+            self.output.set_destination(destination)?;
+            self.current_port_name = selections.shared.clone();
+            self.ports = ports;
+            return Ok(());
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
         #[cfg(not(target_os = "linux"))]
         if selections.shared.iter().chain(selections.players.iter().flatten())
             .any(|name| self.numpad_names.iter().flatten().any(|pad| pad == name))
         {
             return Err("A keyboard output is already used by a numpad".into());
-        }
-        #[cfg(target_os = "linux")]
-        if selections.players.is_some() {
-            return Err("Linux multiplayer outputs are fixed virtual sources; use a MIDI patchbay".into());
-        }
-        #[cfg(target_os = "linux")]
-        if selections.shared.as_deref() == Some(SHARED_VIRTUAL_NAME) {
-            return self.connect_virtual_fallback();
         }
         #[cfg(not(target_os = "linux"))]
         validate_player_selections(self.multiplayer_output_enabled, &selections.players)?;
@@ -486,6 +527,7 @@ impl MidiPort for MidirPort {
         }
         self.ports = ports;
         Ok(())
+        }
     }
 
     fn set_output_device(&mut self, index: usize) -> bool {
@@ -493,6 +535,16 @@ impl MidiPort for MidirPort {
             eprintln!("MIDI output index {index} is out of range");
             return false;
         }
+        #[cfg(target_os = "linux")]
+        {
+            let (destination, name) = &self.ports[index];
+            match self.output.set_destination(Some(*destination)) {
+                Ok(()) => { self.current_port_name = Some(name.clone()); return true; }
+                Err(error) => { eprintln!("Could not connect to MIDI output '{name}': {error}"); return false; }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
         #[cfg(not(target_os = "linux"))]
         if self.numpad_names.iter().flatten().any(|name| name == &self.ports[index].1) {
             eprintln!("MIDI output is already used by a numpad");
@@ -535,6 +587,7 @@ impl MidiPort for MidirPort {
                 eprintln!("Could not connect to MIDI output '{}': {error}", self.ports[index].1);
                 false
             }
+            }
         }
     }
 }
@@ -545,7 +598,10 @@ impl MidirPort {
     }
 
     pub fn refresh_ports(&mut self) -> Result<(), Box<dyn std::error::Error>> {
-        self.ports = Self::enumerate_ports()?;
+        #[cfg(target_os = "linux")]
+        { self.ports = self.output.destinations()?; }
+        #[cfg(not(target_os = "linux"))]
+        { self.ports = Self::enumerate_ports()?; }
         Ok(())
     }
 
@@ -568,57 +624,19 @@ impl MidirPort {
 
 impl Drop for MidirPort {
     fn drop(&mut self) {
-        self.connection = None;
+        #[cfg(not(target_os = "linux"))]
+        { self.connection = None; }
     }
 }
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
-    use std::cell::Cell;
     use computharp_core::{Instrument, keyboard::KeyPressState, view_model::BowModeView};
     use midir::os::unix::{VirtualInput, VirtualOutput};
-    use midir::MidiInput;
-    use std::rc::Rc;
+    use midir::{MidiInput, MidiOutput};
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
-
-    #[test]
-    fn shared_virtual_restore_creates_atomically_and_keeps_existing_connection() {
-        struct Connection {
-            id: u8,
-            drops: Rc<Cell<usize>>,
-        }
-        impl Drop for Connection {
-            fn drop(&mut self) { self.drops.set(self.drops.get() + 1); }
-        }
-
-        let drops = Rc::new(Cell::new(0));
-        let mut connection = Some(Connection { id: 1, drops: drops.clone() });
-        let mut name = Some("physical".to_string());
-        let failed = ensure_shared_virtual(&mut connection, &mut name, || {
-            assert_eq!(drops.get(), 0);
-            Err("virtual output unavailable".into())
-        });
-        assert_eq!(failed.unwrap_err(), "virtual output unavailable");
-        assert_eq!(connection.as_ref().unwrap().id, 1);
-        assert_eq!(name.as_deref(), Some("physical"));
-        assert_eq!(drops.get(), 0);
-
-        ensure_shared_virtual(&mut connection, &mut name, || {
-            assert_eq!(drops.get(), 0);
-            Ok(Connection { id: 2, drops: drops.clone() })
-        }).unwrap();
-        assert_eq!(connection.as_ref().unwrap().id, 2);
-        assert_eq!(name.as_deref(), Some(SHARED_VIRTUAL_NAME));
-        assert_eq!(drops.get(), 1);
-
-        ensure_shared_virtual(&mut connection, &mut name, || -> Result<Connection, String> {
-            panic!("an active virtual source must not be recreated");
-        }).unwrap();
-        assert_eq!(connection.as_ref().unwrap().id, 2);
-        assert_eq!(drops.get(), 1);
-    }
 
     #[test]
     fn selectable_player_snapshot_cannot_clear_active_routes() {
@@ -631,18 +649,22 @@ mod tests {
 
     #[test]
     #[ignore = "requires an ALSA sequencer"]
-    fn multiplayer_virtual_outputs_deliver_each_players_notes_separately() {
-        use computharp_core::output_guard::OutputGuard;
+    fn permanent_virtual_outputs_route_independently_across_mode_and_restore() {
+        use alsa::seq::{ClientIter, PortCap, PortIter};
+        use alsa::{Direction, Seq};
         let mut output = MidirPort::new().unwrap();
-        output.connect_virtual_fallback().unwrap();
-        let mut instrument = Instrument::new(Box::new(OutputGuard::new(Box::new(output))));
-        instrument.set_primary_device("first".into());
-        instrument.set_secondary_device("second".into());
-        instrument.set_multiplayer_enabled(true).unwrap();
+        let scan = Seq::open(None, Some(Direction::Capture), false).unwrap();
+        let client_id = output.output.client_id();
+        let client = ClientIter::new(&scan).find(|client| client.get_client() == client_id).unwrap();
+        assert_eq!(client.get_name().unwrap(), "Computharp");
+        let names: Vec<_> = PortIter::new(&scan, client_id)
+            .filter(|port| port.get_capability().contains(PortCap::READ | PortCap::SUBS_READ))
+            .map(|port| port.get_name().unwrap().to_string()).collect();
+        assert_eq!(names, ["KB1", "KB2"]);
         let connect = |client: &str, name: &str| {
             let input = MidiInput::new(client).unwrap();
             let port = input.ports().into_iter()
-                .find(|port| input.port_name(port).unwrap().contains(name))
+                .find(|port| input.port_name(port).unwrap() == name)
                 .expect("virtual player output is visible");
             let (sender, receiver) = mpsc::channel();
             let connection = input.connect(&port, client, move |_, message, _| {
@@ -650,13 +672,66 @@ mod tests {
             }, ()).unwrap();
             (connection, receiver)
         };
-        let (_first, first) = connect("Computharp test KB1", "Computharp KB1:KB1 output");
-        let (_second, second) = connect("Computharp test KB2", "Computharp KB2:KB2 output");
-        instrument.process_key_event("first", 0x5A, KeyPressState::Down);
-        instrument.process_key_event("second", 0x5A, KeyPressState::Down);
-        assert_eq!(first.recv_timeout(Duration::from_secs(3)).unwrap(), [0x90, 60, 127]);
-        assert_eq!(second.recv_timeout(Duration::from_secs(3)).unwrap(), [0x91, 60, 127]);
+        let (_first, first) = connect("Computharp test KB1", &format!("Computharp:KB1 {client_id}:0"));
+        let (_second, second) = connect("Computharp test KB2", &format!("Computharp:KB2 {client_id}:1"));
+        let snapshot = output.output_selections().unwrap();
+        assert!(output.configure_numpad_output(0, Some("unsupported output")).is_err());
+        for enabled in [false, true, false] {
+            output.set_multiplayer_outputs(enabled).unwrap();
+            output.restore_output_selections(&snapshot).unwrap();
+            output.set_control_source(ControlSource::Touchpad);
+            output.note_on(60, 127);
+            output.set_control_source(ControlSource::Pmp);
+            output.note_on(61, 127);
+            output.send_numpad_message(0, false, [0xB0, 7, 42]);
+            assert_eq!(first.recv_timeout(Duration::from_secs(3)).unwrap(), [0x90, 60, 127]);
+            assert_eq!(first.recv_timeout(Duration::from_secs(3)).unwrap(), [0xB0, 7, 42]);
+            assert_eq!(second.recv_timeout(Duration::from_secs(3)).unwrap(), [0x90, 61, 127]);
+            assert!(first.try_recv().is_err() && second.try_recv().is_err());
+        }
+        let (sender, receiver) = mpsc::channel();
+        let sink_name = format!("Computharp test direct {}", std::process::id());
+        let _sink = MidiInput::new(&sink_name).unwrap()
+            .create_virtual("sink", move |_, message, _| { sender.send(message.to_vec()).unwrap(); }, ()).unwrap();
+        output.refresh_interfaces().unwrap();
+        let sink = output.get_interfaces().into_iter().find(|name| name.starts_with(&sink_name)).unwrap();
+        assert!(output.set_output_device_by_name(&sink));
+        let direct = output.output_selections().unwrap();
+        let invalid = MidiOutputSelections { shared: Some("missing MIDI destination".into()), players: None };
+        assert!(output.restore_output_selections(&invalid).is_err());
+        assert_eq!(output.output_selections().unwrap(), direct);
+        output.set_control_source(ControlSource::Pmp);
+        output.note_on(62, 100);
+        assert_eq!(receiver.recv_timeout(Duration::from_secs(3)).unwrap(), [0x90, 62, 100]);
+        assert_eq!(second.recv_timeout(Duration::from_secs(3)).unwrap(), [0x90, 62, 100]);
+        for player in 0..2 {
+            output.configure_numpad_output(player, Some(computharp_core::midi::NUMPAD_LINUX_OUTPUT)).unwrap();
+        }
+        let port_name = |name: &str| {
+            let port = PortIter::new(&scan, client_id)
+                .find(|port| port.get_name().unwrap() == name).unwrap();
+            format!("Computharp:{name} {client_id}:{}", port.get_port())
+        };
+        let (_pad1, pad1) = connect("Computharp test pad1", &port_name("KB1 keypad"));
+        let (_pad2, pad2) = connect("Computharp test pad2", &port_name("KB2 keypad"));
+        output.send_numpad_message(0, true, [0x90, 64, 101]);
+        output.send_numpad_message(1, true, [0xB1, 21, 100]);
+        output.numpad_program_change(0, true, 5, 37);
+        assert_eq!(pad1.recv_timeout(Duration::from_secs(3)).unwrap(), [0x90, 64, 101]);
+        assert_eq!(pad1.recv_timeout(Duration::from_secs(3)).unwrap(), [0xC4, 37]);
+        assert_eq!(pad2.recv_timeout(Duration::from_secs(3)).unwrap(), [0xB1, 21, 100]);
         assert!(first.try_recv().is_err() && second.try_recv().is_err());
+        assert!(receiver.recv_timeout(Duration::from_millis(50)).is_err(), "Dedicated outputs must not reach the direct keyboard destination");
+        for player in 0..2 { output.configure_numpad_output(player, None).unwrap(); }
+        output.restore_output_selections(&snapshot).unwrap();
+        assert_eq!(output.output.client_id(), client_id);
+        output.note_on(63, 100);
+        assert_eq!(second.recv_timeout(Duration::from_secs(3)).unwrap(), [0x90, 63, 100]);
+        assert!(receiver.recv_timeout(Duration::from_millis(50)).is_err());
+        let names: Vec<_> = PortIter::new(&scan, client_id)
+            .filter(|port| port.get_capability().contains(PortCap::READ | PortCap::SUBS_READ))
+            .map(|port| port.get_name().unwrap().to_string()).collect();
+        assert_eq!(names, ["KB1", "KB2"]);
     }
 
     #[test]

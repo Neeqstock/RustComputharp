@@ -3,7 +3,7 @@
 use crate::input::NUMPAD_ENTER;
 use crate::layout::{LayoutPreset, MAX_H_RULE, MAX_V_RULE, MAX_ROW_OFFSET, ROW_COUNT, step_rule};
 use crate::midi::{OutputDestination, OutputMapping, OUTPUT_CHOICES};
-use crate::numpad::{NumpadBinding, PadSources};
+use crate::numpad::{MidiSelection, NumpadBinding, PadSources};
 use crate::music::{AbsNotes, ScaleCodes};
 use crate::pfp::{PfpConfig, PfpInputMonitor};
 use crate::view_model::{BowModeView, ControlSource, KeyboardDisplay, KeyboardLegends, KeyboardProfile};
@@ -20,7 +20,7 @@ struct RootEntry {
 const ROOT_ENTRIES: [RootEntry; 9] = [
     RootEntry {
         screen: ConsoleScreen::PlayMode, label: "Play mode", path: "play mode",
-        help: "Performance: Keyboard, Bow, Pad or Guitar.",
+        help: "Performance: Keyboard, Bow, Pad, Guitar or Pad Hold.",
     },
     RootEntry {
         screen: ConsoleScreen::Sound, label: "Sound controls", path: "sound",
@@ -91,6 +91,8 @@ pub enum ConsoleScreen {
     Numpad,
     NumpadCcBehavior,
     NumpadRouting,
+    NumpadSwap,
+    NumpadCards,
     ResetConfirm,
 }
 
@@ -102,6 +104,8 @@ impl ConsoleScreen {
             Self::Numpad => Some((Self::Keyboard, 7)),
             Self::NumpadCcBehavior => Some((Self::Numpad, 6)),
             Self::NumpadRouting => Some((Self::Keyboard, 8)),
+            Self::NumpadSwap => Some((Self::NumpadRouting, 8)),
+            Self::NumpadCards => Some((Self::Keyboard, 9)),
             Self::RowOffsets => Some((Self::Music, 5)),
             _ => ROOT_ENTRIES.iter().position(|entry| entry.screen == self)
                 .map(|cursor| (Self::Root, cursor)),
@@ -115,6 +119,8 @@ impl ConsoleScreen {
             Self::Numpad => "Numpad MIDI",
             Self::NumpadCcBehavior => "CC behavior",
             Self::NumpadRouting => "Numpad routing & look",
+            Self::NumpadSwap => "Swap card keys",
+            Self::NumpadCards => "Keypad cards",
             Self::RowOffsets => "Row offsets",
             _ => ROOT_ENTRIES.iter().find(|entry| entry.screen == self)
                 .expect("root menu screen").label,
@@ -128,6 +134,8 @@ impl ConsoleScreen {
             Self::Numpad => "numpad",
             Self::NumpadCcBehavior => "CC behavior",
             Self::NumpadRouting => "numpad routing & look",
+            Self::NumpadSwap => "swap card keys",
+            Self::NumpadCards => "keypad cards",
             Self::RowOffsets => "row offsets",
             _ => ROOT_ENTRIES.iter().find(|entry| entry.screen == self)
                 .expect("root menu screen").path,
@@ -183,6 +191,9 @@ enum EditPurpose {
     ExportFile,
     NumpadName,
     NumpadRgb,
+    CardCreate,
+    CardDuplicate,
+    CardRename,
 }
 
 const PAD_COLORS: [(&str, Option<[u8; 3]>); 10] = [
@@ -279,6 +290,20 @@ enum Row {
     NumpadName,
     NumpadColor,
     NumpadRgb,
+    NumpadCardsMenu,
+    NumpadScope,
+    CardPick,
+    CardActivate,
+    CardCreate,
+    CardDuplicate,
+    CardRename,
+    CardDelete,
+    CardMoveUp,
+    CardMoveDown,
+    NumpadSwapMenu,
+    NumpadSwapTarget,
+    NumpadSwapConfirm,
+    CardAssign,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -286,12 +311,13 @@ pub struct ConsoleState {
     pub(crate) mapping_source: ControlSource,
     pub(crate) active: bool,
     pub(crate) show_scale_types: bool,
+    pub(crate) preview_numpad_player: Option<usize>,
     pub(crate) screen: ConsoleScreen,
     pub(crate) cursor: usize,
     /// Unapplied MIDI OUT edits for the current play mode.
     pending: Option<OutputMapping>,
     message: Option<String>,
-    events: Vec<ConsoleEvent>,
+    pub(crate) events: Vec<ConsoleEvent>,
     /// Ports owned by the application, mirrored here so the menu can cycle them.
     ports: Vec<String>,
     port_selected: Option<usize>,
@@ -303,13 +329,16 @@ pub struct ConsoleState {
     confirm_delete: bool,
     numpad_player: usize,
     numpad_digit: usize,
+    numpad_fixed: bool,
+    card_index: usize,
+    swap_target: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConsoleEntry {
     pub label: String,
     pub value: Option<String>,
-    /// Left/Right change this entry's value instead of navigating.
+    /// Left/Right and +/- change this entry's value.
     pub editable: bool,
     pub current: bool,
 }
@@ -326,6 +355,7 @@ pub struct ConsoleView {
     /// Text being typed: prompt and current value.
     pub edit: Option<(String, String)>,
     pub preview: ConsolePreview,
+    pub numpad_card_names: [String; 2],
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -391,18 +421,10 @@ impl Instrument {
             return;
         }
         if active { self.reset_numpad(); }
-        if active && self.multiplayer.enabled { self.midi_panic(); }
-        let (events, ports, port_selected, mapping_names, mapping_selected) = (
-            std::mem::take(&mut self.console.events),
-            std::mem::take(&mut self.console.ports),
-            self.console.port_selected,
-            std::mem::take(&mut self.console.mapping_names),
-            self.console.mapping_selected,
-        );
-        self.console = ConsoleState {
-            active, events, ports, port_selected, mapping_names, mapping_selected,
-            mapping_source: self.console.mapping_source, ..ConsoleState::default()
-        };
+        if active && (self.multiplayer.enabled || self.bow_mode == BowModeView::PadHold) { self.midi_panic(); }
+        self.console.active = active;
+        self.console.show_scale_types = false;
+        self.console.preview_numpad_player = None;
         // A held Return or selector must not leak across the two modes.
         self.alt_selector = false;
         if active && !self.multiplayer.enabled { self.selector_keys.clear(); }
@@ -457,12 +479,12 @@ impl Instrument {
                 let is_path = matches!(edit.purpose, EditPurpose::ImportFile | EditPurpose::ExportFile);
                 let allowed = if edit.purpose == EditPurpose::NumpadRgb {
                     c.is_ascii_hexdigit()
-                } else if is_path || edit.purpose == EditPurpose::NumpadName {
+                } else if is_path || matches!(edit.purpose, EditPurpose::NumpadName | EditPurpose::CardCreate | EditPurpose::CardDuplicate | EditPurpose::CardRename) {
                     !c.is_control()
                 } else {
                     c.is_alphanumeric() || matches!(c, ' ' | '-' | '_')
                 };
-                let limit = if is_path { MAX_PATH_CHARS } else if edit.purpose == EditPurpose::NumpadName {
+                let limit = if is_path { MAX_PATH_CHARS } else if matches!(edit.purpose, EditPurpose::NumpadName | EditPurpose::CardCreate | EditPurpose::CardDuplicate | EditPurpose::CardRename) {
                     crate::numpad::MAX_PAD_NAME_CHARS
                 } else if edit.purpose == EditPurpose::NumpadRgb { 6 } else { MAX_NAME_CHARS };
                 if allowed && edit.value.chars().count() < limit {
@@ -475,6 +497,25 @@ impl Instrument {
             EditKey::Cancel => self.console.edit = None,
             EditKey::Enter => {
                 let TextEdit { purpose, source, value } = edit.clone();
+                if matches!(purpose, EditPurpose::CardCreate | EditPurpose::CardDuplicate | EditPurpose::CardRename) {
+                    let id = self.numpad_deck().cards.get(self.console.card_index).map(|card| card.id);
+                    let result = match purpose {
+                        EditPurpose::CardCreate => self.create_numpad_card(value.trim().into(), self.console.numpad_player, None),
+                        EditPurpose::CardDuplicate => self.create_numpad_card(value.trim().into(), self.console.numpad_player, id),
+                        _ => id.ok_or_else(|| "No card selected".to_string())
+                            .and_then(|id| self.rename_numpad_card(id, value.trim().into()).map(|()| id)),
+                    };
+                    match result {
+                        Ok(id) => {
+                            self.console.card_index = self.numpad_deck().cards.iter().position(|card| card.id == id).unwrap_or(0);
+                            self.console.edit = None;
+                            self.console.message = None;
+                            self.console.events.push(ConsoleEvent::SettingsChanged);
+                        }
+                        Err(error) => self.console.message = Some(error),
+                    }
+                    return;
+                }
                 if matches!(purpose, EditPurpose::NumpadName | EditPurpose::NumpadRgb) {
                     let mut appearance = self.numpad_appearance();
                     let pad = &mut appearance[self.console.numpad_player][self.console.numpad_digit];
@@ -552,6 +593,7 @@ impl Instrument {
                 Row::MultiplayerMenu,
                 Row::NumpadMenu,
                 Row::NumpadRoutingMenu,
+                Row::NumpadCardsMenu,
             ],
             ConsoleScreen::Multiplayer => vec![
                 Row::MultiplayerEnabled, Row::PlayerOneMode, Row::PlayerOneChannel,
@@ -561,10 +603,15 @@ impl Instrument {
                 Row::NumpadKind, Row::NumpadNumber, Row::NumpadOn, Row::NumpadOff,
                 if matches!(self.numpad_configs()[self.console.numpad_player].keys[self.console.numpad_digit],
                     NumpadBinding::Cc { .. }) { Row::NumpadCcBehaviorMenu } else { Row::NumpadToggle },
-                Row::NumpadOnSource, Row::NumpadOffSource],
+                Row::NumpadOnSource, Row::NumpadOffSource, Row::NumpadScope],
             ConsoleScreen::NumpadCcBehavior => vec![Row::NumpadToggle, Row::NumpadSendOn, Row::NumpadSendOff],
             ConsoleScreen::NumpadRouting => vec![Row::NumpadPlayer, Row::NumpadChannel, Row::NumpadOutput,
-                Row::NumpadDigit, Row::NumpadName, Row::NumpadColor, Row::NumpadRgb],
+                Row::NumpadDigit, Row::NumpadName, Row::NumpadColor, Row::NumpadRgb, Row::NumpadScope,
+                Row::NumpadSwapMenu],
+            ConsoleScreen::NumpadSwap => vec![Row::NumpadSwapTarget, Row::NumpadSwapConfirm],
+            ConsoleScreen::NumpadCards => vec![Row::CardPick, Row::CardActivate, Row::CardCreate,
+                Row::CardDuplicate, Row::CardRename, Row::CardDelete, Row::CardMoveUp,
+                Row::CardMoveDown, Row::CardAssign],
             ConsoleScreen::Mappings => vec![
                 Row::MappingPick, Row::MappingLoad, Row::MappingSaveAs, Row::MappingDuplicate,
                 Row::MappingRename, Row::MappingDelete, Row::MappingImport, Row::MappingExport,
@@ -723,8 +770,64 @@ impl Instrument {
                 Some(Row::MappingPick) => {}
                 Some(Row::MultiplayerMenu) => self.console_go(ConsoleScreen::Multiplayer, 0),
                 Some(Row::NumpadMenu) => self.console_go(ConsoleScreen::Numpad, 0),
+                Some(Row::NumpadCardsMenu) => self.console_go(ConsoleScreen::NumpadCards, 0),
                 Some(Row::NumpadCcBehaviorMenu) => self.console_go(ConsoleScreen::NumpadCcBehavior, 0),
                 Some(Row::NumpadRoutingMenu) => self.console_go(ConsoleScreen::NumpadRouting, 0),
+                Some(Row::NumpadSwapMenu) => {
+                    if self.console.numpad_fixed {
+                        self.console.message = Some("Select active card keys before swapping".into());
+                    } else {
+                        self.console.swap_target = (self.console.numpad_digit + 1) % crate::numpad::CARD_KEYS;
+                        self.console_go(ConsoleScreen::NumpadSwap, 0);
+                    }
+                }
+                Some(Row::NumpadSwapConfirm) => {
+                    match self.swap_numpad_card_keys(self.console.numpad_player, self.console.numpad_digit, self.console.swap_target) {
+                        Ok(()) => {
+                            self.console.events.push(ConsoleEvent::SettingsChanged);
+                            self.console_go(ConsoleScreen::NumpadRouting, 8);
+                            self.console.message = Some("Card keys swapped".into());
+                        }
+                        Err(error) => self.console.message = Some(error),
+                    }
+                }
+                Some(row @ (Row::CardCreate | Row::CardDuplicate | Row::CardRename)) => {
+                    let card = self.numpad_deck().cards.get(self.console.card_index);
+                    let (purpose, value) = match row {
+                        Row::CardCreate => (EditPurpose::CardCreate, String::new()),
+                        Row::CardDuplicate => (EditPurpose::CardDuplicate, card.map_or(String::new(), |card| card.name.clone())),
+                        _ => (EditPurpose::CardRename, card.map_or(String::new(), |card| card.name.clone())),
+                    };
+                    self.console.edit = Some(TextEdit { purpose, source: None, value });
+                    self.console.message = None;
+                }
+                Some(row @ (Row::CardActivate | Row::CardDelete | Row::CardMoveUp | Row::CardMoveDown | Row::CardAssign)) => {
+                    if let Some(card) = self.numpad_deck().cards.get(self.console.card_index).cloned() {
+                        if row == Row::CardDelete && !self.console.confirm_delete {
+                            self.console.confirm_delete = true;
+                            self.console.message = Some(format!("Press Enter again to delete '{}'", card.name));
+                            return;
+                        }
+                        self.console.confirm_delete = false;
+                        let result = match row {
+                            Row::CardActivate => self.select_numpad_card(card.id),
+                            Row::CardDelete => self.delete_numpad_card(card.id),
+                            Row::CardMoveUp => self.move_numpad_card(card.id, false),
+                            Row::CardMoveDown => self.move_numpad_card(card.id, true),
+                            _ => self.assign_numpad_card(card.id, 1 - card.player),
+                        };
+                        match result {
+                            Ok(()) => {
+                                self.console.card_index = self.numpad_deck().cards.iter().position(|c| c.id == card.id)
+                                    .unwrap_or_else(|| self.console.card_index.min(self.numpad_deck().cards.len() - 1));
+                                if row == Row::CardActivate { self.console.numpad_player = card.player; }
+                                self.console.message = None;
+                                self.console.events.push(ConsoleEvent::SettingsChanged);
+                            }
+                            Err(error) => self.console.message = Some(error),
+                        }
+                    }
+                }
                 Some(row @ (Row::NumpadName | Row::NumpadRgb)) => {
                     let appearance = self.numpad_appearance();
                     let pad = &appearance[self.console.numpad_player][self.console.numpad_digit];
@@ -741,7 +844,7 @@ impl Instrument {
                     Ok(()) => self.console.events.push(ConsoleEvent::SettingsChanged),
                     Err(error) => self.console.message = Some(error),
                 },
-                Some(Row::NumpadPlayer | Row::NumpadDigit | Row::NumpadKind
+                Some(Row::CardPick | Row::NumpadSwapTarget | Row::NumpadScope | Row::NumpadPlayer | Row::NumpadDigit | Row::NumpadKind
                     | Row::NumpadToggle | Row::NumpadOnSource | Row::NumpadOffSource
                     | Row::NumpadSendOn | Row::NumpadSendOff
                     | Row::NumpadChannel | Row::NumpadOutput) => { self.console_adjust(1); }
@@ -790,13 +893,32 @@ impl Instrument {
         let big = delta.abs() >= FAST_STEP;
         let sign = delta.signum();
         match row {
+            Row::NumpadSwapTarget => {
+                self.console.swap_target = (self.console.swap_target as i32 + sign)
+                    .rem_euclid(crate::numpad::CARD_KEYS as i32) as usize;
+                self.console.message = None;
+                true
+            }
+            Row::CardPick => {
+                let len = self.numpad_deck().cards.len();
+                self.console.card_index = (self.console.card_index as i32 + sign).rem_euclid(len as i32) as usize;
+                self.console.message = None;
+                true
+            }
+            Row::NumpadScope => {
+                self.console.numpad_fixed = !self.console.numpad_fixed;
+                self.console.numpad_digit = if self.console.numpad_fixed { crate::numpad::CARD_KEYS } else { 0 };
+                true
+            }
             Row::NumpadPlayer => {
                 self.console.numpad_player = 1 - self.console.numpad_player;
                 true
             }
             Row::NumpadDigit => {
-                self.console.numpad_digit = (self.console.numpad_digit as i32 + sign)
-                    .rem_euclid(crate::numpad::NUMPAD_KEYS as i32) as usize;
+                let start = if self.console.numpad_fixed { crate::numpad::CARD_KEYS } else { 0 };
+                let end = if self.console.numpad_fixed { crate::numpad::NUMPAD_KEYS } else { crate::numpad::CARD_KEYS };
+                self.console.numpad_digit = start + (self.console.numpad_digit as i32 - start as i32 + sign)
+                    .rem_euclid((end - start) as i32) as usize;
                 true
             }
             Row::NumpadChannel | Row::NumpadOutput => {
@@ -852,11 +974,14 @@ impl Instrument {
                 match row {
                     Row::NumpadKind => {
                         let current = match *binding { NumpadBinding::Disabled => 0, NumpadBinding::Note { .. } => 1,
-                            NumpadBinding::Cc { .. } => 2 };
-                        let kind = (current + sign).rem_euclid(3);
+                            NumpadBinding::Cc { .. } => 2, NumpadBinding::Bank { .. } => 3,
+                            NumpadBinding::Program { .. } => 4 };
+                        let kind = (current + sign).rem_euclid(5);
                         *binding = match kind {
                             1 => NumpadBinding::Note { note: 60, velocity: 127, toggle: false },
                             2 => NumpadBinding::Cc { controller: 20, on: 127, off: 0, toggle: false },
+                            3 => NumpadBinding::Bank { selection: MidiSelection::Next },
+                            4 => NumpadBinding::Program { selection: MidiSelection::Next },
                             _ => NumpadBinding::Disabled,
                         };
                         configs[player].sources[digit] = PadSources::default();
@@ -884,6 +1009,8 @@ impl Instrument {
                     }
                     Row::NumpadNumber => match binding {
                         NumpadBinding::Note { note, .. } => *note = (i32::from(*note) + delta).clamp(0, 127) as u8,
+                        NumpadBinding::Bank { selection } | NumpadBinding::Program { selection } =>
+                            *selection = selection.stepped(delta),
                         NumpadBinding::Cc { controller, .. } => {
                             let current = i32::from(*controller);
                             let target = (current + delta).clamp(0, 127);
@@ -930,7 +1057,7 @@ impl Instrument {
                     },
                     Row::NumpadSendOn => configs[player].cc_events[digit].on = !configs[player].cc_events[digit].on,
                     Row::NumpadSendOff => configs[player].cc_events[digit].off = !configs[player].cc_events[digit].off,
-                    Row::NumpadOnSource if !matches!(binding, NumpadBinding::Disabled) => {
+                    Row::NumpadOnSource if matches!(binding, NumpadBinding::Note { .. } | NumpadBinding::Cc { .. }) => {
                         let source = &mut configs[player].sources[digit].on;
                         *source = source.stepped(sign);
                     }
@@ -1076,7 +1203,9 @@ impl Instrument {
             }
             Row::KeyLabels | Row::KeyAlignment => {
                 if row == Row::KeyLabels {
-                    self.keyboard_display.note_labels = !self.keyboard_display.note_labels;
+                    let choices = crate::view_model::KeyLabels::ALL;
+                    let current = choices.iter().position(|labels| *labels == self.keyboard_display.labels).expect("key labels");
+                    self.keyboard_display.labels = choices[(current as i32 + sign).rem_euclid(choices.len() as i32) as usize];
                 } else {
                     self.keyboard_display.centered = !self.keyboard_display.centered;
                 }
@@ -1193,7 +1322,7 @@ impl Instrument {
                 }
                 true
             }
-            Row::RowOffsetsMenu | Row::ResetRowOffsets | Row::NumpadMenu | Row::NumpadCcBehaviorMenu | Row::NumpadRoutingMenu | Row::NumpadName | Row::NumpadRgb | Row::MultiplayerMenu | Row::MappingLoad | Row::MappingSaveAs | Row::MappingDuplicate | Row::MappingRename
+            Row::RowOffsetsMenu | Row::ResetRowOffsets | Row::NumpadMenu | Row::NumpadCcBehaviorMenu | Row::NumpadRoutingMenu | Row::NumpadSwapMenu | Row::NumpadSwapConfirm | Row::NumpadCardsMenu | Row::CardActivate | Row::CardCreate | Row::CardDuplicate | Row::CardRename | Row::CardDelete | Row::CardMoveUp | Row::CardMoveDown | Row::CardAssign | Row::NumpadName | Row::NumpadRgb | Row::MultiplayerMenu | Row::MappingLoad | Row::MappingSaveAs | Row::MappingDuplicate | Row::MappingRename
             | Row::MappingDelete | Row::MappingImport | Row::MappingExport => false,
             Row::Apply | Row::Reset | Row::Refresh | Row::Disconnect | Row::ApplyInput
             | Row::ResetInput | Row::LearnX | Row::LearnY => false,
@@ -1212,17 +1341,9 @@ impl Instrument {
             self.console.confirm_delete = false;
         }
         match key {
-            ConsoleKey::Digit(0) | ConsoleKey::Back => self.console_back(),
-            ConsoleKey::Left => {
-                if !self.console_adjust(-1) {
-                    self.console_back();
-                }
-            }
-            ConsoleKey::Right => {
-                if !self.console_adjust(1) {
-                    self.console_activate();
-                }
-            }
+            ConsoleKey::Back => self.console_back(),
+            ConsoleKey::Left => { self.console_adjust(-1); }
+            ConsoleKey::Right => { self.console_adjust(1); }
             ConsoleKey::Plus => {
                 self.console_adjust(FAST_STEP);
             }
@@ -1230,8 +1351,7 @@ impl Instrument {
                 self.console_adjust(-FAST_STEP);
             }
             ConsoleKey::Digit(digit) => {
-                // Menus are numbered from 1, so digit n addresses entry n - 1.
-                let index = usize::from(digit) - 1;
+                let index = if digit == 0 { 9 } else { usize::from(digit) - 1 };
                 if index < len {
                     self.console.cursor = index;
                     self.console_activate();
@@ -1331,8 +1451,7 @@ impl Instrument {
                     Row::MappingDelete => entry("Delete", None, false, false),
                     Row::MappingImport => entry("Import file...", None, false, false),
                     Row::MappingExport => entry("Export file...", None, false, false),
-                    Row::KeyLabels => entry("Note keys", Some(
-                        if self.keyboard_display.note_labels { "Notes" } else { "Physical keys" }.into()), true, false),
+                    Row::KeyLabels => entry("Key labels", Some(self.keyboard_display.labels.label().into()), true, false),
                     Row::KeyAlignment => entry("Alignment", Some(
                         if self.keyboard_display.centered { "Centered" } else { "Top left" }.into()), true, false),
                     Row::KeyProfile => entry("Keyboard profile", Some(self.keyboard_display.profile.label().into()), true, false),
@@ -1343,16 +1462,36 @@ impl Instrument {
                         Some(self.keyboard_display.color_scheme.name().into()), true, false),
                     Row::MultiplayerMenu => entry("Multiplayer", None, false, false),
                     Row::NumpadMenu => entry("Numpad MIDI", None, false, false),
+                    Row::NumpadCardsMenu => entry("Keypad cards", None, false, false),
+                    Row::NumpadScope => entry("Editor", Some(if self.console.numpad_fixed { "Fixed keys" } else { "Active card keys" }.into()), true, false),
+                    Row::CardPick => entry("Card", self.numpad_deck().cards.get(self.console.card_index)
+                        .map(|card| format!("{} (KB{})", card.name, card.player + 1)), true, false),
+                    Row::CardActivate => entry("Activate / edit card", None, false, false),
+                    Row::CardCreate => entry("New card (current KB)", None, false, false),
+                    Row::CardDuplicate => entry("Duplicate to current KB", None, false, false),
+                    Row::CardRename => entry("Rename card", None, false, false),
+                    Row::CardDelete => entry("Delete card", None, false, false),
+                    Row::CardMoveUp => entry("Move card up", None, false, false),
+                    Row::CardMoveDown => entry("Move card down", None, false, false),
+                    Row::CardAssign => entry("Transfer to other KB", None, false, false),
                     Row::NumpadCcBehaviorMenu => entry("CC behavior", None, false, false),
                     Row::NumpadRoutingMenu => entry("Numpad routing & look", None, false, false),
+                    Row::NumpadSwapMenu => entry("Swap card keys", None, false, false),
+                    Row::NumpadSwapTarget => entry("Swap with key",
+                        Some(crate::numpad::numpad_key_label(self.console.swap_target)), true, false),
+                    Row::NumpadSwapConfirm => entry("Confirm swap",
+                        Some(format!("{} <-> {}", crate::numpad::numpad_key_label(self.console.numpad_digit),
+                            crate::numpad::numpad_key_label(self.console.swap_target))), false, false),
                     Row::NumpadPlayer => entry("Keyboard", Some(format!("KB{}", self.console.numpad_player + 1)), true, false),
                     Row::NumpadDigit => entry("Key", Some(crate::numpad::numpad_key_label(self.console.numpad_digit)), true, false),
                     Row::NumpadChannel => entry("MIDI channel",
                         Some(self.numpad_routes()[self.console.numpad_player].channel
                             .map_or_else(|| "Keyboard".into(), |channel| channel.to_string())), true, false),
                     Row::NumpadOutput => entry("MIDI output",
-                        Some(self.numpad_routes()[self.console.numpad_player].destination
-                            .clone().unwrap_or_else(|| "Keyboard".into())), true, false),
+                        Some(if cfg!(target_os = "linux") { self.numpad_routes()[self.console.numpad_player].destination.clone()
+                            .unwrap_or_else(|| format!("Follow KB{}", self.console.numpad_player + 1)) }
+                            else { self.numpad_routes()[self.console.numpad_player].destination
+                                .clone().unwrap_or_else(|| "Keyboard".into()) }), true, false),
                     Row::NumpadName | Row::NumpadColor | Row::NumpadRgb => {
                         let appearance = self.numpad_appearance();
                         let pad = &appearance[self.console.numpad_player][self.console.numpad_digit];
@@ -1397,9 +1536,12 @@ impl Instrument {
                         let (label, value) = match (*row, binding) {
                             (Row::NumpadKind, value) => ("Action", match value {
                                 NumpadBinding::Disabled => "Disabled", NumpadBinding::Note { .. } => "Note", NumpadBinding::Cc { .. } => "CC",
+                                NumpadBinding::Bank { .. } => "Bank", NumpadBinding::Program { .. } => "Program",
                             }.into()),
                             (Row::NumpadNumber, NumpadBinding::Note { note, .. }) => ("Note number", note.to_string()),
                             (Row::NumpadNumber, NumpadBinding::Cc { controller, .. }) => ("CC number", controller.to_string()),
+                            (Row::NumpadNumber, NumpadBinding::Bank { selection }) => ("Bank selection", selection.label()),
+                            (Row::NumpadNumber, NumpadBinding::Program { selection }) => ("Program selection", selection.label()),
                             (Row::NumpadOn, NumpadBinding::Note { velocity, .. }) => ("Velocity", velocity.to_string()),
                             (Row::NumpadOn, NumpadBinding::Cc { on, .. }) => ("On value", on.to_string()),
                             (Row::NumpadOff, NumpadBinding::Cc { off, .. }) => ("Off value", off.to_string()),
@@ -1429,9 +1571,9 @@ impl Instrument {
         };
         let message = self.console.message.clone().or_else(|| match self.console.screen {
             ConsoleScreen::MidiOut if self.console.pending.is_none() =>
-                Some("Select Bow, Pad or Guitar to map output".to_string()),
+                Some("Select Bow, Pad, Guitar or Pad Hold to map output".to_string()),
             ConsoleScreen::MidiIn if !self.mode_for_source(ControlSource::Pmp).is_touch_gated() =>
-                Some("Select Bow, Pad or Guitar to map PMP input".to_string()),
+                Some("Select Bow, Pad, Guitar or Pad Hold to map PMP input".to_string()),
             _ => None,
         });
         let mut footer = match self.console.screen {
@@ -1443,6 +1585,24 @@ impl Instrument {
             ],
             ConsoleScreen::NumpadCcBehavior => vec![format!("KB{} / key {}",
                 self.console.numpad_player + 1, crate::numpad::numpad_key_label(self.console.numpad_digit))],
+            ConsoleScreen::Numpad => vec![
+                "0 Editor: choose Fixed keys to map /, *, -, +, Home and End.".into(),
+                "Fixed keys do not change between cards.".into(),
+            ],
+            ConsoleScreen::NumpadRouting => {
+                let mut hints = vec![
+                    "8 Editor: Fixed keys; 4 Key selects /, *, Home or End.".into(),
+                    "5 Name and 6-7 Color edit the selected key, independent of cards.".into(),
+                ];
+                if cfg!(target_os = "linux") {
+                    hints.push(format!("Choose Follow KB{} or an independent keypad output.",
+                        self.console.numpad_player + 1));
+                }
+                hints
+            }
+            ConsoleScreen::NumpadSwap => vec![format!("Source: KB{} key {} in active card. Backspace cancels.",
+                self.console.numpad_player + 1, crate::numpad::numpad_key_label(self.console.numpad_digit))],
+            ConsoleScreen::NumpadCards => vec![format!("New / duplicate target: KB{} (change in Numpad MIDI).", self.console.numpad_player + 1)],
             ConsoleScreen::Surface => vec![
                 "1-3 Bow response / borders; 4-6 controller source / axis inversions.".into(),
             ],
@@ -1476,14 +1636,21 @@ impl Instrument {
                 EditPurpose::ExportFile => "export path",
                 EditPurpose::NumpadName => "key name (blank = automatic)",
                 EditPurpose::NumpadRgb => "RGB hex RRGGBB (blank = default)",
+                EditPurpose::CardCreate => "new card name",
+                EditPurpose::CardDuplicate => "duplicate card name",
+                EditPurpose::CardRename => "rename card",
             }.to_string(), edit.value.clone())),
             preview: self.console_preview(),
+            numpad_card_names: self.numpad_deck().selected.map(|id| self.numpad_deck().cards.iter()
+                .find(|card| card.id == id).map_or_else(String::new, |card| card.name.clone())),
         }
     }
 
     fn console_preview(&self) -> ConsolePreview {
         if !self.console.active {
-            return if self.console.show_scale_types {
+            return if let Some(player) = self.console.preview_numpad_player {
+                self.numpad_cards_preview(Some(player), self.numpad_deck().selected[player])
+            } else if self.console.show_scale_types {
                 self.scale_type_preview()
             } else {
                 ConsolePreview::play_modes(self.editor_mode())
@@ -1492,6 +1659,10 @@ impl Instrument {
         let rows = self.rows();
         let selected_row = rows.get(self.console.cursor).copied();
         let (title, entries, selected) = match self.console.screen {
+            ConsoleScreen::NumpadCards => {
+                let card = &self.numpad_deck().cards[self.console.card_index.min(self.numpad_deck().cards.len() - 1)];
+                return self.numpad_cards_preview(None, card.id);
+            }
             _ if selected_row == Some(Row::MappingSource) => (
                 "CONTROLLER MAPPING", ControlSource::ALL.iter().map(ToString::to_string).collect(),
                 self.console.mapping_source.index(),
@@ -1547,8 +1718,9 @@ impl Instrument {
                 ("SAVED CONFIGURATIONS/PRESETS", entries, self.console.mapping_selected)
             }
             ConsoleScreen::Keyboard if selected_row == Some(Row::KeyLabels) => {
-                ("KEY LABELS", vec!["Physical keys".into(), "Note names".into()],
-                    usize::from(self.keyboard_display.note_labels))
+                let labels = crate::view_model::KeyLabels::ALL;
+                ("KEY LABELS", labels.iter().map(|label| label.label().into()).collect(),
+                    labels.iter().position(|label| *label == self.keyboard_display.labels).expect("key labels"))
             }
             ConsoleScreen::Keyboard if selected_row == Some(Row::KeyColors) => {
                 let schemes = crate::view_model::KeyColorScheme::ALL;
@@ -1581,6 +1753,16 @@ impl Instrument {
             }
         };
         ConsolePreview { title: title.into(), entries, selected }
+    }
+
+    fn numpad_cards_preview(&self, player: Option<usize>, selected_id: u64) -> ConsolePreview {
+        let cards: Vec<_> = self.numpad_deck().cards.iter()
+            .filter(|card| player.is_none_or(|player| card.player == player)).collect();
+        ConsolePreview {
+            title: player.map_or_else(|| "KEYPAD CARDS".into(), |player| format!("KB{} KEYPAD CARDS", player + 1)),
+            entries: cards.iter().map(|card| format!("KB{}: {}", card.player + 1, card.name)).collect(),
+            selected: cards.iter().position(|card| card.id == selected_id).unwrap_or(0),
+        }
     }
 
     fn scale_type_preview(&self) -> ConsolePreview {
@@ -1617,13 +1799,15 @@ impl Row {
             Self::MappingSaveAs => "Save as", Self::MappingDuplicate => "Duplicate",
             Self::MappingRename => "Rename", Self::MappingDelete => "Delete",
             Self::MappingImport => "Import file", Self::MappingExport => "Export file",
-            Self::KeyLabels => "Note keys", Self::KeyAlignment => "Alignment",
+            Self::KeyLabels => "Key labels", Self::KeyAlignment => "Alignment",
             Self::KeyProfile => "Keyboard profile", Self::KeyLegends => "Key legends",
             Self::KeySaturation => "Color intensity",
             Self::KeyColors => "Color scheme",
             Self::MultiplayerMenu | Self::MultiplayerEnabled => "Multiplayer",
             Self::NumpadMenu => "Numpad MIDI", Self::NumpadPlayer => "Keyboard",
             Self::NumpadRoutingMenu => "Numpad routing & look",
+            Self::NumpadSwapMenu => "Swap card keys", Self::NumpadSwapTarget => "Swap with key",
+            Self::NumpadSwapConfirm => "Confirm swap",
             Self::NumpadDigit => "Key",
             Self::NumpadKind => "Action", Self::NumpadNumber => "Number",
             Self::NumpadOn => "On value", Self::NumpadOff => "Off value",
@@ -1633,6 +1817,12 @@ impl Row {
             Self::NumpadOnSource => "On source", Self::NumpadOffSource => "Off source",
             Self::NumpadChannel => "MIDI channel", Self::NumpadOutput => "MIDI output",
             Self::NumpadName => "Key name", Self::NumpadColor => "Key color", Self::NumpadRgb => "Custom RGB",
+            Self::NumpadCardsMenu => "Keypad cards", Self::NumpadScope => "Editor",
+            Self::CardPick => "Card", Self::CardActivate => "Activate / edit card",
+            Self::CardCreate => "New card", Self::CardDuplicate => "Duplicate card",
+            Self::CardRename => "Rename card", Self::CardDelete => "Delete card",
+            Self::CardMoveUp => "Move card up", Self::CardMoveDown => "Move card down",
+            Self::CardAssign => "Transfer card",
             Self::PlayerOneMode => "KB1 / Touchpad mode",
             Self::PlayerTwoMode => "KB2 / PMP mode",
             Self::PlayerOneChannel => "KB1 channel",
@@ -1651,6 +1841,124 @@ mod tests {
     struct SilentMidi;
 
     #[test]
+    fn zero_activates_tenth_entry_and_arrows_only_adjust_values() {
+        let mut instrument = Instrument::new(Box::new(SilentMidi));
+        instrument.set_console_active(true);
+        instrument.console_go(ConsoleScreen::Numpad, 0);
+        assert_eq!(instrument.console_view().entries.len(), 10);
+        instrument.console_input(ConsoleKey::Digit(0));
+        assert_eq!(instrument.console.screen, ConsoleScreen::Numpad);
+        assert_eq!(instrument.console.cursor, 9);
+        assert!(instrument.console.numpad_fixed);
+        assert_eq!(instrument.console_view().entries[9].value.as_deref(), Some("Fixed keys"));
+        instrument.console_input(ConsoleKey::Digit(0));
+        assert!(!instrument.console.numpad_fixed);
+
+        instrument.console_go(ConsoleScreen::Keyboard, 0);
+        let display = instrument.keyboard_display();
+        instrument.console_input(ConsoleKey::Right);
+        assert_ne!(instrument.keyboard_display(), display);
+        instrument.console_input(ConsoleKey::Left);
+        assert_eq!(instrument.keyboard_display(), display);
+        instrument.console_input(ConsoleKey::Back);
+        assert_eq!(instrument.console.screen, ConsoleScreen::Root);
+        instrument.console_input(ConsoleKey::Right);
+        instrument.console_input(ConsoleKey::Left);
+        assert_eq!(instrument.console.screen, ConsoleScreen::Root);
+        instrument.console_input(ConsoleKey::Digit(0));
+        assert_eq!(instrument.console.screen, ConsoleScreen::Root);
+    }
+
+    #[test]
+    fn terminal_focus_preserves_submenu_cursor_and_unapplied_mapping() {
+        use crate::output_guard::OutputGuard;
+        let mut instrument = Instrument::new(Box::new(OutputGuard::new(Box::new(SilentMidi))));
+        instrument.set_bow_mode(BowModeView::Pad);
+        instrument.set_console_active(true);
+        instrument.console_go(ConsoleScreen::MidiOut, 0);
+        instrument.console_input(ConsoleKey::Right);
+        let pending = instrument.console.pending;
+        assert_ne!(pending, Some(instrument.output_mapping(BowModeView::Pad)));
+        let before = instrument.console_view();
+        instrument.toggle_console();
+        assert!(!instrument.console_active());
+        instrument.console_input(ConsoleKey::Back);
+        instrument.toggle_console();
+        assert_eq!(instrument.console_view(), before);
+        assert_eq!(instrument.console.pending, pending);
+        instrument.console_input(ConsoleKey::Enter);
+        assert_eq!(instrument.output_mapping(BowModeView::Pad), pending.unwrap());
+    }
+
+    #[test]
+    fn card_context_tracks_selection_names_keyboard_assignment_and_reordering() {
+        let mut instrument = Instrument::new(Box::new(SilentMidi));
+        let mut deck = instrument.numpad_deck().clone();
+        deck.cards[0].name = "First".into();
+        deck.cards[1].name = "Second".into();
+        instrument.set_numpad_deck(deck).unwrap();
+        let next = instrument.create_numpad_card("Next".into(), 0, None).unwrap();
+        instrument.set_console_active(true);
+        instrument.console_go(ConsoleScreen::NumpadCards, 0);
+        instrument.console_input(ConsoleKey::Minus);
+        for cursor in [0, 1, 4, 6, 7, 8] {
+            instrument.console.cursor = cursor;
+            let preview = instrument.console_view().preview;
+            assert_eq!(preview.title, "KEYPAD CARDS");
+            assert_eq!(preview.entries, ["KB1: First", "KB2: Second", "KB1: Next"]);
+            assert_eq!(preview.selected, 2);
+        }
+        instrument.console.cursor = 6;
+        instrument.console_input(ConsoleKey::Enter);
+        let preview = instrument.console_view().preview;
+        assert_eq!(preview.entries, ["KB1: First", "KB1: Next", "KB2: Second"]);
+        assert_eq!(preview.selected, 1);
+        instrument.rename_numpad_card(next, "Renamed".into()).unwrap();
+        instrument.console.cursor = 8;
+        instrument.console_input(ConsoleKey::Enter);
+        assert_eq!(instrument.console_view().preview.entries[1], "KB2: Renamed");
+        instrument.console.cursor = 7;
+        instrument.console_input(ConsoleKey::Enter);
+        let preview = instrument.console_view().preview;
+        assert_eq!(preview.entries, ["KB1: First", "KB2: Second", "KB2: Renamed"]);
+        assert_eq!(preview.selected, 2);
+    }
+
+    #[test]
+    fn page_keys_show_cards_for_the_originating_keyboard_and_highlight_wraparound() {
+        let mut instrument = Instrument::new(Box::new(SilentMidi));
+        instrument.primary_keyboard.raw_device_name = Some("keyboard".into());
+        instrument.secondary_keyboard.raw_device_name = Some("keyboard2".into());
+        let mut deck = instrument.numpad_deck().clone();
+        deck.cards[0].name = "First".into();
+        deck.cards[1].name = "Second".into();
+        let first = deck.selected;
+        instrument.set_numpad_deck(deck).unwrap();
+        instrument.create_numpad_card("Next".into(), 0, None).unwrap();
+        instrument.create_numpad_card("Other".into(), 1, None).unwrap();
+        instrument.select_numpad_card(first[0]).unwrap();
+        instrument.select_numpad_card(first[1]).unwrap();
+        for selected in [1, 0] {
+            instrument.process_key_event("keyboard", 0x22, crate::KeyPressState::Down);
+            instrument.process_key_event("keyboard", 0x22, crate::KeyPressState::Up);
+            let preview = instrument.console_view().preview;
+            assert_eq!(preview.title, "KB1 KEYPAD CARDS");
+            assert_eq!(preview.entries, ["KB1: First", "KB1: Next"]);
+            assert_eq!(preview.selected, selected);
+        }
+        instrument.process_key_event("keyboard2", 0x21, crate::KeyPressState::Down);
+        instrument.process_key_event("keyboard2", 0x21, crate::KeyPressState::Up);
+        let preview = instrument.console_view().preview;
+        assert_eq!(preview.title, "KB2 KEYPAD CARDS");
+        assert_eq!(preview.entries, ["KB2: Second", "KB2: Other"]);
+        assert_eq!(preview.selected, 1);
+        instrument.cycle_scale_type(1);
+        assert_eq!(instrument.console_view().preview.title, "SCALE / MODE");
+        instrument.set_bow_mode(BowModeView::Pad);
+        assert_eq!(instrument.console_view().preview.title, "PLAY MODE");
+    }
+
+    #[test]
     fn root_shortcuts_and_back_paths_keep_their_original_destinations() {
         let screens = [
             ConsoleScreen::PlayMode, ConsoleScreen::Sound, ConsoleScreen::Surface,
@@ -1661,7 +1969,7 @@ mod tests {
             let mut instrument = Instrument::new(Box::new(SilentMidi));
             instrument.set_bow_mode(mode);
             instrument.set_console_active(true);
-            for back in [ConsoleKey::Back, ConsoleKey::Digit(0)] {
+            for back in [ConsoleKey::Back] {
                 for (index, screen) in screens.iter().enumerate() {
                     instrument.console_input(ConsoleKey::Digit(index as u8 + 1));
                     assert_eq!(instrument.console.screen, *screen);
@@ -1696,17 +2004,17 @@ mod tests {
             instrument.console_input(ConsoleKey::Back);
             assert_eq!(instrument.console.screen, ConsoleScreen::Keyboard);
             assert_eq!(instrument.console.cursor, usize::from(digit - 1));
-            instrument.console_input(ConsoleKey::Left);
+            instrument.console_input(ConsoleKey::Back);
             assert_eq!(instrument.console.screen, ConsoleScreen::Root);
             assert_eq!(instrument.console.cursor, 7);
         }
-        instrument.console_input(ConsoleKey::Right);
+        instrument.console_input(ConsoleKey::Enter);
         let original = instrument.keyboard_display().profile;
         instrument.console_input(ConsoleKey::Down);
         instrument.console_input(ConsoleKey::Down);
         instrument.console_input(ConsoleKey::Right);
         assert_ne!(instrument.keyboard_display().profile, original);
-        instrument.console_input(ConsoleKey::Left);
+        instrument.console_input(ConsoleKey::Minus);
         assert_eq!(instrument.keyboard_display().profile, original);
         assert_eq!(instrument.console.screen, ConsoleScreen::Keyboard);
     }
@@ -1779,24 +2087,60 @@ mod tests {
     }
 
     #[test]
+    fn card_menu_creates_activates_and_confirms_deletion() {
+        let mut instrument = Instrument::new(Box::new(SilentMidi));
+        instrument.set_console_active(true);
+        instrument.console_go(ConsoleScreen::NumpadCards, 2);
+        instrument.console_input(ConsoleKey::Enter);
+        for ch in "Drums".chars() { instrument.console_edit_key(EditKey::Char(ch)); }
+        instrument.console_edit_key(EditKey::Enter);
+        let id = instrument.numpad_deck().cards[instrument.console.card_index].id;
+        instrument.console.cursor = 1;
+        instrument.console_input(ConsoleKey::Enter);
+        assert_eq!(instrument.numpad_deck().selected[0], id);
+        assert_eq!(instrument.console_view().numpad_card_names[0], "Drums");
+        instrument.console.cursor = 5;
+        instrument.console_input(ConsoleKey::Enter);
+        assert!(instrument.numpad_deck().cards.iter().any(|card| card.id == id));
+        instrument.console_input(ConsoleKey::Enter);
+        assert!(!instrument.numpad_deck().cards.iter().any(|card| card.id == id));
+        assert!(instrument.take_console_events().contains(&ConsoleEvent::SettingsChanged));
+    }
+
+    #[test]
+    fn keypad_editor_switches_between_card_and_fixed_key_ranges() {
+        let mut instrument = Instrument::new(Box::new(SilentMidi));
+        instrument.set_console_active(true);
+        instrument.console_go(ConsoleScreen::Numpad, 9);
+        instrument.console_input(ConsoleKey::Enter);
+        assert_eq!(instrument.console.numpad_digit, crate::numpad::CARD_KEYS);
+        instrument.console.cursor = 1;
+        instrument.console_input(ConsoleKey::Minus);
+        assert_eq!(instrument.console.numpad_digit, crate::numpad::NUMPAD_KEYS - 1);
+        instrument.console.cursor = 9;
+        instrument.console_input(ConsoleKey::Enter);
+        assert_eq!(instrument.console.numpad_digit, 0);
+    }
+
+    #[test]
     fn numpad_cc_number_skips_conflicts_in_both_directions() {
         let mut instrument = Instrument::new(Box::new(SilentMidi));
         let mut configs = [crate::numpad::NumpadConfig::default(); 2];
         configs[0].keys[0] = NumpadBinding::Cc { controller: 20, on: 100, off: 0, toggle: false };
-        configs[0].keys[1] = NumpadBinding::Cc { controller: 21, on: 90, off: 5, toggle: true };
-        configs[1].keys[0] = NumpadBinding::Cc { controller: 19, on: 100, off: 0, toggle: false };
+        configs[0].keys[1] = NumpadBinding::Cc { controller: 31, on: 90, off: 5, toggle: true };
+        configs[0].keys[2] = NumpadBinding::Cc { controller: 21, on: 100, off: 0, toggle: false };
         instrument.set_numpad_configs(configs).unwrap();
         instrument.set_console_active(true);
         instrument.console_input(ConsoleKey::Digit(8));
         instrument.console_input(ConsoleKey::Digit(8));
         instrument.console_input(ConsoleKey::Digit(2));
         instrument.console_input(ConsoleKey::Digit(4));
-        instrument.console_input(ConsoleKey::Left);
+        instrument.console_input(ConsoleKey::Minus);
         assert_eq!(instrument.numpad_configs()[0].keys[1],
-            NumpadBinding::Cc { controller: 18, on: 90, off: 5, toggle: true });
+            NumpadBinding::Cc { controller: 19, on: 90, off: 5, toggle: true });
         instrument.console_input(ConsoleKey::Right);
         assert_eq!(instrument.numpad_configs()[0].keys[1],
-            NumpadBinding::Cc { controller: 21, on: 90, off: 5, toggle: true });
+            NumpadBinding::Cc { controller: 22, on: 90, off: 5, toggle: true });
     }
 
     #[test]
@@ -1805,14 +2149,14 @@ mod tests {
         let mut configs = [crate::numpad::NumpadConfig::default(); 2];
         configs[0].keys[0] = NumpadBinding::Cc { controller: 0, on: 127, off: 0, toggle: false };
         configs[0].keys[1] = NumpadBinding::Cc { controller: 3, on: 127, off: 0, toggle: false };
-        configs[1].keys[0] = NumpadBinding::Cc { controller: 2, on: 127, off: 0, toggle: false };
+        configs[0].keys[2] = NumpadBinding::Cc { controller: 2, on: 127, off: 0, toggle: false };
         instrument.set_numpad_configs(configs).unwrap();
         instrument.set_console_active(true);
         instrument.console_input(ConsoleKey::Digit(8));
         instrument.console_input(ConsoleKey::Digit(8));
         instrument.console_input(ConsoleKey::Digit(2));
         instrument.console_input(ConsoleKey::Digit(4));
-        instrument.console_input(ConsoleKey::Left);
+        instrument.console_input(ConsoleKey::Minus);
         assert_eq!(instrument.numpad_configs()[0].keys[1], configs[0].keys[1]);
         assert_eq!(instrument.console.message.as_deref(), Some("No available CC in this direction"));
         instrument.console_input(ConsoleKey::Right);
@@ -1870,9 +2214,16 @@ mod tests {
         instrument.console_input(ConsoleKey::Digit(3));
         assert_eq!(instrument.numpad_routes()[0].channel, Some(1));
         assert_eq!(instrument.numpad_routes()[0].destination.as_deref(), Some("Test output"));
+        assert_eq!(instrument.console_view().entries[2].value.as_deref(), Some("Test output"));
         instrument.console_input(ConsoleKey::Digit(1));
+        assert_eq!(instrument.console_view().entries[2].value.as_deref(),
+            Some(if cfg!(target_os = "linux") { "Follow KB2" } else { "Keyboard" }));
         instrument.console_input(ConsoleKey::Digit(2));
         assert_eq!(instrument.numpad_routes()[1].channel, Some(1));
+        assert_eq!(instrument.numpad_routes()[1].destination, None);
+        instrument.console_input(ConsoleKey::Digit(3));
+        assert_eq!(instrument.numpad_routes()[1].destination.as_deref(), Some("Test output"));
+        instrument.console_input(ConsoleKey::Digit(3));
         assert_eq!(instrument.numpad_routes()[1].destination, None);
         assert!(instrument.take_console_events().contains(&ConsoleEvent::SettingsChanged));
     }
@@ -1903,6 +2254,90 @@ mod tests {
         instrument.console_edit_key(EditKey::Enter);
         assert!(instrument.console_editing());
         assert!(instrument.console.message.as_deref().unwrap().contains("six hexadecimal"));
+    }
+
+    #[test]
+    fn fixed_key_editor_changes_binding_name_and_color_independently_of_cards() {
+        use crate::numpad::{NumpadBinding, CARD_KEYS};
+        let mut instrument = Instrument::new(Box::new(SilentMidi));
+        instrument.set_console_active(true);
+        for digit in [8, 8, 0, 3, 3] { instrument.console_input(ConsoleKey::Digit(digit)); }
+        assert!(matches!(instrument.numpad_configs()[0].keys[CARD_KEYS], NumpadBinding::Cc { .. }));
+        instrument.console_input(ConsoleKey::Back);
+        instrument.console_input(ConsoleKey::Digit(9));
+        instrument.console_input(ConsoleKey::Digit(5));
+        for ch in "Slash".chars() { instrument.console_edit_key(EditKey::Char(ch)); }
+        instrument.console_edit_key(EditKey::Enter);
+        instrument.console_input(ConsoleKey::Digit(6));
+        let appearance = instrument.numpad_appearance()[0][CARD_KEYS].clone();
+        assert_eq!(appearance.name, "Slash");
+        assert!(appearance.color.is_some());
+        let mut deck = instrument.numpad_deck().clone();
+        let mut second = deck.cards[0].clone();
+        second.id = 3;
+        second.name = "Other".into();
+        deck.cards.push(second);
+        deck.selected[0] = 3;
+        instrument.set_numpad_deck(deck).unwrap();
+        assert_eq!(instrument.numpad_appearance()[0][CARD_KEYS], appearance);
+        assert!(matches!(instrument.numpad_configs()[0].keys[CARD_KEYS], NumpadBinding::Cc { .. }));
+        assert_eq!(instrument.numpad_appearance()[1][CARD_KEYS], Default::default());
+    }
+
+    #[test]
+    fn keypad_editor_exposes_bank_and_program_actions_and_selections() {
+        let mut instrument = Instrument::new(Box::new(SilentMidi));
+        instrument.set_console_active(true);
+        instrument.console_go(ConsoleScreen::Numpad, 0);
+        for _ in 0..3 { instrument.console_input(ConsoleKey::Digit(3)); }
+        assert_eq!(instrument.console_view().entries[2].value.as_deref(), Some("Bank"));
+        assert_eq!(instrument.console_view().entries[3].value.as_deref(), Some("Next"));
+        instrument.console_input(ConsoleKey::Down);
+        instrument.console_input(ConsoleKey::Left);
+        assert_eq!(instrument.console_view().entries[3].value.as_deref(), Some("Previous"));
+        instrument.console_input(ConsoleKey::Right);
+        instrument.console_input(ConsoleKey::Right);
+        assert_eq!(instrument.console_view().entries[3].value.as_deref(), Some("0"));
+        instrument.console_input(ConsoleKey::Digit(3));
+        assert_eq!(instrument.console_view().entries[2].value.as_deref(), Some("Program"));
+        assert!(instrument.take_console_events().contains(&ConsoleEvent::SettingsChanged));
+    }
+
+    #[test]
+    fn swapping_card_keys_requires_confirmation_and_preserves_fixed_keys() {
+        use crate::numpad::{NumpadBinding, ValueSource, CARD_KEYS};
+        let mut instrument = Instrument::new(Box::new(SilentMidi));
+        let mut deck = instrument.numpad_deck().clone();
+        deck.cards[0].config.keys[0] = NumpadBinding::Cc { controller: 33, on: 100, off: 0, toggle: false };
+        deck.cards[0].config.sources[0].on = ValueSource::X;
+        deck.cards[0].config.cc_events[0].off = true;
+        deck.cards[0].appearance[0].name = "First".into();
+        deck.cards[0].appearance[0].color = Some([1, 2, 3]);
+        let original = deck.clone();
+        instrument.set_numpad_deck(deck).unwrap();
+        instrument.set_console_active(true);
+        for digit in [8, 9, 9] { instrument.console_input(ConsoleKey::Digit(digit)); }
+        assert_eq!(instrument.console.screen, ConsoleScreen::NumpadSwap);
+        instrument.console_input(ConsoleKey::Back);
+        assert_eq!(instrument.numpad_deck(), &original);
+        instrument.console_input(ConsoleKey::Digit(9));
+        instrument.console_input(ConsoleKey::Digit(2));
+        let swapped = instrument.numpad_deck();
+        assert_eq!(swapped.cards[0].config.keys[1], original.cards[0].config.keys[0]);
+        assert_eq!(swapped.cards[0].config.sources[1], original.cards[0].config.sources[0]);
+        assert_eq!(swapped.cards[0].config.cc_events[1], original.cards[0].config.cc_events[0]);
+        assert_eq!(swapped.cards[0].appearance[1], original.cards[0].appearance[0]);
+        assert_eq!(swapped.cards[0].appearance[0], original.cards[0].appearance[1]);
+        assert_eq!(swapped.cards[1], original.cards[1]);
+        assert_eq!(swapped.fixed, original.fixed);
+        assert_eq!(swapped.fixed_appearance, original.fixed_appearance);
+        assert!(instrument.take_console_events().contains(&ConsoleEvent::SettingsChanged));
+        assert!(instrument.swap_numpad_card_keys(0, 0, 0).is_err());
+        assert!(instrument.swap_numpad_card_keys(0, 0, CARD_KEYS).is_err());
+        instrument.console_input(ConsoleKey::Digit(8));
+        instrument.console_input(ConsoleKey::Digit(9));
+        assert_eq!(instrument.console.screen, ConsoleScreen::NumpadRouting);
+        assert!(instrument.console.message.as_deref().unwrap().contains("active card"));
     }
 
     impl MidiPort for SilentMidi {
@@ -1954,6 +2389,7 @@ mod tests {
         instrument.set_bow_mode(BowModeView::Pad);
         instrument.toggle_console();
         instrument.toggle_console();
+        instrument.console_input(ConsoleKey::Back);
         instrument.console_input(ConsoleKey::Digit(4));
         instrument.console_input(ConsoleKey::Digit(8));
         assert!(instrument.console_view().entries.iter().all(|entry| !entry.label.starts_with("Multitouch")));
@@ -1995,7 +2431,7 @@ mod tests {
         assert_ne!(instrument.keyboard_display().profile, original.profile);
         assert!(instrument.take_console_events().contains(&ConsoleEvent::SettingsChanged));
 
-        instrument.console_input(ConsoleKey::Digit(0));
+        instrument.console_input(ConsoleKey::Back);
         instrument.console_input(ConsoleKey::Digit(7));
         instrument.console_input(ConsoleKey::Digit(3));
         assert!(instrument.console_editing(), "Save as must open its prompt immediately");
@@ -2021,13 +2457,13 @@ mod tests {
         instrument.console_input(ConsoleKey::Right);
         assert_eq!(instrument.layout_preset(), LayoutPreset::Computharp);
         instrument.console_input(ConsoleKey::Down);
-        instrument.console_input(ConsoleKey::Left);
+        instrument.console_input(ConsoleKey::Minus);
         assert_eq!((instrument.h_rule, instrument.v_rule), (-1, 3));
         instrument.console_input(ConsoleKey::Right);
         assert_eq!(instrument.h_rule, 1);
         instrument.set_rules(1, 1).unwrap();
         instrument.console_input(ConsoleKey::Down);
-        instrument.console_input(ConsoleKey::Left);
+        instrument.console_input(ConsoleKey::Minus);
         assert_eq!(instrument.v_rule, -1);
         instrument.console_input(ConsoleKey::Right);
         assert_eq!(instrument.v_rule, 1);
@@ -2053,7 +2489,7 @@ mod tests {
         assert!(instrument.take_console_events().contains(&ConsoleEvent::SettingsChanged));
         instrument.console_input(ConsoleKey::Digit(6));
         assert_eq!(instrument.row_offsets, [0; 5]);
-        instrument.console_input(ConsoleKey::Digit(0));
+        instrument.console_input(ConsoleKey::Back);
         assert_eq!(instrument.console_view().breadcrumb, "computharp > music");
     }
 

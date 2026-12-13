@@ -143,6 +143,7 @@ impl Instrument {
             if mode == BowModeView::Off { self.midi_port.restore_keyboard_controls(); }
         }
         self.multiplayer.enabled = enabled;
+        self.clear_numpad_selections();
         Ok(())
     }
 

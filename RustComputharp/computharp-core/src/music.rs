@@ -41,6 +41,13 @@ impl AbsNotes {
         }
     }
 
+    /// Chromatic degrees relative to the major-scale intervals of the tonic.
+    pub fn scale_degree(self, tonic: AbsNotes) -> Option<&'static str> {
+        if self == Self::NaN || tonic == Self::NaN { return None; }
+        const DEGREES: [&str; 12] = ["1", "♭2", "2", "♭3", "3", "4", "♯4", "5", "♭6", "6", "♭7", "7"];
+        Some(DEGREES[(self as i32 - tonic as i32).rem_euclid(12) as usize])
+    }
+
     /// Convert to a MIDI note with the given octave.
     pub fn to_midi_note(self, octave: i32) -> Option<MidiNotes> {
         if self == AbsNotes::NaN {

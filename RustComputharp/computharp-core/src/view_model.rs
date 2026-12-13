@@ -22,6 +22,8 @@ pub struct ViewModel {
     pub console: crate::console::ConsoleView,
     pub pressure: u8,
     pub output_source: ControlSource,
+    pub output_held: bool,
+    pub touchpad_held_position: Option<(f64, f64)>,
     pub modulation: u8,
     pub multitouch_distance: Option<u8>,
     pub multitouch_area: Option<u8>,
@@ -38,6 +40,7 @@ pub struct ViewModel {
 #[derive(Debug, Clone)]
 pub struct KeyboardView {
     pub id: KeyboardId,
+    pub selector_active: bool,
     pub octave: i32,
     pub transp: i32,
     pub is_active: bool,
@@ -55,6 +58,7 @@ pub struct KeyView {
     pub state: KeyPressState,
     pub midi_note: Option<MidiNotes>,
     pub effective_note: Option<MidiNotes>,
+    pub scale_degree: Option<&'static str>,
     pub key_type: crate::keyboard::KKeyType,
     pub background: RgbaColor,
     pub is_active_key: bool,
@@ -63,7 +67,7 @@ pub struct KeyView {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KeyboardDisplay {
-    pub note_labels: bool,
+    pub labels: KeyLabels,
     pub centered: bool,
     /// Color intensity; the historical field name preserves settings compatibility.
     pub color_saturation: u8,
@@ -75,13 +79,41 @@ pub struct KeyboardDisplay {
 impl Default for KeyboardDisplay {
     fn default() -> Self {
         Self {
-            note_labels: false,
+            labels: KeyLabels::Physical,
             centered: false,
             color_saturation: 70,
             color_scheme: KeyColorScheme::Colored,
             profile: KeyboardProfile::FullSizeIso,
             legends: KeyboardLegends::Italian,
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KeyLabels {
+    #[default]
+    Physical,
+    Notes,
+    Degrees,
+}
+
+impl KeyLabels {
+    pub const ALL: [Self; 3] = [Self::Physical, Self::Notes, Self::Degrees];
+
+    pub fn label(self) -> &'static str {
+        match self { Self::Physical => "Physical keys", Self::Notes => "Note names", Self::Degrees => "Scale degrees" }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self { Self::Physical => "physical", Self::Notes => "notes", Self::Degrees => "degrees" }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key { "physical" => Some(Self::Physical), "notes" => Some(Self::Notes), "degrees" => Some(Self::Degrees), _ => None }
+    }
+
+    pub fn from_legacy(note_labels: bool) -> Self {
+        if note_labels { Self::Notes } else { Self::Physical }
     }
 }
 
@@ -226,6 +258,7 @@ pub enum BowModeView {
     Bow,
     Pad,
     Guitar,
+    PadHold,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -270,19 +303,20 @@ impl std::fmt::Display for GuitarVoicing {
 }
 
 impl BowModeView {
-    pub const ALL: [Self; 4] = [Self::Off, Self::Bow, Self::Pad, Self::Guitar];
+    pub const ALL: [Self; 5] = [Self::Off, Self::Bow, Self::Pad, Self::Guitar, Self::PadHold];
     pub fn key(self) -> &'static str {
-        match self { Self::Off => "keyboard", Self::Bow => "bow", Self::Pad => "pad", Self::Guitar => "guitar" }
+        match self { Self::Off => "keyboard", Self::Bow => "bow", Self::Pad => "pad", Self::Guitar => "guitar", Self::PadHold => "pad_hold" }
     }
 
     pub fn from_key(value: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|mode| mode.key() == value)
     }
     // Keep the persisted pre-merge bank order.
-    pub const MAPPING_SLOTS: [(Self, ControlSource); 6] = [
+    pub const MAPPING_SLOTS: [(Self, ControlSource); 8] = [
         (Self::Bow, ControlSource::Pmp), (Self::Pad, ControlSource::Pmp),
         (Self::Guitar, ControlSource::Pmp), (Self::Bow, ControlSource::Touchpad),
         (Self::Pad, ControlSource::Touchpad), (Self::Guitar, ControlSource::Touchpad),
+        (Self::PadHold, ControlSource::Pmp), (Self::PadHold, ControlSource::Touchpad),
     ];
 
     pub fn output_mapping_index(self) -> Option<usize> {
@@ -291,6 +325,10 @@ impl BowModeView {
 
     pub fn is_touch_gated(self) -> bool {
         self != Self::Off
+    }
+
+    pub fn notes_require_touch(self) -> bool {
+        self.is_touch_gated() && self != Self::PadHold
     }
 
     pub fn is_guitar(self) -> bool {
@@ -309,6 +347,7 @@ impl std::fmt::Display for BowModeView {
             Self::Bow => "Bow",
             Self::Pad => "Pad",
             Self::Guitar => "Guitar",
+            Self::PadHold => "Pad Hold",
         })
     }
 }
@@ -317,6 +356,7 @@ impl ViewModel {
     pub fn empty() -> Self {
         Self {
             primary_keyboard: KeyboardView {
+                selector_active: false,
                 id: KeyboardId::Primary,
                 octave: 0,
                 transp: 0,
@@ -328,6 +368,7 @@ impl ViewModel {
                 numpad_appearance: Default::default(),
             },
             secondary_keyboard: KeyboardView {
+                selector_active: false,
                 id: KeyboardId::Secondary,
                 octave: 0,
                 transp: 0,
@@ -352,6 +393,8 @@ impl ViewModel {
             },
             pressure: 127,
             output_source: ControlSource::Touchpad,
+            output_held: false,
+            touchpad_held_position: None,
             modulation: 0,
             multitouch_distance: None,
             multitouch_area: None,

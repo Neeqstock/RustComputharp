@@ -53,12 +53,14 @@ from that limitation. Windows hardware validation remains necessary.
 Computharp turns one or two computer keyboards into an isomorphic MIDI
 instrument, with touchpad and **PMP ([Poor Man's Pedal](https://github.com/Neeqstock/PoorMansPedal/))** support.
 
-- Four play modes: **Keyboard**, **Bow**, **Pad** and **Guitar**.
+- Five play modes: **Keyboard**, **Bow**, **Pad**, **Guitar** and **Pad Hold**.
+  Pad Hold plays notes without touch and retains controller values and Y-based note velocity on lift.
 - Multiplayer with independent modes, MIDI outputs and channels; shared scale
   and H/V rules.
 - Per-play-mode controller mappings and saved configuration presets.
-- Twelve MIDI numpad pads per keyboard, with momentary or toggle notes and CCs.
+- Editable keypad cards (0–9 and .) and six fixed pads per keyboard, with momentary or toggle notes and CCs.
 - 24 scales/modes, interval presets, keyboard profiles and customizable display.
+- Key labels: physical key names, effective note names, or chromatic scale degrees.
 - Touchpad distance and area controls, live levels and contextual menu previews.
 - Independent keyboard assignments, octave and transpose; one device cannot
   occupy both KB1 and KB2.
@@ -77,22 +79,37 @@ Repeat the assignment key to unassign; use another keyboard to replace the slot.
 
 | Key | While playing |
 | --- | --- |
-| Esc | Open/close the terminal |
+| Esc | Toggle terminal focus / playing |
+| SEL + Esc | Toggle keyboard background capture (off by default) |
 | Left / Right | Transpose the originating keyboard |
 | Up / Down | Change its octave |
-| Enter + note | Select the scale root, retaining its type |
-| Numpad 0–9, . and / | Send configured MIDI notes or CCs |
-| Numpad + / - | Next / previous scale type, with contextual scale list |
-| Numpad * | MIDI panic/reset, including inside the terminal |
-| Enter + BOW | Cycle Keyboard, Bow, Pad and Guitar |
+| Right Ctrl (SEL) + note | Select the scale root, retaining its type |
+| Numpad 0–9, ., /, *, -, +, Home, End | Send configured MIDI notes or CCs |
+| SEL + numpad + / - | Next / previous scale type, with contextual scale list |
+| SEL + numpad * | MIDI panic/reset, including inside the terminal |
+| SEL + PMODE | Cycle Keyboard, Bow, Pad, Guitar and Pad Hold |
 | Space | Octave pedal |
-| Backspace / TOUCH | Hold a virtual touch in Bow/Pad/Guitar; Note On/Off only, velocity 127 |
+| Backspace / TOUCH | Hold a virtual touch in Bow, Pad or Guitar; Note On/Off only, velocity 127 |
 | Release Left Ctrl (DRONE) | Replace the drone with the other currently sounding notes |
-| Page Up / Down | Cycle MIDI destinations when no notes are active |
+| Page Up / Down | Previous / next card for that keyboard |
+| SEL + Page Up / Down | Cycle MIDI destinations when no notes are active |
 
-In the terminal, **numpad 1..9 selects and activates** a numbered entry.
-Arrows move/edit; Enter activates/confirms; numpad +/- gives larger steps where
-supported. Numpad 0 or Backspace goes back; Esc closes or cancels a text prompt.
+While SEL is held, keyboard labels show scale roots and the active alternate
+shortcuts for that keyboard; the other keyboard keeps its own labels.
+
+In the terminal, **numpad 1..9 and 0 select and activate** numbered entries;
+the tenth entry is displayed as **0**, at the end. Up/Down move; Left/Right edit
+values. Enter opens or confirms, and Backspace goes back. Numpad +/- changes
+values, with larger steps where supported.
+Hold arrows or numpad +/- for rapid scrolling; notes, modifiers and Enter do not
+repeat menu actions. Left/Right repeat only when editing a value. Repetition stops
+on release, text entry, terminal exit or focus loss. Esc returns to playing or
+cancels a text prompt. While playing, the terminal stays visible in grey and
+retains its submenu, selected row and unapplied edits. Esc focuses it again.
+Keyboard input stops on window focus loss by default, releasing notes and
+modifiers. While focused, **SEL + Esc** enables/disables background keyboard
+capture without changing terminal focus. This opt-in lasts only for the current
+session; touchpad capture still requires window focus.
 Panic stops notes/drone, clears sustain and resets controllers without changing
 the scale or mappings. Release held note keys and controller contacts to rearm.
 
@@ -138,34 +155,56 @@ options. Both inversions are saved, including in mapping presets. Existing
 settings and presets retain their original six source/mode output banks.
 
 In **Keyboard > Multiplayer**, enable the two-player routing and choose
-different output channels and a mode for each player. In **Keyboard > Numpad
-MIDI**, select KB1 or KB2 and configure each pad's
+different output channels and a mode for each player. In **Keyboard > Keypad cards**
+(navigate to the last row with arrows), create, duplicate, rename, delete,
+reorder, transfer and activate cards. Each keyboard must retain at least one.
+The editable active names appear in the MUSIC status panel, between layout and
+H / V, separately for KB1 and KB2. Use **Rename card** to edit a name. Page Up/Down cycles that
+keyboard's cards; the bottom-right context lists that keyboard's card names and
+highlights the active card. The cards menu shows the full ordered list and
+tracks selection, reordering and transfers. Switching releases the old card's
+controls without stopping the fixed pads. In **Keyboard > Numpad MIDI**, select KB1 or KB2 and configure each pad's
 action, number, velocity or CC values, and momentary/toggle behavior. Numpad
 settings, multiplayer channels and modes are saved in configuration presets.
+The **Editor** row switches between active card keys and the separately stored
+fixed /, *, -, +, Home and End keys.
+In **Keyboard > Key labels**, choose physical key names, effective note names
+or scale degrees. Degrees use the selected tonic and major-scale intervals
+(`1`, `♭3`, `♯4`, etc.), regardless of mode, and follow transpose and octave.
+Without a tonic or playable pitch, the degree is `-`. This choice is saved in configurations.
 For a CC pad, open **CC behavior** to enable or disable its press and release
 messages independently. To trigger a loopstation once per press, use
 **Momentary**, enable **Send on press** and disable **Send on release**.
-In **Keyboard > Numpad routing & look**, choose a MIDI channel and output independently
-for each keyboard's numpad; **Keyboard** follows that keyboard's routing, as
-in older configurations. Conflicting CC assignments on the same output and
+Choose **Bank** or **Program** as a keypad action to select Previous, Next or
+a specific value. Bank changes send CC0 followed by the current Program Change.
+In **Keyboard > Numpad routing & look**, choose a MIDI channel and output for
+each keypad. Conflicting CC assignments on the same output and
 channel are rejected.
 
-In the same menu, select a keyboard and key to give it a name and a palette or
-custom RGB color. KB1 and KB2 have independent labels and colors, saved with
-each configuration.
+In the same menu, set **Editor** to **Fixed keys** to choose /, *, -, +, Home
+or End and edit its name and palette or custom RGB color. Fixed keys remain
+the same when cards change. To move a card binding, choose **Active card keys**,
+select the source key, then use **Swap card keys** and confirm the target.
+Bindings, settings, names and colors swap together. KB1 and KB2 have independent
+labels and colors, saved with each configuration.
 
 Each pad can use a fixed value or an X/Y axis for note velocity or CC on/off
 values. KB1 uses the touchpad and KB2 uses PMP, including in single-player.
 See the user guide for touch and release behavior.
 
-On Linux, multiplayer creates two virtual outputs for KB1 and KB2; connect
-them to instruments in your MIDI patchbay. On Windows, select two existing
-destinations (for example loopback ports), then use each keyboard's Page
-Up/Down to change its destination while all notes and controllers are released.
-For independent numpad outputs, Linux creates a dedicated virtual source per
-keyboard for connection in a MIDI patchbay. On Windows, select existing MIDI
-outputs; an independent numpad output cannot also be used by a keyboard or the
-other numpad. Select **Keyboard** to share that keyboard's output instead.
+On Linux a single Computharp ALSA output client always exposes KB1 and KB2,
+including outside multiplayer. Connect them in a patchbay; actual grouping
+depends on the patchbay and any ALSA/PipeWire bridge. In **Keyboard > Numpad
+routing & look**, select KB1 or KB2 and change **MIDI output** from **Follow
+KB1/KB2** to **Independent keypad output**. An additional **KB1 keypad** or
+**KB2 keypad** source then appears in the same client. Each choice is saved
+with configurations and can be changed independently. Switching back removes
+the keypad source and its patchbay connections; wiring is not saved by Computharp.
+Older unsupported keypad and player routes are removed with a warning while
+keypad channels are preserved. A selected direct destination receives the keyboard streams
+in addition to patchbay subscriptions, so routing the same synth both ways
+can duplicate messages. Independent keypad sources only send to their own
+patchbay subscriptions. On Windows, select existing MIDI destinations.
 
 For routing, PMP input semantics and capture details, see the
 [complete user guide](RustComputharp/release/README.md).

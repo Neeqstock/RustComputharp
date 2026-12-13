@@ -26,6 +26,31 @@ use windows::core::PCWSTR;
 
 const WINDOW_CLASS: &str = "ComputharpRawInputWindow";
 
+fn normalize_key(code: u16, flags: u16) -> u16 {
+    match (code, flags & 0x02 != 0) {
+        (0x0D, true) => NUMPAD_ENTER,
+        (0x11, true) => 0xA3,
+        (0x11, false) => 0xA2,
+        _ => code,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn right_control_and_keypad_enter_use_extended_flag_for_both_edges() {
+        for release in [0, 1] {
+            assert_eq!(normalize_key(0x11, release), 0xA2);
+            assert_eq!(normalize_key(0x11, release | 0x02), 0xA3);
+            assert_eq!(normalize_key(0x0D, release), 0x0D);
+            assert_eq!(normalize_key(0x0D, release | 0x02), NUMPAD_ENTER);
+            assert_eq!(normalize_key(0x6A, release), 0x6A);
+        }
+    }
+}
+
 /// Windows implementation of KeyboardSource using Raw Input API.
 pub struct WindowsRawInput {
     _thread: thread::JoinHandle<()>,
@@ -195,11 +220,7 @@ fn handle_raw_input(lparam: LPARAM) {
 
             let event = RawKeyEvent {
                 device_name,
-                key_code: if keyboard.VKey == 0x0D && keyboard.Flags & 0x02 != 0 {
-                    NUMPAD_ENTER
-                } else {
-                    keyboard.VKey as u16
-                },
+                key_code: normalize_key(keyboard.VKey, keyboard.Flags),
                 state,
             };
 

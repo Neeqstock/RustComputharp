@@ -3,7 +3,7 @@
 use crate::settings::{self, Settings, MAPPING_KEYS, OUTPUT_KEYS};
 use computharp_core::midi::OutputMapping;
 use computharp_core::pfp::{AxisInversion, PfpConfig, TouchpadSettings};
-use computharp_core::view_model::{BowModeView, GuitarVoicing, KeyboardDisplay, KeyboardLegends, KeyboardProfile, KeyColorScheme};
+use computharp_core::view_model::{BowModeView, GuitarVoicing, KeyboardDisplay, KeyboardLegends, KeyboardProfile, KeyColorScheme, KeyLabels};
 use computharp_core::music::{AbsNotes, ScaleCodes};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -11,7 +11,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 const FORMAT: &str = "computharp-mapping";
-const VERSION: u32 = 2;
+const VERSION: u32 = 5;
 const MAX_NAME_CHARS: usize = 40;
 
 #[derive(Serialize, Deserialize)]
@@ -34,8 +34,10 @@ struct MappingFile {
     pmp_invert_y: bool,
     #[serde(default)]
     numpads: Option<[String; 2]>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "settings::deserialize_appearance")]
     numpad_appearance: [[settings::PadAppearanceSetting; computharp_core::numpad::NUMPAD_KEYS]; 2],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    numpad_deck: Option<settings::DeckSetting>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     configuration: Option<Configuration>,
 }
@@ -52,6 +54,8 @@ struct Configuration {
     keyboard_transposes: [i32; 2],
     keyboard_devices: [Option<String>; 2],
     note_labels: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    key_labels: Option<String>,
     centered: bool,
     color_saturation: u8,
     color_scheme: String,
@@ -190,6 +194,7 @@ fn encode(name: &str, settings: &Settings, complete: bool) -> Result<String, Str
         pmp_invert_y: settings.axis_inversions[1].invert_y,
         numpads: Some(settings.numpads.map(|config| config.to_string())),
         numpad_appearance: settings.numpad_appearance.clone(),
+        numpad_deck: complete.then(|| settings::DeckSetting::from(&settings.deck())),
         configuration: complete.then(|| Configuration {
             solo_mode: settings.solo_mode.key().into(),
             x_output: settings.x_output,
@@ -199,7 +204,8 @@ fn encode(name: &str, settings: &Settings, complete: bool) -> Result<String, Str
             keyboard_octaves: settings.keyboard_octaves,
             keyboard_transposes: settings.keyboard_transposes,
             keyboard_devices: [settings.primary_keyboard_device.clone(), settings.secondary_keyboard_device.clone()],
-            note_labels: settings.keyboard_display.note_labels,
+            note_labels: settings.keyboard_display.labels == KeyLabels::Notes,
+            key_labels: Some(settings.keyboard_display.labels.key().into()),
             centered: settings.keyboard_display.centered,
             color_saturation: settings.keyboard_display.color_saturation,
             color_scheme: settings.keyboard_display.color_scheme.key().into(),
@@ -236,23 +242,32 @@ fn read_mapping(path: &Path) -> Result<(String, Settings, bool), String> {
     if contents.format != FORMAT {
         return Err(invalid(format!("not a {FORMAT} file")));
     }
-    if contents.version != 1 && contents.version != VERSION {
+    if !matches!(contents.version, 1..=VERSION) {
         return Err(invalid(format!("unsupported version {}", contents.version)));
     }
-    let complete = contents.version == VERSION;
+    let complete = contents.version >= 2;
     if complete != contents.configuration.is_some() {
         return Err(invalid("configuration does not match the file version".into()));
+    }
+    if contents.version >= 3 && contents.numpad_deck.is_none() {
+        return Err(invalid("missing keypad deck".into()));
     }
     let name = validate_name(&contents.name).map_err(&invalid)?;
     let take_input = |key: &str| contents.inputs.get(key).map(|input| PfpConfig {
         channel: input.channel, x_cc: input.x_cc, y_cc: input.y_cc,
     }).ok_or_else(|| invalid(format!("missing input {key}")));
-    let mut pfp_mappings = [PfpConfig::default(); 3];
+    let mut pfp_mappings = [PfpConfig::default(); 4];
     for (slot, key) in MAPPING_KEYS.iter().enumerate() {
-        pfp_mappings[slot] = take_input(key)?;
+        pfp_mappings[slot] = if slot == 3 && contents.version < 4 && !contents.inputs.contains_key(*key) {
+            pfp_mappings[1]
+        } else { take_input(key)? };
     }
-    let mut output_mappings = [OutputMapping::default(); 6];
+    let mut output_mappings = [OutputMapping::default(); 8];
     for (slot, key) in OUTPUT_KEYS.iter().enumerate() {
+        if slot >= 6 && contents.version < 4 && !contents.outputs.contains_key(*key) {
+            output_mappings[slot] = output_mappings[if slot == 6 { 1 } else { 4 }];
+            continue;
+        }
         let output = contents.outputs.get(*key).ok_or_else(|| invalid(format!("missing output {key}")))?;
         output_mappings[slot] = OutputMapping {
             expression: output.expression.parse().map_err(&invalid)?,
@@ -275,6 +290,7 @@ fn read_mapping(path: &Path) -> Result<(String, Settings, bool), String> {
             None => Default::default(),
         },
         numpad_appearance: contents.numpad_appearance,
+        numpad_deck: contents.numpad_deck.map(TryInto::try_into).transpose().map_err(&invalid)?,
         axis_inversions: [
             AxisInversion { invert_x: contents.touchpad_invert_x, invert_y: contents.touchpad_invert_y },
             AxisInversion { invert_x: contents.pmp_invert_x, invert_y: contents.pmp_invert_y },
@@ -297,7 +313,10 @@ fn read_mapping(path: &Path) -> Result<(String, Settings, bool), String> {
         settings.keyboard_transposes = config.keyboard_transposes;
         [settings.primary_keyboard_device, settings.secondary_keyboard_device] = config.keyboard_devices;
         settings.keyboard_display = KeyboardDisplay {
-            note_labels: config.note_labels,
+            labels: match config.key_labels {
+                Some(labels) => KeyLabels::from_key(&labels).ok_or_else(|| invalid("invalid key labels".into()))?,
+                None => KeyLabels::from_legacy(config.note_labels),
+            },
             centered: config.centered,
             color_saturation: config.color_saturation,
             color_scheme: KeyColorScheme::from_key(&config.color_scheme).ok_or_else(|| invalid("invalid color scheme".into()))?,
@@ -419,6 +438,20 @@ mod tests {
     use computharp_core::midi::OutputDestination;
     use computharp_core::numpad::{NumpadBinding, NumpadConfig, PadSources, ValueSource};
 
+    #[test]
+    fn legacy_twelve_key_appearance_deserializes_without_losing_divide() {
+        let mut value: serde_json::Value = serde_json::from_str(&encode("legacy", &sample(), true).unwrap()).unwrap();
+        value["version"] = 2.into();
+        value.as_object_mut().unwrap().remove("numpad_deck");
+        for row in value["numpad_appearance"].as_array_mut().unwrap() {
+            row.as_array_mut().unwrap().truncate(12);
+        }
+        value["numpad_appearance"][0][11]["name"] = "Divide".into();
+        let file: MappingFile = serde_json::from_value(value).unwrap();
+        assert_eq!(file.numpad_appearance[0][11].name, "Divide");
+        assert_eq!(file.numpad_appearance[0][16], Default::default());
+    }
+
     fn sample() -> Settings {
         let mut numpads = [NumpadConfig::default(); 2];
         numpads[0].keys[3] = NumpadBinding::Cc { controller: 30, on: 100, off: 10, toggle: true };
@@ -436,7 +469,7 @@ mod tests {
                 pads
             },
             numpad_routes: [
-                settings::NumpadRouteSetting { channel: Some(10), destination: Some("Dedicated virtual output".into()) },
+                settings::NumpadRouteSetting { channel: Some(10), destination: Some(computharp_core::midi::NUMPAD_LINUX_OUTPUT.into()) },
                 settings::NumpadRouteSetting { channel: Some(3), destination: Some("Synth two".into()) },
             ],
             multiplayer_enabled: true,
@@ -457,7 +490,7 @@ mod tests {
             h_rule: -2,
             v_rule: 4,
             row_offsets: [-12, -1, 0, 1, 12],
-            keyboard_display: KeyboardDisplay { note_labels: true, centered: true,
+            keyboard_display: KeyboardDisplay { labels: KeyLabels::Notes, centered: true,
                 color_saturation: 42, color_scheme: KeyColorScheme::Neutral,
                 profile: KeyboardProfile::Tkl, legends: KeyboardLegends::Us },
             guitar_voicing: GuitarVoicing::FullPolyphony,
@@ -471,6 +504,7 @@ mod tests {
                 PfpConfig { channel: 2, x_cc: 20, y_cc: 21 },
                 PfpConfig { channel: 3, x_cc: 30, y_cc: 31 },
                 PfpConfig { channel: 4, x_cc: 70, y_cc: 71 },
+                PfpConfig { channel: 5, x_cc: 72, y_cc: 73 },
             ],
             output_mappings: [
                 OutputMapping { expression: OutputDestination::PitchBend, modulation: OutputDestination::ChannelPressure, ..Default::default() },
@@ -478,6 +512,7 @@ mod tests {
                 OutputMapping::default(), OutputMapping::default(), OutputMapping::default(),
                 OutputMapping { expression: OutputDestination::Cc(7), modulation: OutputDestination::Cc(2),
                     multitouch_distance: OutputDestination::PitchBend, multitouch_area: OutputDestination::ChannelPressure },
+                OutputMapping::default(), OutputMapping::default(),
             ],
             ..Settings::default()
         }
@@ -555,6 +590,57 @@ mod tests {
     }
 
     #[test]
+    fn legacy_presets_copy_pad_mappings_to_pad_hold_and_current_presets_require_them() {
+        let dir = folder("pad-hold-compat");
+        save(&dir, "old", &sample()).unwrap();
+        let path = dir.join("old.json");
+        let mut contents: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        contents["inputs"].as_object_mut().unwrap().remove("pfp_pad_hold");
+        contents["outputs"].as_object_mut().unwrap().remove("output_pfp_pad_hold");
+        contents["outputs"].as_object_mut().unwrap().remove("output_touchpad_pad_hold");
+        for version in 1..=4 {
+            contents["version"] = version.into();
+            if version == 1 { contents.as_object_mut().unwrap().remove("configuration"); }
+            else if contents.get("configuration").is_none() {
+                let full: serde_json::Value = serde_json::from_str(&encode("old", &sample(), true).unwrap()).unwrap();
+                contents["configuration"] = full["configuration"].clone();
+            }
+            std::fs::write(&path, serde_json::to_vec(&contents).unwrap()).unwrap();
+            if version < 4 {
+                let loaded = load(&dir, "old").unwrap();
+                assert_eq!(loaded.pfp_mappings[3], loaded.pfp_mappings[1]);
+                assert_eq!(loaded.output_mappings[6], loaded.output_mappings[1]);
+                assert_eq!(loaded.output_mappings[7], loaded.output_mappings[4]);
+            } else {
+                assert!(load(&dir, "old").unwrap_err().contains("missing input pfp_pad_hold"));
+            }
+        }
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn presets_preserve_fixed_key_appearance_and_card_key_changes() {
+        use computharp_core::numpad::{MidiSelection, NumpadBinding, CARD_KEYS};
+        let dir = folder("keypad-deck");
+        let mut settings = Settings::default();
+        let mut deck = settings.deck();
+        deck.fixed[0].keys[CARD_KEYS] = NumpadBinding::Note { note: 55, velocity: 100, toggle: false };
+        deck.fixed_appearance[0][CARD_KEYS].name = "Slash".into();
+        deck.fixed_appearance[0][CARD_KEYS].color = Some([10, 20, 30]);
+        deck.cards[0].config.keys[2] = NumpadBinding::Note { note: 60, velocity: 90, toggle: false };
+        deck.cards[0].appearance[2].name = "Moved".into();
+        deck.cards[0].appearance[2].color = Some([30, 20, 10]);
+        deck.fixed[1].keys[CARD_KEYS] = NumpadBinding::Bank { selection: MidiSelection::Previous };
+        deck.cards[1].config.keys[3] = NumpadBinding::Program { selection: MidiSelection::Set(81) };
+        settings.numpad_deck = Some(deck.clone());
+        save(&dir, "Keys", &settings).unwrap();
+        assert_eq!(load(&dir, "Keys").unwrap().deck(), deck);
+        std::fs::remove_file(dir.join("Keys.json")).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
     fn legacy_presets_default_multitouch_bindings_to_disabled_and_reject_invalid_new_fields() {
         let dir = folder("multitouch-compat");
         save(&dir, "legacy", &sample()).unwrap();
@@ -609,7 +695,7 @@ mod tests {
         for (label, broken) in [
             ("not json", "{".to_string()),
             ("wrong format", good.replace("computharp-mapping", "other")),
-            ("future version", good.replace("\"version\": 2", "\"version\": 3")),
+            ("future version", good.replace("\"version\": 5", "\"version\": 6")),
             ("missing output", good.replace("output_touchpad_pad", "output_touchpad_padx")),
             ("bad destination", good.replace("cc:74", "cc:300")),
             ("bad voicing", good.replace("polyphonic", "chorus")),
@@ -622,6 +708,29 @@ mod tests {
         std::fs::write(dir.join("not valid.txt"), "x").unwrap();
         std::fs::write(dir.join("bad.name.json"), "x").unwrap();
         assert_eq!(list(&dir).unwrap(), ["ok"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn key_label_presets_round_trip_and_legacy_note_labels_remain_supported() {
+        let dir = folder("key-labels");
+        for labels in KeyLabels::ALL {
+            let mut settings = sample();
+            settings.keyboard_display.labels = labels;
+            save(&dir, labels.key(), &settings).unwrap();
+            assert_eq!(load(&dir, labels.key()).unwrap().keyboard_display.labels, labels);
+        }
+        let path = dir.join("notes.json");
+        let mut contents: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        contents["configuration"].as_object_mut().unwrap().remove("key_labels");
+        for (value, labels) in [(true, KeyLabels::Notes), (false, KeyLabels::Physical)] {
+            contents["configuration"]["note_labels"] = serde_json::json!(value);
+            std::fs::write(&path, serde_json::to_string(&contents).unwrap()).unwrap();
+            assert_eq!(load(&dir, "notes").unwrap().keyboard_display.labels, labels);
+        }
+        contents["configuration"]["key_labels"] = serde_json::json!("unknown");
+        std::fs::write(&path, serde_json::to_string(&contents).unwrap()).unwrap();
+        assert!(load(&dir, "notes").is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -658,7 +767,7 @@ mod tests {
         let future_file = source_folder.join("future.json");
         let future_json = String::from_utf8(external_contents)
             .unwrap()
-            .replace("\"version\": 2", "\"version\": 3");
+            .replace("\"version\": 5", "\"version\": 6");
         std::fs::write(&future_file, future_json).unwrap();
         assert!(import_file(&imported, &future_file).unwrap_err().contains("unsupported version"));
         assert_eq!(list(&imported).unwrap(), ["Portable"]);
