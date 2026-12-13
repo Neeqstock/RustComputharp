@@ -2348,6 +2348,7 @@ mod tests {
             multitouch_distance: OutputDestination::Cc(74), multitouch_area: OutputDestination::ChannelPressure,
         }).unwrap();
         instrument.set_bow_mode(BowModeView::Pad);
+        instrument.set_multitouch_guard(0).unwrap();
         out.1.lock().unwrap().clear();
         for (contacts, at) in [
             (vec![(0.0, 0.0), (0.3, 0.4)], 0),

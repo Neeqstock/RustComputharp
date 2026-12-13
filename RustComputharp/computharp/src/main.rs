@@ -1922,7 +1922,7 @@ mod tests {
         assert_eq!(reopened.touchpad_controls.border_deadzone_percent, 10);
         assert_eq!(reopened.touchpad_controls.expression_hz, 20);
         assert_eq!(reopened.instrument.as_ref().unwrap().touchpad_settings(),
-            computharp_core::pfp::TouchpadSettings { sensitivity: 2.5, smoothing_ms: 300, border_deadzone_percent: 10 });
+            computharp_core::pfp::TouchpadSettings { sensitivity: 2.5, smoothing_ms: 300, border_deadzone_percent: 10, ..Default::default() });
         let saved = std::fs::read(&path).unwrap();
         let _ = update(&mut reopened, Message::Gui(GuiMessage::TouchpadBorderDeadzoneChanged(26)));
         assert!(reopened.touchpad_controls.settings_error.is_some());
@@ -1940,7 +1940,7 @@ mod tests {
         let mut touchpad = make_app();
         touchpad.restore_settings(path.clone());
         assert_eq!(touchpad.instrument.as_ref().unwrap().touchpad_settings(),
-            computharp_core::pfp::TouchpadSettings { sensitivity: 1.5, smoothing_ms: 200, border_deadzone_percent: 10 });
+            computharp_core::pfp::TouchpadSettings { sensitivity: 1.5, smoothing_ms: 200, border_deadzone_percent: 10, ..Default::default() });
         reopened.settings_path = Some(directory.clone());
         reopened.save_settings();
         assert!(reopened.touchpad_controls.settings_error.is_some(), "Save failures must be visible");
@@ -2345,6 +2345,9 @@ mod tests {
         press(&mut app, 0x65);
         press(&mut app, 0x64);
         press(&mut app, 0x66);
+        press(&mut app, 0x67);
+        press(&mut app, plus);
+        assert_eq!(view(&app).entries[6].value.as_deref(), Some("200 ms"));
         app.apply_console_events();
         assert_eq!(app.touchpad_controls.sensitivity, 1.6);
         assert_eq!(app.touchpad_controls.smoothing_ms, 40);
@@ -2368,6 +2371,7 @@ mod tests {
         ]);
         assert_eq!(saved.touchpad, computharp_core::pfp::TouchpadSettings {
             sensitivity: 1.6, smoothing_ms: 40, border_deadzone_percent: 25,
+            multitouch_guard_ms: 200,
         });
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(directory).unwrap();

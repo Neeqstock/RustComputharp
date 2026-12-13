@@ -233,6 +233,7 @@ enum Row {
     Sensitivity,
     Smoothing,
     Deadzone,
+    MultitouchGuard,
     Input,
     Refresh,
     Disconnect,
@@ -618,6 +619,7 @@ impl Instrument {
             ],
             ConsoleScreen::Surface => vec![
                 Row::Sensitivity, Row::Smoothing, Row::Deadzone, Row::MappingSource, Row::InvertX, Row::InvertY,
+                Row::MultitouchGuard,
             ],
             ConsoleScreen::MidiOut if self.console.pending.is_some() => {
                 let mut rows = vec![Row::Expression, Row::Modulation, Row::Guard, Row::Apply, Row::Reset];
@@ -880,7 +882,7 @@ impl Instrument {
                 }
                 Some(Row::LearnX) => self.console.events.push(ConsoleEvent::LearnRequested(LearnAxis::X)),
                 Some(Row::LearnY) => self.console.events.push(ConsoleEvent::LearnRequested(LearnAxis::Y)),
-                Some(Row::Guard | Row::Sensitivity | Row::Smoothing | Row::Deadzone | Row::ScaleRoot
+                Some(Row::Guard | Row::Sensitivity | Row::Smoothing | Row::Deadzone | Row::MultitouchGuard | Row::ScaleRoot
                     | Row::ScaleType | Row::HRule | Row::VRule | Row::PlayerOneChannel
                     | Row::PlayerTwoChannel | Row::NumpadNumber | Row::NumpadOn | Row::NumpadOff | Row::RowOffset(_)) | None => {}
             },
@@ -1212,7 +1214,7 @@ impl Instrument {
                 self.console.events.push(ConsoleEvent::SettingsChanged);
                 true
             }
-            Row::Sensitivity | Row::Smoothing | Row::Deadzone => {
+            Row::Sensitivity | Row::Smoothing | Row::Deadzone | Row::MultitouchGuard => {
                 let settings = self.touchpad_settings();
                 let result = match row {
                     Row::Sensitivity => {
@@ -1223,6 +1225,10 @@ impl Instrument {
                     Row::Smoothing => {
                         let ms = i32::from(settings.smoothing_ms) + sign * if big { 50 } else { 10 };
                         self.set_touchpad_smoothing(ms.clamp(10, 500) as u16)
+                    }
+                    Row::MultitouchGuard => {
+                        let ms = i32::from(settings.multitouch_guard_ms) + sign * if big { 50 } else { 10 };
+                        self.set_multitouch_guard(ms.clamp(0, 500) as u16)
                     }
                     _ => {
                         let percent = i32::from(settings.border_deadzone_percent)
@@ -1419,6 +1425,8 @@ impl Instrument {
                     Row::Smoothing => entry("Bow smoothing", Some(format!("{} ms", settings.smoothing_ms)), true, false),
                     Row::Deadzone => entry("Border deadzone",
                         Some(format!("{}% per edge", settings.border_deadzone_percent)), true, false),
+                    Row::MultitouchGuard => entry("Multitouch guard",
+                        Some(format!("{} ms", settings.multitouch_guard_ms)), true, false),
                     Row::Input => entry("Input", Some(if wanted_port == self.console.port_selected {
                         port_name(wanted_port)
                     } else { format!("{} *", port_name(wanted_port)) }), true, false),
@@ -1786,7 +1794,7 @@ impl Row {
             Self::Guard => "Guard", Self::Apply => "Apply", Self::Reset => "Reset",
             Self::XOutput => "Pad/guitar X out",
             Self::Sensitivity => "Bow sensitivity", Self::Smoothing => "Bow smoothing",
-            Self::Deadzone => "Border deadzone", Self::Input => "Input",
+            Self::Deadzone => "Border deadzone", Self::MultitouchGuard => "Multitouch guard", Self::Input => "Input",
             Self::Refresh => "Refresh ports", Self::Disconnect => "Disconnect",
             Self::Channel => "Channel", Self::XCc => "X CC", Self::YCc => "Y CC",
             Self::ApplyInput => "Apply", Self::ResetInput => "Reset input",

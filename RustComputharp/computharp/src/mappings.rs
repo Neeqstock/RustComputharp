@@ -77,7 +77,11 @@ struct Surface {
     sensitivity: f64,
     smoothing_ms: u16,
     border_deadzone_percent: u16,
+    #[serde(default = "default_multitouch_guard_ms")]
+    multitouch_guard_ms: u16,
 }
+
+fn default_multitouch_guard_ms() -> u16 { TouchpadSettings::default().multitouch_guard_ms }
 
 #[derive(Serialize, Deserialize)]
 struct Input {
@@ -172,6 +176,7 @@ fn encode(name: &str, settings: &Settings, complete: bool) -> Result<String, Str
             sensitivity: settings.touchpad.sensitivity,
             smoothing_ms: settings.touchpad.smoothing_ms,
             border_deadzone_percent: settings.touchpad.border_deadzone_percent,
+            multitouch_guard_ms: settings.touchpad.multitouch_guard_ms,
         },
         guard_hz: settings.expression_hz,
         guitar_voicing: match settings.guitar_voicing {
@@ -281,6 +286,7 @@ fn read_mapping(path: &Path) -> Result<(String, Settings, bool), String> {
             sensitivity: contents.surface.sensitivity,
             smoothing_ms: contents.surface.smoothing_ms,
             border_deadzone_percent: contents.surface.border_deadzone_percent,
+            multitouch_guard_ms: contents.surface.multitouch_guard_ms,
         },
         expression_hz: contents.guard_hz,
         pfp_mappings,
@@ -494,7 +500,7 @@ mod tests {
                 color_saturation: 42, color_scheme: KeyColorScheme::Neutral,
                 profile: KeyboardProfile::Tkl, legends: KeyboardLegends::Us },
             guitar_voicing: GuitarVoicing::FullPolyphony,
-            touchpad: TouchpadSettings { sensitivity: 2.4, smoothing_ms: 300, border_deadzone_percent: 10 },
+            touchpad: TouchpadSettings { sensitivity: 2.4, smoothing_ms: 300, border_deadzone_percent: 10, multitouch_guard_ms: 250 },
             expression_hz: 45,
             axis_inversions: [
                 AxisInversion { invert_x: true, invert_y: false },
@@ -647,6 +653,7 @@ mod tests {
         let path = dir.join("legacy.json");
         let mut contents: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         contents["version"] = 1.into();
+        contents["surface"].as_object_mut().unwrap().remove("multitouch_guard_ms");
         contents.as_object_mut().unwrap().remove("configuration");
         for key in ["touchpad_invert_x", "touchpad_invert_y", "pmp_invert_x", "pmp_invert_y"] {
             contents.as_object_mut().unwrap().remove(key);
@@ -659,6 +666,7 @@ mod tests {
         }
         std::fs::write(&path, serde_json::to_string(&contents).unwrap()).unwrap();
         let loaded = load(&dir, "legacy").unwrap();
+        assert_eq!(loaded.touchpad.multitouch_guard_ms, 150);
         assert!(!load_for_apply(&dir, "legacy").unwrap().1);
         duplicate(&dir, "legacy", "copy").unwrap();
         assert!(!load_for_apply(&dir, "copy").unwrap().1);
@@ -700,6 +708,7 @@ mod tests {
             ("bad destination", good.replace("cc:74", "cc:300")),
             ("bad voicing", good.replace("polyphonic", "chorus")),
             ("bad surface", good.replace("\"smoothing_ms\": 300", "\"smoothing_ms\": 3")),
+            ("bad multitouch guard", good.replace("\"multitouch_guard_ms\": 250", "\"multitouch_guard_ms\": 501")),
         ] {
             std::fs::write(&path, broken).unwrap();
             let error = load(&dir, "ok").unwrap_err();

@@ -55,6 +55,8 @@ instrument, with touchpad and **PMP ([Poor Man's Pedal](https://github.com/Neeqs
 
 - Five play modes: **Keyboard**, **Bow**, **Pad**, **Guitar** and **Pad Hold**.
   Pad Hold plays notes without touch and retains controller values and Y-based note velocity on lift.
+- Adjustable multitouch guard filters brief two/three-finger transitions so area
+  gestures do not accidentally change held distance. Set it in **Surface > Multitouch guard**.
 - Multiplayer with independent modes, MIDI outputs and channels; shared scale
   and H/V rules.
 - Per-play-mode controller mappings and saved configuration presets.

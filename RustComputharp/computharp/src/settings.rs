@@ -258,6 +258,7 @@ pub fn load(path: &Path) -> Result<Option<Settings>, String> {
         let mut sensitivity = None;
         let mut smoothing_ms = None;
         let mut border_deadzone_percent = None;
+        let mut multitouch_guard_ms = None;
         let mut expression_hz = None;
         let mut mappings = [None; 4];
         let mut output_mappings = [None; 8];
@@ -304,6 +305,9 @@ pub fn load(path: &Path) -> Result<Option<Settings>, String> {
                 }
                 "border_deadzone_percent" if border_deadzone_percent.is_none() => {
                     border_deadzone_percent = Some(value.trim().parse().map_err(|_| "Invalid border deadzone")?);
+                }
+                "multitouch_guard_ms" if multitouch_guard_ms.is_none() => {
+                    multitouch_guard_ms = Some(value.trim().parse().map_err(|_| "Invalid multitouch guard")?);
                 }
                 "expression_hz" if expression_hz.is_none() => {
                     expression_hz = Some(value.trim().parse().map_err(|_| "Invalid expression rate")?);
@@ -485,6 +489,7 @@ pub fn load(path: &Path) -> Result<Option<Settings>, String> {
             sensitivity: sensitivity.ok_or("Missing sensitivity")?,
             smoothing_ms: smoothing_ms.ok_or("Missing smoothing_ms")?,
             border_deadzone_percent: border_deadzone_percent.unwrap_or_default(),
+            multitouch_guard_ms: multitouch_guard_ms.unwrap_or(TouchpadSettings::default().multitouch_guard_ms),
         };
         settings.validate()?;
         if primary_keyboard_device.is_some() && primary_keyboard_device == secondary_keyboard_device {
@@ -626,6 +631,7 @@ pub fn save(path: &Path, settings: Settings) -> Result<(), String> {
             writeln!(file, "sensitivity={}\nsmoothing_ms={}\nexpression_hz={}",
                 settings.touchpad.sensitivity, settings.touchpad.smoothing_ms, settings.expression_hz)?;
             writeln!(file, "border_deadzone_percent={}", settings.touchpad.border_deadzone_percent)?;
+            writeln!(file, "multitouch_guard_ms={}", settings.touchpad.multitouch_guard_ms)?;
             for (key, config) in MAPPING_KEYS.iter().zip(settings.pfp_mappings) {
                 writeln!(file, "{key}={},{},{}", config.channel, config.x_cc, config.y_cc)?;
             }
@@ -780,7 +786,7 @@ mod tests {
                 profile: KeyboardProfile::LaptopIntegratedIso,
                 legends: KeyboardLegends::German,
             },
-            touchpad: TouchpadSettings { sensitivity: 2.4, smoothing_ms: 300, border_deadzone_percent: 10 },
+            touchpad: TouchpadSettings { sensitivity: 2.4, smoothing_ms: 300, border_deadzone_percent: 10, multitouch_guard_ms: 250 },
             expression_hz: 20,
             axis_inversions: [
                 AxisInversion { invert_x: true, invert_y: false },
@@ -840,7 +846,7 @@ mod tests {
         for mode in ScaleCodes::ALL {
             assert_eq!(ScaleCodes::from_key(mode.key()), Some(mode));
         }
-        let updated = TouchpadSettings { sensitivity: 1.7, smoothing_ms: 200, border_deadzone_percent: 0 };
+        let updated = TouchpadSettings { sensitivity: 1.7, smoothing_ms: 200, border_deadzone_percent: 0, ..Default::default() };
         save(&path, Settings { touchpad: updated, expression_hz: 50, ..settings.clone() }).unwrap();
         let loaded = load(&path).unwrap().unwrap();
         assert_eq!(loaded.touchpad, updated);
@@ -913,6 +919,9 @@ mod tests {
             "sensitivity=2\nsmoothing_ms=80\nborder_deadzone_percent=-1",
             "sensitivity=2\nsmoothing_ms=80\nborder_deadzone_percent=NaN",
             "sensitivity=2\nsmoothing_ms=80\nborder_deadzone_percent=10\nborder_deadzone_percent=20",
+            "sensitivity=2\nsmoothing_ms=80\nmultitouch_guard_ms=501",
+            "sensitivity=2\nsmoothing_ms=80\nmultitouch_guard_ms=-1",
+            "sensitivity=2\nsmoothing_ms=80\nmultitouch_guard_ms=100\nmultitouch_guard_ms=200",
             "sensitivity=2\nsmoothing_ms=80\nkeyboard_centered=maybe",
             "sensitivity=2\nsmoothing_ms=80\nkeyboard_note_labels=true\nkeyboard_note_labels=false",
             "sensitivity=2\nsmoothing_ms=80\nkeyboard_labels=unknown",

@@ -393,6 +393,14 @@ Disabled, Pitch bend, Channel pressure and CC0-CC127. Bindings are independent
 for Bow/Pad/Guitar/Pad Hold, saved in settings and mapping presets, and initially Disabled.
 Enabled sources must use distinct destinations.
 
+- **Surface > 7 Multitouch guard** requires a stable two-finger or three-plus-finger
+  gesture before updating distance or area. The default is **150 ms**, adjustable
+  from **0 to 500 ms**; 0 disables it. Left/Right changes it by 10 ms, numpad +/-
+  by 50 ms. Switching gesture types restarts the timer, filtering brief intermediate
+  contacts when placing or lifting fingers. Once recognized, geometry updates
+  normally; X/Y and notes are not delayed. The setting is autosaved and included
+  in presets; older settings/presets use 150 ms. Changing the delay discards any
+  pending recognition and requires a fresh touchpad frame.
 - **Exactly two fingers:** distance between normalized X/Y positions, scaled
   to 0-127. Distance 1 reaches 127; greater distances are clipped. The XY graph
   draws a white line between the dot centers.
@@ -400,7 +408,7 @@ Enabled sources must use distinct destinations.
   the contacts, excluding interior/duplicate points and avoiding crossing edges.
   Its area runs from 0 to 127 for the full normalized pad. Collinear contacts
   have area zero. The XY graph shows a white outline and light fill.
-- Switching contact counts or losing contacts neutralizes inactive controls,
+- Confirmed gesture changes or losing contacts neutralize inactive controls,
   except in Pad Hold, which retains their last values. Changing mode or resetting
   capture neutralizes controls: CC/pressure -> 0, pitch bend -> center. A real
   value zero still means full bend down.
