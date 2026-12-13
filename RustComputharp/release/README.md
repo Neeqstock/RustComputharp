@@ -257,6 +257,12 @@ are limited to 12 characters. KB1 appears above KB2; their custom colors fill
 the corresponding halves of each key. Names and colors are autosaved and
 included in configuration presets.
 
+Name and Custom RGB text prompts appear in the bottom-right screen, including
+validation messages and Enter/Esc hints. Selecting **Key color** shows the palette
+there with the current color highlighted; long palettes scroll around the selection.
+Card and configuration name prompts use the same screen, so long terminal menus
+do not hide the editor.
+
 For each note pad, **Velocity source** selects Fixed, X or Y; for CC pads,
 **On source** and **Off source** can be selected independently. Fixed uses the
 configured values. X/Y use the inverted and normalized touchpad axes for KB1

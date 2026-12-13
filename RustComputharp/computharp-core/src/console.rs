@@ -1671,6 +1671,18 @@ impl Instrument {
                 let card = &self.numpad_deck().cards[self.console.card_index.min(self.numpad_deck().cards.len() - 1)];
                 return self.numpad_cards_preview(None, card.id);
             }
+            ConsoleScreen::NumpadRouting if selected_row == Some(Row::NumpadColor) => {
+                let color = self.numpad_appearance()[self.console.numpad_player][self.console.numpad_digit].color;
+                let mut colors: Vec<String> = PAD_COLORS.iter().map(|(name, _)| (*name).into()).collect();
+                let selected = PAD_COLORS.iter().position(|(_, value)| *value == color)
+                    .unwrap_or_else(|| {
+                        if let Some([r, g, b]) = color {
+                            colors.push(format!("Custom #{r:02X}{g:02X}{b:02X}"));
+                        }
+                        colors.len() - 1
+                    });
+                ("KEY COLOR", colors, selected)
+            }
             _ if selected_row == Some(Row::MappingSource) => (
                 "CONTROLLER MAPPING", ControlSource::ALL.iter().map(ToString::to_string).collect(),
                 self.console.mapping_source.index(),
@@ -2309,6 +2321,49 @@ mod tests {
         instrument.console_input(ConsoleKey::Digit(3));
         assert_eq!(instrument.console_view().entries[2].value.as_deref(), Some("Program"));
         assert!(instrument.take_console_events().contains(&ConsoleEvent::SettingsChanged));
+    }
+
+    #[test]
+    fn keypad_color_preview_tracks_palette_and_custom_colors_for_the_selected_key() {
+        let mut instrument = Instrument::new(Box::new(SilentMidi));
+        instrument.set_console_active(true);
+        instrument.console_go(ConsoleScreen::NumpadRouting, 5);
+        let preview = instrument.console_view().preview;
+        assert_eq!(preview.title, "KEY COLOR");
+        assert_eq!(preview.entries, PAD_COLORS.map(|(name, _)| name.to_string()));
+        assert_eq!(preview.selected, 0);
+        instrument.console_input(ConsoleKey::Right);
+        assert_eq!(instrument.console_view().preview.selected, 1);
+        let mut appearance = instrument.numpad_appearance();
+        appearance[0][0].color = Some([1, 2, 3]);
+        instrument.set_numpad_appearance(appearance).unwrap();
+        let preview = instrument.console_view().preview;
+        assert_eq!(preview.entries[preview.selected], "Custom #010203");
+        instrument.console_input(ConsoleKey::Digit(1));
+        instrument.console_go(ConsoleScreen::NumpadRouting, 5);
+        let preview = instrument.console_view().preview;
+        assert_eq!(preview.entries[preview.selected], "Default");
+    }
+
+    #[test]
+    fn keypad_name_and_rgb_prompts_keep_live_text_and_validation_available_to_the_context_screen() {
+        let mut instrument = Instrument::new(Box::new(SilentMidi));
+        instrument.set_console_active(true);
+        instrument.console_go(ConsoleScreen::NumpadRouting, 4);
+        instrument.console_input(ConsoleKey::Enter);
+        for ch in "Loop".chars() { instrument.console_edit_key(EditKey::Char(ch)); }
+        assert_eq!(instrument.console_view().edit, Some(("key name (blank = automatic)".into(), "Loop".into())));
+        instrument.console_edit_key(EditKey::Enter);
+        assert_eq!(instrument.numpad_appearance()[0][0].name, "Loop");
+        instrument.console_input(ConsoleKey::Digit(7));
+        for ch in "123".chars() { instrument.console_edit_key(EditKey::Char(ch)); }
+        instrument.console_edit_key(EditKey::Enter);
+        let view = instrument.console_view();
+        assert_eq!(view.edit, Some(("RGB hex RRGGBB (blank = default)".into(), "123".into())));
+        assert!(view.message.is_some());
+        instrument.console_edit_key(EditKey::Cancel);
+        assert!(!instrument.console_editing());
+        assert_eq!(instrument.numpad_appearance()[0][0].color, None);
     }
 
     #[test]

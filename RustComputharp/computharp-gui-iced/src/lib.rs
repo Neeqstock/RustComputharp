@@ -11,7 +11,7 @@ use computharp_core::view_model::{
     BowModeView, GuitarVoicing, KeyboardDisplay, KeyboardLegends, KeyboardProfile, KeyboardView, KeyView,
     ScaleView, ViewModel, KeyColorScheme,
 };
-use iced::widget::{column, container, image, row, stack, text, Space};
+use iced::widget::{column, container, image, row, scrollable, stack, text, Space};
 use iced::{Color, ContentFit, Element, Length};
 
 const WHITE: Color = Color::WHITE;
@@ -396,7 +396,7 @@ fn status_row(vm: &ViewModel) -> Element<'static, Message> {
         keyboard_screen("KB2", vm, &vm.secondary_keyboard),
         terminal::titled("MIDI", midi.into()),
         terminal::titled("MUSIC", music.into()),
-        context_preview(&vm.console.preview),
+        context_panel(&vm.console),
     ].spacing(GAP).height(STATUS_ROW_HEIGHT).into()
 }
 
@@ -440,10 +440,8 @@ fn console_menu(
     for message in [console.message.clone(), learning, pfp.error.clone()].into_iter().flatten() {
         menu = menu.push(text(message).font(terminal::MONO).size(terminal::TEXT_PX).color(color(terminal::WARN)));
     }
-    if let Some((prompt, value)) = &console.edit {
-        menu = menu.push(text(format!("{prompt}> {value}_")).font(terminal::MONO)
-            .size(terminal::TEXT_PX).color(color(terminal::ACCENT)));
-        return menu.push(text("type a name  enter ok  esc cancel").font(terminal::MONO)
+    if console.edit.is_some() {
+        return menu.push(text("edit in bottom-right screen").font(terminal::MONO)
             .size(terminal::TEXT_PX).color(terminal::DIM)).into();
     }
     if !active {
@@ -1062,7 +1060,7 @@ fn preview_window(total: usize, selected: usize, maximum: usize) -> std::ops::Ra
 }
 
 fn context_preview(preview: &computharp_core::console::ConsolePreview) -> Element<'static, Message> {
-    const VISIBLE: usize = 7;
+    const VISIBLE: usize = 5;
     let range = preview_window(preview.entries.len(), preview.selected, VISIBLE);
     let mut list = column![].spacing(0);
     if range.start > 0 {
@@ -1097,6 +1095,24 @@ fn context_preview(preview: &computharp_core::console::ConsolePreview) -> Elemen
         Length::Fill,
         Length::Fill,
     )
+}
+
+fn context_panel(console: &computharp_core::console::ConsoleView) -> Element<'static, Message> {
+    let Some((prompt, value)) = &console.edit else {
+        return context_preview(&console.preview);
+    };
+    let color = if console.active { terminal::ACCENT } else { terminal::DIM };
+    let mut editor = column![
+        text(prompt.clone()).font(terminal::MONO).size(terminal::TEXT_PX).color(color),
+        text(format!("{value}_")).font(terminal::MONO).size(terminal::TEXT_PX)
+            .color(if console.active { terminal::TEXT } else { terminal::DIM }),
+        text("Enter confirm / Esc cancel").font(terminal::MONO).size(terminal::TEXT_PX).color(terminal::DIM),
+    ].spacing(4);
+    if let Some(message) = &console.message {
+        editor = editor.push(text(message.clone()).font(terminal::MONO).size(terminal::TEXT_PX)
+            .color(if console.active { terminal::WARN } else { terminal::DIM }));
+    }
+    terminal::screen_sized(scrollable(editor).into(), Length::Fill, Length::Fill)
 }
 
 #[derive(Debug, Clone)]
