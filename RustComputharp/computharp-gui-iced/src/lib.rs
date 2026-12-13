@@ -1030,6 +1030,11 @@ fn render_key(
         label_px(key_h, key.width, chars)
     };
     let mut label_text = text(legend).font(terminal::MONO).size(label_size).color(foreground)
+        .shaping(if display.labels == computharp_core::view_model::KeyLabels::Degrees {
+            iced::widget::text::Shaping::Advanced
+        } else {
+            iced::widget::text::Shaping::Basic
+        })
         .wrapping(iced::widget::text::Wrapping::None);
     if display.centered {
         label_text = label_text.align_x(iced::alignment::Horizontal::Center);

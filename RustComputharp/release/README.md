@@ -103,6 +103,7 @@ panic). The other keyboard keeps its own labels; normal labels return on release
 
 Scale degrees use the selected tonic and major-scale intervals: for example,
 in C, C is `1`, E-flat is `♭3`, F-sharp is `♯4` and B-flat is `♭7`.
+Degree labels use system font fallback for accidental symbols missing from Hack.
 They follow each keyboard's effective pitch, including transpose and the
 octave pedal, regardless of the selected scale/mode. Without a tonic or a
 playable pitch, the label is `-`. This display choice is saved in configurations.
