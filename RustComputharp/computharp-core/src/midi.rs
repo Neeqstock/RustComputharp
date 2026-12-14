@@ -80,6 +80,8 @@ pub trait MidiPort: Send + 'static {
     fn reset_multitouch_distance(&mut self) { self.set_multitouch_distance(0); }
     fn set_multitouch_area(&mut self, _value: u8) {}
     fn reset_multitouch_area(&mut self) { self.set_multitouch_area(0); }
+    fn release_multitouch_distance(&mut self, value: u8) { self.set_multitouch_distance(value); }
+    fn release_multitouch_area(&mut self, value: u8) { self.set_multitouch_area(value); }
     fn set_control_change(&mut self, controller: u8, value: u8) {
         self.send_message(0xB0, controller, value);
     }
@@ -272,6 +274,34 @@ pub struct OutputMapping {
     pub modulation: OutputDestination,
     pub multitouch_distance: OutputDestination,
     pub multitouch_area: OutputDestination,
+    pub distance_release: MultitouchRelease,
+    pub area_release: MultitouchRelease,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MultitouchRelease {
+    pub send_default: bool,
+    pub default_value: u8,
+}
+
+impl std::fmt::Display for MultitouchRelease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}", if self.send_default { "default" } else { "hold" }, self.default_value)
+    }
+}
+
+impl std::str::FromStr for MultitouchRelease {
+    type Err = String;
+    fn from_str(text: &str) -> Result<Self, String> {
+        let (action, value) = text.split_once(':').ok_or("Expected hold:value or default:value")?;
+        let send_default = match action {
+            "hold" => false, "default" => true,
+            _ => return Err("Release action must be hold or default".into()),
+        };
+        let default_value = value.parse::<u8>().map_err(|_| "Default must be between 0 and 127")?;
+        if default_value > 127 { return Err("Default must be between 0 and 127".into()); }
+        Ok(Self { send_default, default_value })
+    }
 }
 
 impl Default for OutputMapping {
@@ -280,6 +310,8 @@ impl Default for OutputMapping {
             expression: OutputDestination::Cc(11), modulation: OutputDestination::Cc(1),
             multitouch_distance: OutputDestination::Disabled,
             multitouch_area: OutputDestination::Disabled,
+            distance_release: MultitouchRelease::default(),
+            area_release: MultitouchRelease::default(),
         }
     }
 }
@@ -297,6 +329,9 @@ impl OutputMapping {
     }
 
     pub fn validate(self) -> Result<(), String> {
+        if self.distance_release.default_value > 127 || self.area_release.default_value > 127 {
+            return Err("Multitouch defaults must be between 0 and 127".into());
+        }
         for destination in [self.expression, self.modulation, self.multitouch_distance, self.multitouch_area] {
             if matches!(destination, OutputDestination::Cc(cc) if cc > 127) {
                 return Err("MIDI output CC must be between 0 and 127".into());

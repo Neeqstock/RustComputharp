@@ -701,9 +701,10 @@ impl Instrument {
             for key in keyboard.note_keys.iter().flatten().filter(|key| key.key_press_state == KeyPressState::Down) {
                 if !self.selector_keys.contains(&(id, key.key_code)) { self.selector_keys.push((id, key.key_code)); }
             }
-            for cc in [64, 120, 123] { self.midi_port.set_control_change(cc, 0); }
-            self.midi_port.restore_keyboard_controls();
-            if hold_multitouch && player == 0 { self.restore_multitouch_output(); }
+            if !hold_multitouch {
+                for cc in [64, 120, 123] { self.midi_port.set_control_change(cc, 0); }
+                self.midi_port.restore_keyboard_controls();
+            }
             return;
         }
         let touchpad_down = self.touchpad_surface().started_at.is_some();
@@ -734,12 +735,13 @@ impl Instrument {
         let previous = self.selected_surface();
         for source in ControlSource::ALL {
             if cfg!(target_os = "linux") { self.select_surface(source); }
-            for cc in [64, 120, 123] { self.midi_port.set_control_change(cc, 0); }
-            self.midi_port.restore_keyboard_controls();
+            if !hold_multitouch {
+                for cc in [64, 120, 123] { self.midi_port.set_control_change(cc, 0); }
+                self.midi_port.restore_keyboard_controls();
+            }
             if !cfg!(target_os = "linux") { break; }
         }
         self.select_surface(previous);
-        if hold_multitouch { self.restore_multitouch_output(); }
     }
 
     fn restore_multitouch_output(&mut self) {
@@ -1133,11 +1135,23 @@ impl Instrument {
             frame.position
         };
         let Some((x, y)) = position else {
+            let had_contact = self.pfp.surface.started_at.is_some();
             if self.pfp.surface.active {
                 self.lift_pfp_touch(!frame.contacts.is_empty());
             }
             if enabled { self.update_multitouch_controls(&frame.contacts, frame.at); }
             if frame.contacts.is_empty() {
+                if had_contact && enabled {
+                    let mapping = self.source_output_mapping(self.bow_mode, ControlSource::Touchpad);
+                    if mapping.distance_release.send_default {
+                        self.midi_port.release_multitouch_distance(mapping.distance_release.default_value);
+                        self.pfp.surface.multitouch_distance = Some(mapping.distance_release.default_value);
+                    }
+                    if mapping.area_release.send_default {
+                        self.midi_port.release_multitouch_area(mapping.area_release.default_value);
+                        self.pfp.surface.multitouch_area = Some(mapping.area_release.default_value);
+                    }
+                }
                 self.pfp.surface.started_at = None;
                 self.midi_port.end_control_touch_hold();
             }

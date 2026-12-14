@@ -46,7 +46,9 @@ repository or stage the ignored reference files.
   originating player, and silence old outputs before changing routing.
 - Two touchpad contacts drive clipped normalized distance; three or more drive
   convex-hull area instead. Both have dedicated per-mode MIDI routes, default
-  Disabled, and share the output guard. Inactive controls reset immediately.
+  Disabled, and share the output guard. Per-mode release behavior independently
+  holds each value or sends its saved 0-127 default on last-finger lift.
+  Focus suspension preserves area/distance rather than invoking controller panic.
   PMP does not provide these sources. Old settings/presets default them to Disabled.
 - Guitar uses last-held-key priority/fallback per physical keyboard row.
   Empty rows stop immediately; only explicitly latched Drone notes sustain.

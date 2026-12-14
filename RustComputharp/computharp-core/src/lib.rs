@@ -174,7 +174,7 @@ impl Instrument {
     }
 
     pub fn release_keyboard_input(&mut self) {
-        self.midi_panic();
+        self.suspend_midi_for_console();
         for keyboard in [&mut self.primary_keyboard, &mut self.secondary_keyboard] {
             for key in keyboard.note_keys.iter_mut().flatten().chain(&mut keyboard.fun_keys) {
                 key.key_press_state = KeyPressState::Up;

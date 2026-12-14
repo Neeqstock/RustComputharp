@@ -174,6 +174,7 @@ impl OutputGuard {
         }) {
             return;
         }
+
         let total = self.pending.len() + self.numpad_pending.len();
         for offset in 0..total {
             let kind = (self.next + offset) % total;
@@ -197,6 +198,19 @@ impl OutputGuard {
                 self.next = (kind + 1) % total;
                 break;
             }
+        }
+    }
+    fn release_multitouch(&mut self, control: usize, value: u8) {
+        let kind = self.kind(control);
+        self.pending[kind] = None;
+        self.values[kind] = None;
+        let destination = self.destination(kind);
+        if destination == OutputDestination::Disabled { return; }
+        let at = self.clock.elapsed();
+        if let Some(owner) = self.owner(destination, self.stream_channel(kind)) {
+            self.send(owner, self.values[owner].expect("owner has a value"), at);
+        } else {
+            self.send(kind, i16::from(value), at);
         }
     }
 }
@@ -328,6 +342,8 @@ impl MidiPort for OutputGuard {
     fn reset_multitouch_distance(&mut self) { self.request_value(self.kind(3), -1, self.clock.elapsed()); }
     fn set_multitouch_distance(&mut self, value: u8) { self.request(self.kind(3), value, self.clock.elapsed()); }
     fn reset_multitouch_area(&mut self) { self.request_value(self.kind(4), -1, self.clock.elapsed()); }
+    fn release_multitouch_distance(&mut self, value: u8) { self.release_multitouch(3, value); }
+    fn release_multitouch_area(&mut self, value: u8) { self.release_multitouch(4, value); }
     fn set_multitouch_area(&mut self, value: u8) { self.request(self.kind(4), value, self.clock.elapsed()); }
     fn set_control_change(&mut self, controller: u8, value: u8) {
         if self.select_inner_channel() { self.inner.set_control_change(controller, value); }
@@ -1131,6 +1147,7 @@ mod tests {
             modulation: OutputDestination::Cc(30),
             multitouch_distance: OutputDestination::ChannelPressure,
             multitouch_area: OutputDestination::Cc(31),
+            ..Default::default()
         }).unwrap();
         messages.lock().unwrap().clear();
         guard.set_control_touch(Some(Duration::ZERO));
@@ -2162,6 +2179,7 @@ mod tests {
         guard.set_output_mapping(OutputMapping {
             expression: OutputDestination::Cc(74), modulation: OutputDestination::Cc(1),
             multitouch_distance: OutputDestination::Cc(2), multitouch_area: OutputDestination::Cc(3),
+            ..Default::default()
         }).unwrap();
         guard.set_control_touch(Some(Duration::ZERO));
         guard.set_control_source(ControlSource::Pmp);
@@ -2419,6 +2437,77 @@ mod tests {
     }
 
     #[test]
+    fn multitouch_release_defaults_are_immediate_and_cancel_pending_values() {
+        let out = Recorder::default();
+        let mut guard = OutputGuard::new(Box::new(out.clone()));
+        guard.set_output_mapping(OutputMapping {
+            expression: OutputDestination::Disabled, modulation: OutputDestination::Disabled,
+            multitouch_distance: OutputDestination::PitchBend,
+            multitouch_area: OutputDestination::Cc(74), ..Default::default()
+        }).unwrap();
+        guard.set_control_touch(Some(Duration::ZERO));
+        guard.last_sent = Some(guard.clock.elapsed());
+        guard.set_multitouch_distance(127);
+        guard.set_multitouch_area(127);
+        out.1.lock().unwrap().clear();
+        guard.release_multitouch_distance(64);
+        guard.release_multitouch_area(96);
+        guard.end_control_touch_hold();
+        guard.flush_at(Duration::from_secs(10));
+        assert_eq!(*out.1.lock().unwrap(), [vec![0xE0, 0, 64], vec![0xB0, 74, 96]]);
+    }
+
+    #[test]
+    fn last_finger_release_applies_defaults_but_focus_loss_preserves_geometry() {
+        use crate::input::TouchpadFrame;
+        use crate::view_model::BowModeView;
+        use crate::Instrument;
+
+        for mode in [BowModeView::Bow, BowModeView::Pad, BowModeView::Guitar, BowModeView::PadHold] {
+            for (focus_loss, distance_release, area_release, distance, area) in [
+                (false, "default:96", "hold:32", 96, 64),
+                (false, "hold:32", "default:24", 64, 24),
+                (true, "default:96", "hold:32", 64, 64),
+                (true, "hold:32", "default:24", 64, 64),
+            ] {
+                let out = Recorder::default();
+                let mut instrument = Instrument::new(Box::new(OutputGuard::new(Box::new(out.clone()))));
+                instrument.configure_output_mapping(mode, OutputMapping {
+                    expression: OutputDestination::Disabled, modulation: OutputDestination::Disabled,
+                    multitouch_distance: OutputDestination::Cc(74), multitouch_area: OutputDestination::Cc(71),
+                    distance_release: distance_release.parse().unwrap(),
+                    area_release: area_release.parse().unwrap(),
+                }).unwrap();
+                instrument.set_bow_mode(mode);
+                instrument.set_multitouch_guard(0).unwrap();
+                out.1.lock().unwrap().clear();
+                for (contacts, at) in [
+                    (vec![(0.0, 0.0), (0.3, 0.4)], 0),
+                    (vec![(0.0, 0.0), (1.0, 0.0), (0.0, 1.0)], 1),
+                ] {
+                    instrument.process_touchpad(TouchpadFrame { contact_ids: Vec::new(),
+                        position: Some((0.0, 0.0)), contacts, at: Duration::from_millis(at),
+                    }).unwrap();
+                }
+                if focus_loss {
+                    instrument.release_keyboard_input();
+                    instrument.suspend_touchpad_touch();
+                } else {
+                    instrument.process_touchpad(TouchpadFrame { contact_ids: Vec::new(),
+                        position: None, contacts: Vec::new(), at: Duration::from_millis(2),
+                    }).unwrap();
+                }
+                let messages = out.1.lock().unwrap().clone();
+                assert_eq!(messages.iter().rev().find(|msg| msg.starts_with(&[0xB0, 74])),
+                    Some(&vec![0xB0, 74, distance]), "{mode:?}");
+                assert_eq!(messages.iter().rev().find(|msg| msg.starts_with(&[0xB0, 71])),
+                    Some(&vec![0xB0, 71, area]), "{mode:?}");
+                assert!(!messages.contains(&vec![0xB0, 121, 0]), "{mode:?}");
+            }
+        }
+    }
+
+    #[test]
     fn contact_count_switches_keep_the_last_mapped_midi_values() {
         use crate::input::TouchpadFrame;
         use crate::view_model::BowModeView;
@@ -2429,6 +2518,7 @@ mod tests {
         instrument.configure_output_mapping(BowModeView::Pad, OutputMapping {
             expression: OutputDestination::Disabled, modulation: OutputDestination::Disabled,
             multitouch_distance: OutputDestination::Cc(74), multitouch_area: OutputDestination::ChannelPressure,
+            ..Default::default()
         }).unwrap();
         instrument.set_bow_mode(BowModeView::Pad);
         instrument.set_multitouch_guard(0).unwrap();
@@ -2464,6 +2554,7 @@ mod tests {
             instrument.configure_output_mapping(mode, OutputMapping {
                 expression: OutputDestination::Disabled, modulation: OutputDestination::Disabled,
                 multitouch_distance: OutputDestination::Cc(74), multitouch_area: OutputDestination::ChannelPressure,
+                ..Default::default()
             }).unwrap();
             instrument.set_bow_mode(mode);
             instrument.set_multitouch_guard(0).unwrap();
@@ -2513,6 +2604,7 @@ mod tests {
             instrument.configure_output_mapping(mode, OutputMapping {
                 expression: OutputDestination::Disabled, modulation: OutputDestination::Disabled,
                 multitouch_distance: OutputDestination::Cc(74), multitouch_area: OutputDestination::ChannelPressure,
+                ..Default::default()
             }).unwrap();
             instrument.set_bow_mode(mode);
             instrument.set_multitouch_guard(0).unwrap();
@@ -2549,6 +2641,7 @@ mod tests {
             instrument.configure_output_mapping(mode, OutputMapping {
                 expression: OutputDestination::Disabled, modulation: OutputDestination::Disabled,
                 multitouch_distance: OutputDestination::Cc(74), multitouch_area: OutputDestination::ChannelPressure,
+                ..Default::default()
             }).unwrap();
             instrument.set_bow_mode(mode);
             instrument.midi_port.set_expression_rate(10).unwrap();

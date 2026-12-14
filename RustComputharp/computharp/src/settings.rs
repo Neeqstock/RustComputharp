@@ -523,17 +523,20 @@ pub fn load(path: &Path) -> Result<Option<Settings>, String> {
                             return Err(format!("Duplicate setting: {key}"));
                         }
                         let fields = value.split(',').map(str::trim).collect::<Vec<_>>();
-                        let (expression, modulation, distance, area) = match fields.as_slice() {
-                            [expression, modulation] => (*expression, *modulation, "off", "off"),
-                            [expression, modulation, distance] => (*expression, *modulation, *distance, "off"),
-                            [expression, modulation, distance, area] => (*expression, *modulation, *distance, *area),
-                            _ => return Err(format!("{key} must contain expression,modulation[,multitouch_distance,multitouch_area]")),
+                        let (expression, modulation, distance, area, distance_release, area_release) = match fields.as_slice() {
+                            [expression, modulation] => (*expression, *modulation, "off", "off", "hold:0", "hold:0"),
+                            [expression, modulation, distance] => (*expression, *modulation, *distance, "off", "hold:0", "hold:0"),
+                            [expression, modulation, distance, area] => (*expression, *modulation, *distance, *area, "hold:0", "hold:0"),
+                            [expression, modulation, distance, area, dr, ar] => (*expression, *modulation, *distance, *area, *dr, *ar),
+                            _ => return Err(format!("{key} must contain expression,modulation[,multitouch_distance,multitouch_area[,distance_release,area_release]]")),
                         };
                         let mapping = OutputMapping {
                             expression: expression.parse()?,
                             modulation: modulation.parse()?,
                             multitouch_distance: distance.parse()?,
                             multitouch_area: area.parse()?,
+                            distance_release: distance_release.parse()?,
+                            area_release: area_release.parse()?,
                         };
                         mapping.validate_for_source(BowModeView::MAPPING_SLOTS[slot].1)?;
                         output_mappings[slot] = Some(mapping);
@@ -728,7 +731,8 @@ pub fn save(path: &Path, settings: Settings) -> Result<(), String> {
                 writeln!(file, "{key}={},{},{}", config.channel, config.x_cc, config.y_cc)?;
             }
             for (key, mapping) in OUTPUT_KEYS.iter().zip(settings.output_mappings) {
-                writeln!(file, "{key}={},{},{},{}", mapping.expression, mapping.modulation, mapping.multitouch_distance, mapping.multitouch_area)?;
+                writeln!(file, "{key}={},{},{},{},{},{}", mapping.expression, mapping.modulation,
+                    mapping.multitouch_distance, mapping.multitouch_area, mapping.distance_release, mapping.area_release)?;
             }
             for (index, inversion) in settings.axis_inversions.iter().enumerate() {
                 writeln!(file, "{}={}\n{}={}", INVERSION_KEYS[index * 2], inversion.invert_x,
@@ -952,7 +956,9 @@ mod tests {
                 OutputMapping { expression: OutputDestination::Cc(74), modulation: OutputDestination::Disabled, ..Default::default() },
                 OutputMapping::default(), OutputMapping::default(), OutputMapping::default(),
                 OutputMapping { multitouch_distance: OutputDestination::Cc(74),
-                    multitouch_area: OutputDestination::ChannelPressure, ..Default::default() },
+                    multitouch_area: OutputDestination::ChannelPressure,
+                    distance_release: "default:96".parse().unwrap(),
+                    area_release: "hold:32".parse().unwrap(), ..Default::default() },
                 OutputMapping::default(), OutputMapping::default(),
             ],
             scale_root: Some(AbsNotes::D),

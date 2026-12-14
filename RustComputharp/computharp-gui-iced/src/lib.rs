@@ -216,6 +216,8 @@ pub struct OutputControls {
     pub modulation_kind: OutputKind,
     pub multitouch_distance_kind: OutputKind,
     pub multitouch_area_kind: OutputKind,
+    pub distance_release: computharp_core::midi::MultitouchRelease,
+    pub area_release: computharp_core::midi::MultitouchRelease,
 }
 
 impl OutputControls {
@@ -225,6 +227,8 @@ impl OutputControls {
             modulation_kind: OutputKind::from_destination(mapping.modulation),
             multitouch_distance_kind: OutputKind::from_destination(mapping.multitouch_distance),
             multitouch_area_kind: OutputKind::from_destination(mapping.multitouch_area),
+            distance_release: mapping.distance_release,
+            area_release: mapping.area_release,
         }
     }
 
@@ -234,6 +238,8 @@ impl OutputControls {
             modulation: self.modulation_kind.destination(),
             multitouch_distance: self.multitouch_distance_kind.destination(),
             multitouch_area: self.multitouch_area_kind.destination(),
+            distance_release: self.distance_release,
+            area_release: self.area_release,
         };
         mapping.validate()?;
         Ok(mapping)

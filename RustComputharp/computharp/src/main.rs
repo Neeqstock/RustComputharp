@@ -2536,9 +2536,9 @@ mod tests {
             OutputMapping { expression: Destination::Cc(74), modulation: Destination::Disabled, ..Default::default() },
             OutputMapping { expression: Destination::ChannelPressure, modulation: Destination::PitchBend, ..Default::default() },
             OutputMapping { expression: Destination::PitchBend, modulation: Destination::Disabled,
-                multitouch_distance: Destination::Cc(74), multitouch_area: Destination::Cc(7) },
+                multitouch_distance: Destination::Cc(74), multitouch_area: Destination::Cc(7), ..Default::default() },
             OutputMapping { expression: Destination::Disabled, modulation: Destination::ChannelPressure,
-                multitouch_distance: Destination::PitchBend, multitouch_area: Destination::Cc(74) },
+                multitouch_distance: Destination::PitchBend, multitouch_area: Destination::Cc(74), ..Default::default() },
             OutputMapping::default(),
             OutputMapping::default(), OutputMapping::default(),
         ];

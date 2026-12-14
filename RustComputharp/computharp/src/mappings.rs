@@ -118,7 +118,13 @@ struct Output {
     multitouch_distance: String,
     #[serde(default = "disabled_output")]
     multitouch_area: String,
+    #[serde(default = "hold_release")]
+    distance_release: String,
+    #[serde(default = "hold_release")]
+    area_release: String,
 }
+
+fn hold_release() -> String { "hold:0".into() }
 
 fn disabled_output() -> String {
     "off".into()
@@ -212,6 +218,8 @@ fn encode(name: &str, settings: &Settings, complete: bool) -> Result<String, Str
                 expression: mapping.expression.to_string(), modulation: mapping.modulation.to_string(),
                 multitouch_distance: mapping.multitouch_distance.to_string(),
                 multitouch_area: mapping.multitouch_area.to_string(),
+                distance_release: mapping.distance_release.to_string(),
+                area_release: mapping.area_release.to_string(),
             })
         }).collect(),
         touchpad_invert_x: settings.axis_inversions[0].invert_x,
@@ -306,6 +314,8 @@ fn read_mapping(path: &Path) -> Result<(String, Settings, bool), String> {
             modulation: output.modulation.parse().map_err(&invalid)?,
             multitouch_distance: output.multitouch_distance.parse().map_err(&invalid)?,
             multitouch_area: output.multitouch_area.parse().map_err(&invalid)?,
+            distance_release: output.distance_release.parse().map_err(&invalid)?,
+            area_release: output.area_release.parse().map_err(&invalid)?,
         };
     }
     let mut settings = Settings {
@@ -574,7 +584,8 @@ mod tests {
                 OutputMapping { expression: OutputDestination::Cc(74), modulation: OutputDestination::Disabled, ..Default::default() },
                 OutputMapping::default(), OutputMapping::default(), OutputMapping::default(),
                 OutputMapping { expression: OutputDestination::Cc(7), modulation: OutputDestination::Cc(2),
-                    multitouch_distance: OutputDestination::PitchBend, multitouch_area: OutputDestination::ChannelPressure },
+                    multitouch_distance: OutputDestination::PitchBend, multitouch_area: OutputDestination::ChannelPressure,
+                    distance_release: "default:96".parse().unwrap(), area_release: "hold:32".parse().unwrap() },
                 OutputMapping::default(), OutputMapping::default(),
             ],
             ..Settings::default()
@@ -771,6 +782,8 @@ mod tests {
             let output = output.as_object_mut().unwrap();
             output.remove("multitouch_distance");
             output.remove("multitouch_area");
+            output.remove("distance_release");
+            output.remove("area_release");
         }
         std::fs::write(&path, serde_json::to_string(&contents).unwrap()).unwrap();
         let loaded = load(&dir, "legacy").unwrap();
@@ -785,6 +798,7 @@ mod tests {
             assert_eq!((actual.expression, actual.modulation), (old.expression, old.modulation));
             assert_eq!((actual.multitouch_distance, actual.multitouch_area),
                 (OutputDestination::Disabled, OutputDestination::Disabled));
+            assert_eq!((actual.distance_release, actual.area_release), Default::default());
         }
         for value in [serde_json::json!("unknown"), serde_json::json!("cc:128"), serde_json::Value::Null] {
             contents["outputs"]["output_touchpad_pad"]["multitouch_area"] = value;

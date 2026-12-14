@@ -89,6 +89,8 @@ impl MidiPort for OwnedMidi {
     fn reset_multitouch_distance(&mut self) { self.inner.reset_multitouch_distance(); }
     fn set_multitouch_area(&mut self, value: u8) { self.inner.set_multitouch_area(value); }
     fn reset_multitouch_area(&mut self) { self.inner.reset_multitouch_area(); }
+    fn release_multitouch_distance(&mut self, value: u8) { self.inner.release_multitouch_distance(value); }
+    fn release_multitouch_area(&mut self, value: u8) { self.inner.release_multitouch_area(value); }
     fn set_control_change(&mut self, controller: u8, value: u8) { self.inner.set_control_change(controller, value); }
     fn set_numpad_cc_live(&mut self, owner: u8, controller: u8, value: u8) {
         self.inner.set_numpad_cc_live(owner, controller, value);

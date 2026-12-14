@@ -435,9 +435,13 @@ Enabled sources must use distinct destinations.
   the contacts, excluding interior/duplicate points and avoiding crossing edges.
   Its area runs from 0 to 127 for the full normalized pad. Collinear contacts
   have area zero. The XY graph shows a white outline and light fill.
-- Distance and area retain their last recognized values after contacts lift in
-  all touchpad play modes, including when capture is paused or the terminal is
-  opened. Changing mode, explicitly resetting capture or disabling multitouch
+- In **MIDI out**, use the arrow keys to reach **Distance on release** and
+  **Area on release**. Each independently selects **Hold last value** (the
+  default) or **Send default** when the last finger lifts. Set **Distance default**
+  and **Area default** to 0-127; these settings are saved per touchpad play mode
+  and included in presets. For pitch bend, 64 is center and 0 is full bend down.
+  Focus loss, paused capture and terminal entry preserve area/distance outputs;
+  they do not trigger the release action. Changing mode, explicitly resetting capture or disabling multitouch
   neutralizes controls: CC/pressure -> 0, pitch bend -> center. A real value zero
   still means full bend down.
 - Values use raw normalized contact coordinates, independently of Bow

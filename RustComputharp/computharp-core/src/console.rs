@@ -238,6 +238,10 @@ enum Row {
     Modulation,
     MultitouchDistance,
     MultitouchArea,
+    DistanceRelease,
+    DistanceDefault,
+    AreaRelease,
+    AreaDefault,
     MappingSource,
     InvertX,
     InvertY,
@@ -696,6 +700,9 @@ impl Instrument {
                     rows.push(Row::MultitouchArea);
                 }
                 rows.push(Row::MappingSource);
+                if self.console.mapping_source == ControlSource::Touchpad {
+                    rows.extend([Row::DistanceRelease, Row::DistanceDefault, Row::AreaRelease, Row::AreaDefault]);
+                }
                 rows
             }
             ConsoleScreen::MidiOut => vec![Row::Guard],
@@ -786,7 +793,8 @@ impl Instrument {
                 }
             }
             (_, _) => match self.current_row() {
-                Some(Row::Expression | Row::Modulation | Row::MultitouchDistance | Row::MultitouchArea | Row::Apply) => {
+                Some(Row::Expression | Row::Modulation | Row::MultitouchDistance | Row::MultitouchArea
+                    | Row::DistanceRelease | Row::DistanceDefault | Row::AreaRelease | Row::AreaDefault | Row::Apply) => {
                     if let Some(mapping) = self.console.pending {
                         self.apply_pending_output(mapping);
                     }
@@ -1216,6 +1224,20 @@ impl Instrument {
                 }
                 true
             }
+            Row::DistanceRelease | Row::DistanceDefault | Row::AreaRelease | Row::AreaDefault => {
+                if let Some(mapping) = &mut self.console.pending {
+                    let release = if matches!(row, Row::DistanceRelease | Row::DistanceDefault) {
+                        &mut mapping.distance_release
+                    } else { &mut mapping.area_release };
+                    if matches!(row, Row::DistanceRelease | Row::AreaRelease) {
+                        release.send_default = !release.send_default;
+                    } else {
+                        release.default_value = (i32::from(release.default_value) + delta).clamp(0, 127) as u8;
+                    }
+                    self.console.message = None;
+                }
+                true
+            }
             Row::Guard => {
                 let step = delta.signum() * if delta.abs() >= FAST_STEP { FAST_STEP } else { GUARD_STEP };
                 let hz = (i32::from(self.expression_hz) + step)
@@ -1517,6 +1539,19 @@ impl Instrument {
                         Some(dirty(pending.multitouch_distance, applied.multitouch_distance)), true, false),
                     Row::MultitouchArea => entry("Multitouch area",
                         Some(dirty(pending.multitouch_area, applied.multitouch_area)), true, false),
+                    Row::DistanceRelease | Row::AreaRelease => {
+                        let (name, value, old) = if *row == Row::DistanceRelease {
+                            ("Distance on release", pending.distance_release, applied.distance_release)
+                        } else { ("Area on release", pending.area_release, applied.area_release) };
+                        let label = if value.send_default { "Send default" } else { "Hold last value" };
+                        entry(name, Some(format!("{label}{}", if value.send_default != old.send_default { " *" } else { "" })), true, false)
+                    }
+                    Row::DistanceDefault | Row::AreaDefault => {
+                        let (name, value, old) = if *row == Row::DistanceDefault {
+                            ("Distance default", pending.distance_release, applied.distance_release)
+                        } else { ("Area default", pending.area_release, applied.area_release) };
+                        entry(name, Some(number(value.default_value, old.default_value)), true, false)
+                    }
                     Row::Guard => entry("Guard", Some(format!("{} msg/s", self.expression_hz)), true, false),
                     Row::Apply => entry("Apply", None, false, false),
                     Row::Reset => entry("Reset", None, false, false),
@@ -1919,6 +1954,10 @@ impl Row {
             Self::Expression => "Expression destination", Self::Modulation => "X / mod destination",
             Self::MultitouchDistance => "Multitouch distance",
             Self::MultitouchArea => "Multitouch area",
+            Self::DistanceRelease => "Distance on release",
+            Self::DistanceDefault => "Distance default",
+            Self::AreaRelease => "Area on release",
+            Self::AreaDefault => "Area default",
             Self::Guard => "Guard", Self::Apply => "Apply", Self::Reset => "Reset",
             Self::XOutput => "Pad/guitar X out",
             Self::Sensitivity => "Bow sensitivity", Self::Smoothing => "Bow smoothing",
@@ -2749,6 +2788,26 @@ mod tests {
         assert!(instrument.configure_output_mapping(BowModeView::Pad, OutputMapping {
             multitouch_area: OutputDestination::Cc(74), ..Default::default()
         }).unwrap_err().contains("touchpad"));
+    }
+
+    #[test]
+    fn multitouch_release_editor_applies_actions_and_defaults_independently() {
+        use crate::output_guard::OutputGuard;
+        let mut instrument = Instrument::new(Box::new(OutputGuard::new(Box::new(SilentMidi))));
+        instrument.set_bow_mode(BowModeView::Pad);
+        instrument.toggle_console();
+        instrument.console_input(ConsoleKey::Digit(4));
+        instrument.console.cursor = instrument.rows().iter().position(|row| *row == Row::DistanceRelease).unwrap();
+        instrument.console_input(ConsoleKey::Right);
+        instrument.console_input(ConsoleKey::Down);
+        instrument.console_input(ConsoleKey::Right);
+        instrument.console_input(ConsoleKey::Enter);
+        let mapping = instrument.output_mapping(BowModeView::Pad);
+        assert!(mapping.distance_release.send_default);
+        assert_eq!(mapping.distance_release.default_value, 1);
+        assert_eq!(mapping.area_release, Default::default());
+        assert_eq!(instrument.source_output_mapping(BowModeView::Bow, ControlSource::Touchpad), OutputMapping::default());
+        assert_eq!(instrument.source_output_mapping(BowModeView::Pad, ControlSource::Pmp), OutputMapping::default());
     }
 
     #[test]
