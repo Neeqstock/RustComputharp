@@ -572,6 +572,18 @@ impl Instrument {
         KeyboardId::NaK
     }
 
+    /// Prevents a held Left Ctrl used in an application shortcut from triggering the drone on release.
+    pub fn consume_drone_shortcut(&mut self, device_name: &str) {
+        let id = self.identify_keyboard(device_name);
+        let key = (id, 0xA2);
+        if id != KeyboardId::NaK
+            && self.find_key(id, key.1).is_some_and(|(_, _, state)| state == KeyPressState::Down)
+            && !self.shortcut_keys.contains(&key)
+        {
+            self.shortcut_keys.push(key);
+        }
+    }
+
     fn selector_pressed(&self, id: KeyboardId) -> bool {
         let keyboard = match id {
             KeyboardId::Primary => &self.primary_keyboard,

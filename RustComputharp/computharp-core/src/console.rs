@@ -249,6 +249,7 @@ enum Row {
     Smoothing,
     Deadzone,
     MultitouchGuard,
+    MultitouchEnabled(usize),
     Input,
     Refresh,
     Disconnect,
@@ -286,6 +287,7 @@ enum Row {
     KeyTransparency,
     ColoredKeyTransparency,
     TransparencyEnabled,
+    WoodBorder,
     MultiplayerMenu,
     MultiplayerEnabled,
     PlayerOneMode,
@@ -499,6 +501,11 @@ impl Instrument {
         }));
     }
 
+    pub fn toggle_transparency(&mut self) {
+        self.keyboard_display.transparency_enabled = !self.keyboard_display.transparency_enabled;
+        self.console.events.push(ConsoleEvent::SettingsChanged);
+    }
+
     pub(crate) fn follow_numpad_card(&mut self, player: usize) {
         let selected = self.numpad_deck().selected[player];
         if let Some(index) = self.numpad_deck().cards.iter().position(|card| card.id == selected) {
@@ -656,7 +663,7 @@ impl Instrument {
                 Row::NumpadCardsMenu,
             ],
             ConsoleScreen::Appearance => vec![Row::BackgroundTransparency, Row::ScreenTransparency,
-                Row::KeyTransparency, Row::ColoredKeyTransparency, Row::TransparencyEnabled],
+                Row::KeyTransparency, Row::ColoredKeyTransparency, Row::TransparencyEnabled, Row::WoodBorder],
             ConsoleScreen::Multiplayer => vec![
                 Row::MultiplayerEnabled, Row::PlayerOneMode, Row::PlayerOneChannel,
                 Row::PlayerTwoMode, Row::PlayerTwoChannel,
@@ -680,7 +687,7 @@ impl Instrument {
             ],
             ConsoleScreen::Surface => vec![
                 Row::Sensitivity, Row::Smoothing, Row::Deadzone, Row::MappingSource, Row::InvertX, Row::InvertY,
-                Row::MultitouchGuard,
+                Row::MultitouchGuard, Row::MultitouchEnabled(0), Row::MultitouchEnabled(1),
             ],
             ConsoleScreen::MidiOut if self.console.pending.is_some() => {
                 let mut rows = vec![Row::Expression, Row::Modulation, Row::Guard, Row::Apply, Row::Reset];
@@ -912,7 +919,8 @@ impl Instrument {
                     self.console_adjust(1);
                 }
                 Some(Row::XOutput | Row::MappingSource | Row::InvertX | Row::InvertY | Row::Layout | Row::KeyLabels | Row::KeyAlignment
-                    | Row::KeyProfile | Row::KeyLegends | Row::KeySaturation | Row::KeyColors | Row::TransparencyEnabled) => {
+                    | Row::KeyProfile | Row::KeyLegends | Row::KeySaturation | Row::KeyColors | Row::TransparencyEnabled
+                    | Row::WoodBorder | Row::MultitouchEnabled(_)) => {
                     self.console_adjust(1);
                 }
                 Some(Row::Input) => {
@@ -1264,7 +1272,11 @@ impl Instrument {
                 true
             }
             Row::TransparencyEnabled => {
-                self.keyboard_display.transparency_enabled = !self.keyboard_display.transparency_enabled;
+                self.toggle_transparency();
+                true
+            }
+            Row::WoodBorder => {
+                self.keyboard_display.wood_border = !self.keyboard_display.wood_border;
                 self.console.events.push(ConsoleEvent::SettingsChanged);
                 true
             }
@@ -1290,6 +1302,17 @@ impl Instrument {
                     self.keyboard_display.centered = !self.keyboard_display.centered;
                 }
                 self.console.events.push(ConsoleEvent::SettingsChanged);
+                true
+            }
+            Row::MultitouchEnabled(player) => {
+                let enabled = !self.multitouch_enabled()[player];
+                match self.set_multitouch_enabled(player, enabled) {
+                    Ok(()) => {
+                        self.console.message = None;
+                        self.console.events.push(ConsoleEvent::SettingsChanged);
+                    }
+                    Err(error) => self.console.message = Some(error),
+                }
                 true
             }
             Row::Sensitivity | Row::Smoothing | Row::Deadzone | Row::MultitouchGuard => {
@@ -1505,6 +1528,8 @@ impl Instrument {
                         Some(format!("{}% per edge", settings.border_deadzone_percent)), true, false),
                     Row::MultitouchGuard => entry("Multitouch guard",
                         Some(format!("{} ms", settings.multitouch_guard_ms)), true, false),
+                    Row::MultitouchEnabled(player) => entry(&format!("Multitouch KB{}", player + 1),
+                        Some(if self.multitouch_enabled()[*player] { "on" } else { "off" }.into()), true, false),
                     Row::Input => entry("Input", Some(if wanted_port == self.console.port_selected {
                         port_name(wanted_port)
                     } else { format!("{} *", port_name(wanted_port)) }), true, false),
@@ -1551,6 +1576,7 @@ impl Instrument {
                     Row::KeyTransparency => entry("Black keys", Some(format!("{}%", self.keyboard_display.key_transparency)), true, false),
                     Row::ColoredKeyTransparency => entry("Colored keys", Some(format!("{}%", self.keyboard_display.colored_key_transparency)), true, false),
                     Row::TransparencyEnabled => entry("Transparency", Some(if self.keyboard_display.transparency_enabled { "on" } else { "off" }.into()), true, false),
+                    Row::WoodBorder => entry("Wood border", Some(if self.keyboard_display.wood_border { "on" } else { "off" }.into()), true, false),
                     Row::MultiplayerMenu => entry("Multiplayer", None, false, false),
                     Row::NumpadMenu => entry("Numpad MIDI", None, false, false),
                     Row::NumpadCardsMenu => entry("Keypad cards", None, false, false),
@@ -1696,6 +1722,7 @@ impl Instrument {
             ConsoleScreen::NumpadCards => vec![format!("New / duplicate target: KB{} (change in Numpad MIDI).", self.console.numpad_player + 1)],
             ConsoleScreen::Surface => vec![
                 "1-3 Bow response / borders; 4-6 controller source / axis inversions.".into(),
+                "7 Multitouch guard; 8-9 multitouch for KB1 / KB2.".into(),
             ],
             ConsoleScreen::MidiOut if self.console.pending.is_some() => vec![
                 format!("Editing {} / {}. * = pending; Enter applies the selected destination.",
@@ -1895,7 +1922,8 @@ impl Row {
             Self::Guard => "Guard", Self::Apply => "Apply", Self::Reset => "Reset",
             Self::XOutput => "Pad/guitar X out",
             Self::Sensitivity => "Bow sensitivity", Self::Smoothing => "Bow smoothing",
-            Self::Deadzone => "Border deadzone", Self::MultitouchGuard => "Multitouch guard", Self::Input => "Input",
+            Self::Deadzone => "Border deadzone", Self::MultitouchGuard => "Multitouch guard",
+            Self::MultitouchEnabled(_) => "Multitouch", Self::Input => "Input",
             Self::Refresh => "Refresh ports", Self::Disconnect => "Disconnect",
             Self::Channel => "Channel", Self::XCc => "X CC", Self::YCc => "Y CC",
             Self::ApplyInput => "Apply", Self::ResetInput => "Reset input",
@@ -1917,6 +1945,7 @@ impl Row {
             Self::KeyTransparency => "Key transparency",
             Self::ColoredKeyTransparency => "Colored key transparency",
             Self::TransparencyEnabled => "Transparency",
+            Self::WoodBorder => "Wood border",
             Self::MultiplayerMenu | Self::MultiplayerEnabled => "Multiplayer",
             Self::NumpadMenu => "Numpad MIDI", Self::NumpadPlayer => "Keyboard",
             Self::NumpadRoutingMenu => "Numpad routing & look",
@@ -2005,6 +2034,22 @@ mod tests {
         assert_eq!(instrument.keyboard_display().colored_key_transparency, 0);
         assert_eq!(instrument.keyboard_display().key_transparency, 5);
         assert_eq!(instrument.keyboard_display().screen_transparency, 5);
+        instrument.take_console_events();
+        instrument.console_input(ConsoleKey::Digit(5));
+        assert!(!instrument.keyboard_display().transparency_enabled);
+        assert_eq!(instrument.keyboard_display().key_transparency, 5);
+        assert_eq!(instrument.take_console_events(), [ConsoleEvent::SettingsChanged]);
+        instrument.console_input(ConsoleKey::Enter);
+        assert!(instrument.keyboard_display().transparency_enabled);
+        instrument.take_console_events();
+        instrument.console_input(ConsoleKey::Digit(6));
+        assert!(instrument.keyboard_display().wood_border);
+        instrument.console_input(ConsoleKey::Digit(5));
+        assert!(!instrument.keyboard_display().transparency_enabled);
+        assert!(instrument.keyboard_display().wood_border);
+        instrument.console_input(ConsoleKey::Digit(6));
+        assert!(!instrument.keyboard_display().wood_border);
+        assert_eq!(instrument.take_console_events(), vec![ConsoleEvent::SettingsChanged; 3]);
     }
 
     #[test]
@@ -2143,6 +2188,37 @@ mod tests {
         instrument.process_key_event("keyboard", 0xA5, Up);
         instrument.process_key_event("keyboard", 0xA3, Up);
         assert_eq!(instrument.multitouch_enabled(), [false, false]);
+    }
+
+    #[test]
+    fn surface_multitouch_controls_share_state_with_shortcuts() {
+        let mut instrument = Instrument::new(Box::new(SilentMidi));
+        instrument.primary_keyboard.raw_device_name = Some("keyboard".into());
+        instrument.secondary_keyboard.raw_device_name = Some("keyboard2".into());
+        instrument.set_console_active(true);
+        instrument.console_go(ConsoleScreen::Surface, 0);
+        let entries = instrument.console_view().entries;
+        assert_eq!((&entries[7].label[..], entries[7].value.as_deref()), ("Multitouch KB1", Some("on")));
+        assert_eq!((&entries[8].label[..], entries[8].value.as_deref()), ("Multitouch KB2", Some("on")));
+
+        instrument.console_input(ConsoleKey::Digit(8));
+        instrument.console_input(ConsoleKey::Digit(9));
+        assert_eq!(instrument.multitouch_enabled(), [false, false]);
+        assert_eq!(instrument.take_console_events(), vec![ConsoleEvent::SettingsChanged; 2]);
+        instrument.console_input(ConsoleKey::Left);
+        assert_eq!(instrument.multitouch_enabled(), [false, true]);
+        assert_eq!(instrument.take_console_events(), vec![ConsoleEvent::SettingsChanged]);
+
+        use crate::KeyPressState::{Down, Up};
+        instrument.process_key_event("keyboard", 0xA3, Down);
+        instrument.process_key_event("keyboard", 0xA5, Down);
+        instrument.process_key_event("keyboard", 0xA5, Up);
+        instrument.process_key_event("keyboard", 0xA3, Up);
+        assert_eq!(instrument.multitouch_enabled(), [true, true]);
+        assert_eq!(instrument.console_view().entries[7].value.as_deref(), Some("on"));
+        assert_eq!(instrument.take_console_events(), vec![ConsoleEvent::SettingsChanged]);
+        instrument.console_input(ConsoleKey::Digit(8));
+        assert_eq!(instrument.multitouch_enabled(), [false, true]);
     }
 
     #[test]

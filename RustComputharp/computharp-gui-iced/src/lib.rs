@@ -35,6 +35,16 @@ fn transparent_background(color: Color, transparency: u8) -> Color {
     Color { a: color.a * opacity(transparency), ..color }
 }
 
+fn effective_display(mut display: KeyboardDisplay) -> KeyboardDisplay {
+    if !display.transparency_enabled {
+        display.background_transparency = 0;
+        display.screen_transparency = 0;
+        display.key_transparency = 0;
+        display.colored_key_transparency = 0;
+    }
+    display
+}
+
 fn key_fill(base: Color, visible: Color, display: KeyboardDisplay) -> Color {
     let transparency = if base.r == 0.0 && base.g == 0.0 && base.b == 0.0 {
         display.key_transparency
@@ -263,14 +273,15 @@ impl IcedAdapter {
         &self, vm: &ViewModel, pfp: &PfpControls, touchpad: &TouchpadControls, logical_width: f32,
     ) -> Element<'static, Message> {
         let logical_width = logical_width.min(DESIGN_WIDTH);
+        let display = effective_display(vm.keyboard_display);
         let key_h = key_height(logical_width);
         let primary = &vm.primary_keyboard;
         let secondary = &vm.secondary_keyboard;
         let scale = vm.scale.as_ref();
 
-        let profile = vm.keyboard_display.profile;
+        let profile = display.profile;
         let main = container(render_rows(
-            &main_layout(profile), primary, secondary, scale, vm.keyboard_display, key_h,
+            &main_layout(profile), primary, secondary, scale, display, key_h,
         )).width(Length::FillPortion(if profile == KeyboardProfile::LaptopIntegratedIso { 60 } else { 74 }));
         let keyboard = if profile.has_numpad() {
             let gap = if matches!(profile, KeyboardProfile::Compact96 | KeyboardProfile::LaptopIntegratedIso) {
@@ -279,7 +290,7 @@ impl IcedAdapter {
             row![
                 main,
                 Space::with_width(gap),
-                container(render_numpad(primary, secondary, scale, vm.keyboard_display, key_h))
+                container(render_numpad(primary, secondary, scale, display, key_h))
                     .width(Length::FillPortion(16)),
             ]
         } else {
@@ -296,23 +307,23 @@ impl IcedAdapter {
             .map(|(x, y)| (f64::from(x) / 127.0, 1.0 - f64::from(y) / 127.0));
         let (touchpad_label, touchpad_points, held) = touchpad_plot(vm, touchpad);
         let bottom = row![
-            terminal::screen_sized(levels_panel(vm), Length::Fill, Length::Fill, vm.keyboard_display.screen_transparency),
-            terminal::xy_pad_contacts(touchpad_label, touchpad_points, XY_SIZE, held, vm.keyboard_display.screen_transparency),
-            terminal::xy_pad_contacts("PMP", pfp_point.as_slice(), XY_SIZE, false, vm.keyboard_display.screen_transparency),
+            terminal::screen_sized(levels_panel(vm), Length::Fill, Length::Fill, display.screen_transparency),
+            terminal::xy_pad_contacts(touchpad_label, touchpad_points, XY_SIZE, held, display.screen_transparency),
+            terminal::xy_pad_contacts("PMP", pfp_point.as_slice(), XY_SIZE, false, display.screen_transparency),
         ].spacing(GAP).height(BOTTOM_ROW_HEIGHT);
 
         let top_height = key_h * 6.0 + GAP + BOTTOM_ROW_HEIGHT;
         let main = row![
             column![keyboard, bottom].spacing(GAP).width(Length::Fill),
-            container(console_panel(vm, pfp)).width(CONSOLE_WIDTH).height(Length::Fill),
+            container(console_panel(vm, pfp, display.screen_transparency)).width(CONSOLE_WIDTH).height(Length::Fill),
         ].spacing(GAP).height(top_height);
         let rectangle = stack![
             image(self.light_wood.clone())
                 .width(Length::Fill)
                 .height(Length::Fill)
-                .opacity(opacity(vm.keyboard_display.background_transparency))
+                .opacity(opacity(display.background_transparency))
                 .content_fit(ContentFit::Fill),
-            container(column![main, status_row(vm)].spacing(GAP)).padding(FRAME_PADDING),
+            container(column![main, status_row(vm, display.screen_transparency)].spacing(GAP)).padding(FRAME_PADDING),
         ]
         .width(Length::Fill)
         .height(top_height + GAP + STATUS_ROW_HEIGHT + 2.0 * FRAME_PADDING);
@@ -320,16 +331,16 @@ impl IcedAdapter {
         let rectangle = stack![
             canvas::Canvas::new(OutsideBackground {
                 inner_height: frame_height,
-                transparency: vm.keyboard_display.background_transparency,
+                transparency: display.background_transparency,
             }).width(Length::Fill).height(frame_height + 4.0),
-            terminal::frame(rectangle.into()),
+            terminal::frame(rectangle.into(), display.wood_border),
         ].width(Length::Fill).height(frame_height + 4.0);
 
         let mut below = column![].spacing(8);
         if let Some(error) = &touchpad.settings_error {
             below = below.push(text(error.clone()).size(terminal::TEXT_PX).color(Color::from_rgb(1.0, 0.4, 0.4)));
         }
-        let background = transparent_background(BLACK, vm.keyboard_display.background_transparency);
+        let background = transparent_background(BLACK, display.background_transparency);
         let blank = |width: Length, height: Length| container(Space::new(width, height))
             .width(width).height(height).style(move |_| container::Style::default().background(background));
         let center = column![
@@ -403,12 +414,12 @@ fn keyboard_status_lines(vm: &ViewModel, keyboard: &KeyboardView) -> Vec<(&'stat
     lines
 }
 
-fn keyboard_screen(title: &'static str, vm: &ViewModel, keyboard: &KeyboardView) -> Element<'static, Message> {
+fn keyboard_screen(title: &'static str, vm: &ViewModel, keyboard: &KeyboardView, transparency: u8) -> Element<'static, Message> {
     let mut lines = column![].spacing(2);
     for (label, value) in keyboard_status_lines(vm, keyboard) {
         lines = lines.push(terminal::line(label, value));
     }
-    terminal::titled(title, lines.into(), vm.keyboard_display.screen_transparency)
+    terminal::titled(title, lines.into(), transparency)
 }
 
 fn midi_status_lines(vm: &ViewModel) -> Vec<(&'static str, String)> {
@@ -446,7 +457,7 @@ fn music_status_lines(vm: &ViewModel) -> Vec<(&'static str, String)> {
     ]
 }
 
-fn status_row(vm: &ViewModel) -> Element<'static, Message> {
+fn status_row(vm: &ViewModel, transparency: u8) -> Element<'static, Message> {
     let mut midi = column![].spacing(2);
     for (label, value) in midi_status_lines(vm) {
         midi = midi.push(terminal::line(label, value));
@@ -456,16 +467,16 @@ fn status_row(vm: &ViewModel) -> Element<'static, Message> {
         music = music.push(terminal::line(label, value));
     }
     row![
-        keyboard_screen("KB1", vm, &vm.primary_keyboard),
-        keyboard_screen("KB2", vm, &vm.secondary_keyboard),
-        terminal::titled("MIDI", midi.into(), vm.keyboard_display.screen_transparency),
-        terminal::titled("MUSIC", music.into(), vm.keyboard_display.screen_transparency),
-        context_panel(&vm.console, vm.keyboard_display.screen_transparency),
+        keyboard_screen("KB1", vm, &vm.primary_keyboard, transparency),
+        keyboard_screen("KB2", vm, &vm.secondary_keyboard, transparency),
+        terminal::titled("MIDI", midi.into(), transparency),
+        terminal::titled("MUSIC", music.into(), transparency),
+        context_panel(&vm.console, transparency),
     ].spacing(GAP).height(STATUS_ROW_HEIGHT).into()
 }
 
-fn console_panel(vm: &ViewModel, pfp: &PfpControls) -> Element<'static, Message> {
-    terminal::screen_sized(console_menu(&vm.console, pfp), Length::Fill, Length::Fill, vm.keyboard_display.screen_transparency)
+fn console_panel(vm: &ViewModel, pfp: &PfpControls, transparency: u8) -> Element<'static, Message> {
+    terminal::screen_sized(console_menu(&vm.console, pfp), Length::Fill, Length::Fill, transparency)
 }
 
 fn console_menu(
@@ -880,6 +891,7 @@ fn selector_shortcut(code: u16) -> Option<&'static str> {
         0x21 => Some("MIDI+"),
         0x22 => Some("MIDI-"),
         0x5D => Some("FRAME"),
+        0xA5 => Some("MULTI"),
         _ => None,
     }
 }
@@ -1404,6 +1416,49 @@ mod tests {
     }
 
     #[test]
+    fn disabling_transparency_preserves_saved_levels_and_other_display_options() {
+        let display = KeyboardDisplay {
+            background_transparency: 100, screen_transparency: 75,
+            key_transparency: 50, colored_key_transparency: 25,
+            transparency_enabled: false, wood_border: true, centered: true, ..Default::default()
+        };
+        let effective = effective_display(display);
+        assert_eq!((effective.background_transparency, effective.screen_transparency,
+            effective.key_transparency, effective.colored_key_transparency), (0, 0, 0, 0));
+        assert!(effective.centered);
+        assert!(effective.wood_border);
+        assert_eq!((display.background_transparency, display.screen_transparency,
+            display.key_transparency, display.colored_key_transparency), (100, 75, 50, 25));
+        let enabled = KeyboardDisplay { transparency_enabled: true, ..display };
+        assert_eq!(effective_display(enabled), enabled);
+    }
+
+    #[test]
+    fn wood_border_option_is_independent_of_transparency() {
+        use iced::advanced::{layout::{Layout, Limits}, renderer, widget::Tree};
+        for transparency_enabled in [false, true] {
+            for wood_border in [false, true] {
+                let mut vm = ViewModel::empty();
+                vm.keyboard_display.transparency_enabled = transparency_enabled;
+                vm.keyboard_display.wood_border = wood_border;
+                let view = IcedAdapter::new().render(&vm, &PfpControls::default(), &TouchpadControls::default(), 1500.0);
+                let widget = view.as_widget();
+                let mut renderer = iced::Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT, 14.0.into()));
+                let mut tree = Tree::new(widget);
+                let size = iced::Size::new(1500.0, 725.0);
+                let node = widget.layout(&mut tree, &renderer, &Limits::new(iced::Size::ZERO, size));
+                widget.draw(&tree, &mut renderer, &iced::Theme::Dark, &renderer::Style::default(),
+                    Layout::new(&node), iced::mouse::Cursor::Unavailable, &iced::Rectangle::with_size(size));
+                let iced::Renderer::Secondary(renderer) = &mut renderer else { unreachable!() };
+                let borders = renderer.layers().iter().flat_map(|layer| &layer.quads)
+                    .filter(|(quad, _)| quad.border.width == 1.0 && quad.border.color == Color::from_rgb(0.85, 0.85, 0.85))
+                    .count();
+                assert_eq!(borders, usize::from(wood_border));
+            }
+        }
+    }
+
+    #[test]
     fn interface_frame_is_centered_in_tall_and_wide_windows() {
         use iced::advanced::{layout::Limits, widget::Tree};
         let renderer = iced::Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT, 14.0.into()));
@@ -1517,15 +1572,21 @@ mod tests {
         assert_eq!(selector_aware_legend(spec, Some(&first), Some(&second), &primary, &secondary, display), "Z\nD#");
         assert_eq!(selector_aware_legend(KeySpec::fun("CARD-", 0x21, 4), None, None,
             &primary, &secondary, display), "CARD-\nMIDI+");
+        assert_eq!(selector_aware_legend(KeySpec::fun("AltGr", 0xA5, 4), None, None,
+            &primary, &secondary, display), "AltGr\nMULTI");
         assert_eq!(numpad_legend(0x6B, &primary, &secondary).as_deref(), Some("\nSCL+"));
         assert_eq!(numpad_legend(0x6D, &primary, &secondary).as_deref(), Some("\nSCL-"));
         assert_eq!(numpad_legend(0x6A, &primary, &secondary).as_deref(), Some("\nPANIC"));
         secondary.device_name = None;
         secondary.selector_active = false;
         primary.selector_active = true;
+        assert_eq!(selector_aware_legend(KeySpec::fun("AltGr", 0xA5, 4), None, None,
+            &primary, &secondary, display), "MULTI");
         let notes = KeyboardDisplay { labels: computharp_core::view_model::KeyLabels::Notes, ..display };
         assert_eq!(selector_aware_legend(spec, Some(&first), None, &primary, &secondary, notes), "C");
         primary.selector_active = false;
+        assert_eq!(selector_aware_legend(KeySpec::fun("AltGr", 0xA5, 4), None, None,
+            &primary, &secondary, display), "AltGr");
         assert_eq!(selector_aware_legend(spec, Some(&first), None, &primary, &secondary, display), "Z");
     }
 

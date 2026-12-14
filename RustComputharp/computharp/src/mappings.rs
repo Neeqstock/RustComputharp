@@ -71,6 +71,8 @@ struct Configuration {
     colored_key_transparency: Option<u8>,
     #[serde(default = "default_transparency_enabled")]
     transparency_enabled: bool,
+    #[serde(default)]
+    wood_border: bool,
     scale_root: Option<u8>,
     scale_mode: String,
     h_rule: i32,
@@ -240,6 +242,7 @@ fn encode(name: &str, settings: &Settings, complete: bool) -> Result<String, Str
             key_transparency: settings.keyboard_display.key_transparency,
             colored_key_transparency: Some(settings.keyboard_display.colored_key_transparency),
             transparency_enabled: settings.keyboard_display.transparency_enabled,
+            wood_border: settings.keyboard_display.wood_border,
             scale_root: settings.scale_root.map(|root| root as u8),
             scale_mode: settings.scale_mode.key().into(),
             h_rule: settings.h_rule,
@@ -358,6 +361,7 @@ fn read_mapping(path: &Path) -> Result<(String, Settings, bool), String> {
             key_transparency: config.key_transparency,
             colored_key_transparency: config.colored_key_transparency.unwrap_or(config.key_transparency),
             transparency_enabled: config.transparency_enabled,
+            wood_border: config.wood_border,
         };
         settings.scale_root = match config.scale_root {
             Some(root) if root < AbsNotes::COUNT as u8 => Some(AbsNotes::from_index(root)),
@@ -551,7 +555,7 @@ mod tests {
                 color_saturation: 42, color_scheme: KeyColorScheme::Neutral,
                 profile: KeyboardProfile::Tkl, legends: KeyboardLegends::Us,
                 background_transparency: 25, screen_transparency: 50, key_transparency: 100,
-                colored_key_transparency: 30, transparency_enabled: false },
+                colored_key_transparency: 30, transparency_enabled: false, wood_border: true },
             guitar_voicing: GuitarVoicing::FullPolyphony,
             touchpad: TouchpadSettings { sensitivity: 2.4, smoothing_ms: 300, border_deadzone_percent: 10, multitouch_guard_ms: 250 },
             expression_hz: 45,
@@ -659,6 +663,8 @@ mod tests {
         for key in ["background_transparency", "screen_transparency", "key_transparency", "colored_key_transparency"] {
             contents["configuration"].as_object_mut().unwrap().remove(key);
         }
+        contents["configuration"].as_object_mut().unwrap().remove("transparency_enabled");
+        contents["configuration"].as_object_mut().unwrap().remove("wood_border");
         contents["configuration"]["colored_key_transparency"] = serde_json::Value::Null;
         std::fs::write(&path, serde_json::to_vec(&contents).unwrap()).unwrap();
         assert!(load(&dir, "old").is_err());
@@ -666,6 +672,8 @@ mod tests {
         std::fs::write(&path, serde_json::to_vec(&contents).unwrap()).unwrap();
         let display = load(&dir, "old").unwrap().keyboard_display;
         assert_eq!((display.background_transparency, display.screen_transparency, display.key_transparency), (0, 0, 0));
+        assert!(display.transparency_enabled);
+        assert!(!display.wood_border);
         contents["configuration"]["key_transparency"] = serde_json::json!(65);
         std::fs::write(&path, serde_json::to_vec(&contents).unwrap()).unwrap();
         let display = load(&dir, "old").unwrap().keyboard_display;
@@ -676,6 +684,13 @@ mod tests {
             assert!(load(&dir, "old").is_err());
             contents["configuration"].as_object_mut().unwrap().remove(key);
         }
+        contents["configuration"]["transparency_enabled"] = serde_json::Value::Null;
+        std::fs::write(&path, serde_json::to_vec(&contents).unwrap()).unwrap();
+        assert!(load(&dir, "old").is_err());
+        contents["configuration"].as_object_mut().unwrap().remove("transparency_enabled");
+        contents["configuration"]["wood_border"] = serde_json::Value::Null;
+        std::fs::write(&path, serde_json::to_vec(&contents).unwrap()).unwrap();
+        assert!(load(&dir, "old").is_err());
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(dir).unwrap();
     }

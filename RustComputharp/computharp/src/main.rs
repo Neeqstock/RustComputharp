@@ -47,6 +47,8 @@ impl KeyboardCapture {
         let repeated = self.held.contains(&key);
         let selector_key = (event.device_name.clone(), 0xA3);
         let selector = self.held.contains(&selector_key) && !self.blocked.contains(&selector_key);
+        let control_key = (event.device_name.clone(), 0xA2);
+        let control = self.held.contains(&control_key) && !self.blocked.contains(&control_key);
         if down {
             if !repeated { self.held.push(key.clone()); }
         } else {
@@ -77,6 +79,9 @@ impl KeyboardCapture {
                     };
                     eprintln!("{message}");
                     instrument.set_console_message(Some(message.into()));
+                } else if control {
+                    instrument.consume_drone_shortcut(&event.device_name);
+                    instrument.toggle_transparency();
                 } else if instrument.console_editing() {
                     instrument.console_edit_key(EditKey::Cancel);
                 } else {
@@ -1844,6 +1849,55 @@ mod tests {
     }
 
     #[test]
+    fn control_escape_toggles_and_saves_transparency_without_triggering_drone() {
+        let directory = std::env::temp_dir().join(format!("computharp-control-escape-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("settings.conf");
+        let mut app = test_app(sounding_touchpad_mode(Arc::default(), BowModeView::Off));
+        app.restore_settings(path.clone());
+        let instrument = app.instrument.as_mut().unwrap();
+        let mut display = instrument.keyboard_display();
+        display.background_transparency = 35;
+        instrument.set_keyboard_display(display);
+        let events = vec![
+            event("keyboard", 0xA2, KeyPressState::Down),
+            event("keyboard", 0x1B, KeyPressState::Down),
+            event("keyboard", 0x1B, KeyPressState::Down),
+            event("keyboard", 0xA2, KeyPressState::Up),
+            event("keyboard", 0x1B, KeyPressState::Up),
+        ];
+        process_input_with_capture(instrument, &mut FakeInput(events), &mut app.console_repeat,
+            Duration::ZERO, Some((&mut app.keyboard_capture, true)));
+        assert!(!instrument.console_active());
+        assert!(instrument.drone_notes.is_empty());
+        display.transparency_enabled = false;
+        assert_eq!(instrument.keyboard_display(), display);
+        app.apply_console_events();
+        assert_eq!(settings::load(&path).unwrap().unwrap().keyboard_display, display);
+
+        let instrument = app.instrument.as_mut().unwrap();
+        instrument.process_key_event("keyboard", 0xA2, KeyPressState::Down);
+        instrument.process_key_event("keyboard", 0xA2, KeyPressState::Up);
+        assert!(!instrument.drone_notes.is_empty(), "A later ordinary Ctrl release still activates the drone");
+        instrument.set_console_active(true);
+        let events = vec![
+            event("keyboard", 0xA2, KeyPressState::Down),
+            event("keyboard", 0x1B, KeyPressState::Down),
+            event("keyboard", 0x1B, KeyPressState::Up),
+            event("keyboard", 0xA2, KeyPressState::Up),
+        ];
+        process_input_with_capture(instrument, &mut FakeInput(events), &mut app.console_repeat,
+            Duration::ZERO, Some((&mut app.keyboard_capture, true)));
+        assert!(instrument.console_active());
+        display.transparency_enabled = true;
+        assert_eq!(instrument.keyboard_display(), display);
+        app.apply_console_events();
+        assert_eq!(settings::load(&path).unwrap().unwrap().keyboard_display, display);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
     fn selector_escape_toggles_background_keyboard_capture_without_toggling_menu() {
         let messages = Arc::new(Mutex::new(Vec::new()));
         let mut instrument = sounding_touchpad_mode(messages.clone(), BowModeView::Off);
@@ -3009,6 +3063,10 @@ mod tests {
                 _ => display.colored_key_transparency = 5,
             }
         }
+        press(&mut app, 0x65);
+        display.transparency_enabled = false;
+        press(&mut app, 0x66);
+        display.wood_border = true;
         assert_eq!(settings::load(&path).unwrap().unwrap().keyboard_display, display);
         press(&mut app, 0x08);
         press(&mut app, 0x66);

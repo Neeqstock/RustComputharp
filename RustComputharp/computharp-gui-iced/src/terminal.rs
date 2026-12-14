@@ -104,13 +104,19 @@ pub fn screen_sized<'a, M: 'a>(body: Element<'a, M>, width: Length, height: Leng
         .into()
 }
 
-/// One logical pixel of border, with one clear pixel before the inner panel.
-pub fn frame<'a, M: 'a>(body: Element<'a, M>) -> container::Container<'a, M> {
-    container(body).padding(2).style(|_| container::Style::default().border(Border {
-        color: Color::from_rgb(0.85, 0.85, 0.85),
-        width: 1.0,
-        radius: 0.0.into(),
-    }))
+/// Space around the inner panel, optionally outlined.
+pub fn frame<'a, M: 'a>(body: Element<'a, M>, show_border: bool) -> container::Container<'a, M> {
+    container(body).padding(2).style(move |_| {
+        if show_border {
+            container::Style::default().border(Border {
+                color: Color::from_rgb(0.85, 0.85, 0.85),
+                width: 1.0,
+                radius: 0.0.into(),
+            })
+        } else {
+            container::Style::default()
+        }
+    })
 }
 
 /// A screen with a dim title line above its content.
@@ -222,6 +228,32 @@ pub fn xy_pad_contacts<'a, M: 'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wood_frame_draws_border_only_when_requested() {
+        use iced::advanced::{layout::{Layout, Limits}, renderer, widget::Tree};
+        for show_border in [false, true] {
+            let element: Element<'_, ()> = frame(Space::new(10.0, 10.0).into(), show_border).into();
+            let widget = element.as_widget();
+            let mut renderer = iced::Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT, 14.0.into()));
+            let mut tree = Tree::new(widget);
+            let limits = Limits::new(iced::Size::ZERO, iced::Size::new(100.0, 100.0));
+            let node = widget.layout(&mut tree, &renderer, &limits);
+            assert_eq!(node.size(), iced::Size::new(14.0, 14.0));
+            widget.draw(&tree, &mut renderer, &iced::Theme::Dark, &renderer::Style::default(),
+                Layout::new(&node), iced::mouse::Cursor::Unavailable, &iced::Rectangle::with_size(node.size()));
+            let iced::Renderer::Secondary(renderer) = &mut renderer else { unreachable!() };
+            let borders: Vec<_> = renderer.layers().iter().flat_map(|layer| &layer.quads)
+                .filter(|(quad, _)| quad.border.width > 0.0).map(|(quad, _)| quad.border).collect();
+            if show_border {
+                assert_eq!(borders.len(), 1);
+                assert_eq!(borders[0].width, 1.0);
+                assert_eq!(borders[0].color, Color::from_rgb(0.85, 0.85, 0.85));
+            } else {
+                assert!(borders.is_empty());
+            }
+        }
+    }
 
     #[test]
     fn screen_background_uses_requested_transparency() {

@@ -57,7 +57,8 @@ instrument, with touchpad and **PMP ([Poor Man's Pedal](https://github.com/Neeqs
   Pad Hold plays notes without touch and retains controller values and Y-based note velocity on lift.
 - Adjustable multitouch guard filters brief two/three-finger transitions so area
   gestures do not accidentally change held distance. Set it in **Surface > Multitouch guard**.
-- SEL + AltGr toggles multitouch per player. When off, additional fingers
+- SEL + AltGr toggles multitouch per player; the same controls are available as
+  **Surface > Multitouch KB1 / KB2**. When off, additional fingers
   retrigger held notes in Bow, Pad and Guitar; Pad Hold keeps its note behavior.
 - Multiplayer with independent modes, MIDI outputs and channels; shared scale
   and H/V rules.
@@ -85,6 +86,7 @@ Repeat the assignment key to unassign; use another keyboard to replace the slot.
 | Key | While playing |
 | --- | --- |
 | Esc | Toggle terminal focus / playing |
+| Left Ctrl + Esc | Toggle transparency without changing its levels |
 | SEL + Esc | Toggle keyboard background capture (off by default) |
 | SEL + AltGr | Toggle multitouch for this player |
 | SEL + Menu | Toggle window decorations (borderless) |
@@ -154,6 +156,9 @@ In **Transparency** (terminal shortcut **0**), adjust the background, little
 screens, black keys and non-black keys independently from 0% (opaque) to 100%
 (transparent). The key's unpressed color determines which setting applies,
 including for each half of a custom-colored keypad key.
+Use **Transparency on/off** in the same menu to disable or restore all four
+levels without changing them. **Wood border** independently shows or hides the
+outline around the wood.
 The settings are autosaved and included in complete presets. To see a window or
 visualizer behind a screen or key, also make the background transparent: the
 wood texture sits beneath the controls. Text, borders and menu highlights remain

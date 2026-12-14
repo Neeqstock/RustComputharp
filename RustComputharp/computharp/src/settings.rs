@@ -295,6 +295,7 @@ pub fn load(path: &Path) -> Result<Option<Settings>, String> {
         let mut keyboard_legends = None;
         let mut transparency = [None; 4];
         let mut transparency_enabled = None;
+        let mut wood_border = None;
         let mut scale_root = None;
         let mut scale_mode = None;
         let mut h_rule = None;
@@ -393,6 +394,9 @@ pub fn load(path: &Path) -> Result<Option<Settings>, String> {
                 }
                 "transparency_enabled" if transparency_enabled.is_none() => {
                     transparency_enabled = Some(value.trim().parse::<bool>().map_err(|_| "Invalid transparency switch")?);
+                }
+                "wood_border" if wood_border.is_none() => {
+                    wood_border = Some(value.trim().parse::<bool>().map_err(|_| "Invalid wood border")?);
                 }
                 "scale_root" if scale_root.is_none() => {
                     let value = value.trim();
@@ -575,6 +579,7 @@ pub fn load(path: &Path) -> Result<Option<Settings>, String> {
                 key_transparency: transparency[2].unwrap_or_default(),
                 colored_key_transparency: transparency[3].unwrap_or(transparency[2].unwrap_or_default()),
                 transparency_enabled: transparency_enabled.unwrap_or(true),
+                wood_border: wood_border.unwrap_or_default(),
             },
             scale_root: scale_root.unwrap_or(None),
             scale_mode: scale_mode.unwrap_or(ScaleCodes::Maj),
@@ -715,6 +720,7 @@ pub fn save(path: &Path, settings: Settings) -> Result<(), String> {
                 settings.keyboard_display.background_transparency, settings.keyboard_display.screen_transparency,
                 settings.keyboard_display.key_transparency, settings.keyboard_display.colored_key_transparency)?;
             writeln!(file, "transparency_enabled={}", settings.keyboard_display.transparency_enabled)?;
+            writeln!(file, "wood_border={}", settings.keyboard_display.wood_border)?;
             writeln!(file, "scale_root={}\nscale_mode={}",
                 settings.scale_root.map_or_else(|| "off".into(), |root| (root as u8).to_string()),
                 settings.scale_mode.key())?;
@@ -878,6 +884,7 @@ mod tests {
                 key_transparency: 100,
                 colored_key_transparency: 35,
                 transparency_enabled: false,
+                wood_border: true,
             },
             touchpad: TouchpadSettings { sensitivity: 2.4, smoothing_ms: 300, border_deadzone_percent: 10, multitouch_guard_ms: 250 },
             expression_hz: 20,
@@ -976,6 +983,12 @@ mod tests {
         std::fs::write(&path, "sensitivity=1.7\nsmoothing_ms=200\nkey_transparency=65").unwrap();
         let display = load(&path).unwrap().unwrap().keyboard_display;
         assert_eq!((display.key_transparency, display.colored_key_transparency), (65, 65));
+        assert!(display.transparency_enabled);
+        assert!(!display.wood_border);
+        std::fs::write(&path, "sensitivity=1.7\nsmoothing_ms=200\ntransparency_enabled=invalid").unwrap();
+        assert!(load(&path).is_err());
+        std::fs::write(&path, "sensitivity=1.7\nsmoothing_ms=200\nwood_border=invalid").unwrap();
+        assert!(load(&path).is_err());
         assert_eq!(loaded.output_mappings, [OutputMapping::default(); 8]);
         assert_eq!(loaded.axis_inversions, [AxisInversion::default(); 2]);
         assert_eq!(loaded.scale_root, None);

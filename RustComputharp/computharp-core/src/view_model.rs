@@ -79,6 +79,7 @@ pub struct KeyboardDisplay {
     pub key_transparency: u8,
     pub colored_key_transparency: u8,
     pub transparency_enabled: bool,
+    pub wood_border: bool,
 }
 
 impl Default for KeyboardDisplay {
@@ -95,6 +96,7 @@ impl Default for KeyboardDisplay {
             key_transparency: 0,
             colored_key_transparency: 0,
             transparency_enabled: true,
+            wood_border: false,
         }
     }
 }
