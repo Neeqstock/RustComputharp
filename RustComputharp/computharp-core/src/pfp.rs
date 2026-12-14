@@ -2275,7 +2275,7 @@ mod tests {
         instrument.process_key_event("primary", 0x08, KeyPressState::Down);
         assert_eq!(instrument.view_model().console.breadcrumb, "computharp");
         instrument.process_key_event("primary", 0x26, KeyPressState::Down);
-        assert_eq!(instrument.view_model().console.cursor, 8, "Up from the first entry wraps to General reset");
+        assert_eq!(instrument.view_model().console.cursor, 9, "Up from the first entry wraps to Transparency");
         instrument.console_input(ConsoleKey::Digit(8));
         assert_eq!(instrument.view_model().console.breadcrumb, "computharp > keyboard");
 

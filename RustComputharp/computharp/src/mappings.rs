@@ -61,6 +61,14 @@ struct Configuration {
     color_scheme: String,
     keyboard_profile: String,
     keyboard_legends: String,
+    #[serde(default)]
+    background_transparency: u8,
+    #[serde(default)]
+    screen_transparency: u8,
+    #[serde(default)]
+    key_transparency: u8,
+    #[serde(default, deserialize_with = "present_u8", skip_serializing_if = "Option::is_none")]
+    colored_key_transparency: Option<u8>,
     scale_root: Option<u8>,
     scale_mode: String,
     h_rule: i32,
@@ -85,6 +93,10 @@ struct Surface {
 
 fn default_multitouch_guard_ms() -> u16 { TouchpadSettings::default().multitouch_guard_ms }
 fn default_multitouch_enabled() -> [bool; 2] { [true; 2] }
+
+fn present_u8<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<u8>, D::Error> {
+    u8::deserialize(deserializer).map(Some)
+}
 
 #[derive(Serialize, Deserialize)]
 struct Input {
@@ -220,6 +232,10 @@ fn encode(name: &str, settings: &Settings, complete: bool) -> Result<String, Str
             color_scheme: settings.keyboard_display.color_scheme.key().into(),
             keyboard_profile: settings.keyboard_display.profile.key().into(),
             keyboard_legends: settings.keyboard_display.legends.key().into(),
+            background_transparency: settings.keyboard_display.background_transparency,
+            screen_transparency: settings.keyboard_display.screen_transparency,
+            key_transparency: settings.keyboard_display.key_transparency,
+            colored_key_transparency: Some(settings.keyboard_display.colored_key_transparency),
             scale_root: settings.scale_root.map(|root| root as u8),
             scale_mode: settings.scale_mode.key().into(),
             h_rule: settings.h_rule,
@@ -333,6 +349,10 @@ fn read_mapping(path: &Path) -> Result<(String, Settings, bool), String> {
             color_scheme: KeyColorScheme::from_key(&config.color_scheme).ok_or_else(|| invalid("invalid color scheme".into()))?,
             profile: KeyboardProfile::from_key(&config.keyboard_profile).ok_or_else(|| invalid("invalid keyboard profile".into()))?,
             legends: KeyboardLegends::from_key(&config.keyboard_legends).ok_or_else(|| invalid("invalid keyboard legends".into()))?,
+            background_transparency: config.background_transparency,
+            screen_transparency: config.screen_transparency,
+            key_transparency: config.key_transparency,
+            colored_key_transparency: config.colored_key_transparency.unwrap_or(config.key_transparency),
         };
         settings.scale_root = match config.scale_root {
             Some(root) if root < AbsNotes::COUNT as u8 => Some(AbsNotes::from_index(root)),
@@ -524,7 +544,9 @@ mod tests {
             row_offsets: [-12, -1, 0, 1, 12],
             keyboard_display: KeyboardDisplay { labels: KeyLabels::Notes, centered: true,
                 color_saturation: 42, color_scheme: KeyColorScheme::Neutral,
-                profile: KeyboardProfile::Tkl, legends: KeyboardLegends::Us },
+                profile: KeyboardProfile::Tkl, legends: KeyboardLegends::Us,
+                background_transparency: 25, screen_transparency: 50, key_transparency: 100,
+                colored_key_transparency: 30 },
             guitar_voicing: GuitarVoicing::FullPolyphony,
             touchpad: TouchpadSettings { sensitivity: 2.4, smoothing_ms: 300, border_deadzone_percent: 10, multitouch_guard_ms: 250 },
             expression_hz: 45,
@@ -617,6 +639,37 @@ mod tests {
             contents["configuration"]["row_offsets"] = value;
             std::fs::write(&path, serde_json::to_vec(&contents).unwrap()).unwrap();
             assert!(load(&dir, "old").is_err());
+        }
+
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn legacy_presets_default_transparency_and_reject_invalid_values() {
+        let dir = folder("transparency-compat");
+        save(&dir, "old", &sample()).unwrap();
+        let path = dir.join("old.json");
+        let mut contents: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        for key in ["background_transparency", "screen_transparency", "key_transparency", "colored_key_transparency"] {
+            contents["configuration"].as_object_mut().unwrap().remove(key);
+        }
+        contents["configuration"]["colored_key_transparency"] = serde_json::Value::Null;
+        std::fs::write(&path, serde_json::to_vec(&contents).unwrap()).unwrap();
+        assert!(load(&dir, "old").is_err());
+        contents["configuration"].as_object_mut().unwrap().remove("colored_key_transparency");
+        std::fs::write(&path, serde_json::to_vec(&contents).unwrap()).unwrap();
+        let display = load(&dir, "old").unwrap().keyboard_display;
+        assert_eq!((display.background_transparency, display.screen_transparency, display.key_transparency), (0, 0, 0));
+        contents["configuration"]["key_transparency"] = serde_json::json!(65);
+        std::fs::write(&path, serde_json::to_vec(&contents).unwrap()).unwrap();
+        let display = load(&dir, "old").unwrap().keyboard_display;
+        assert_eq!((display.key_transparency, display.colored_key_transparency), (65, 65));
+        for key in ["background_transparency", "screen_transparency", "key_transparency", "colored_key_transparency"] {
+            contents["configuration"][key] = serde_json::json!(101);
+            std::fs::write(&path, serde_json::to_vec(&contents).unwrap()).unwrap();
+            assert!(load(&dir, "old").is_err());
+            contents["configuration"].as_object_mut().unwrap().remove(key);
         }
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(dir).unwrap();

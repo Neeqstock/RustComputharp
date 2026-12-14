@@ -44,6 +44,10 @@ fn with_alpha(color: Color, alpha: f32) -> Color {
     Color { a: alpha, ..color }
 }
 
+fn screen_background(transparency: u8) -> Color {
+    with_alpha(SCREEN, 1.0 - f32::from(transparency) / 100.0)
+}
+
 /// Solid bar whose last filled block fades in with the value.
 pub fn bar<'a, M: 'a>(value: f32, width: usize, color: Color) -> Element<'a, M> {
     let cells = bar_cells(value, width);
@@ -59,13 +63,7 @@ pub fn bar<'a, M: 'a>(value: f32, width: usize, color: Color) -> Element<'a, M> 
     for _ in 0..cells.empty {
         cells_row = cells_row.push(Space::new(BAR_CELL.0, BAR_CELL.1));
     }
-    container(cells_row)
-        .padding(4)
-        .style(|_| container::Style {
-            background: Some(SCREEN.into()),
-            ..Default::default()
-        })
-        .into()
+    container(cells_row).padding(4).into()
 }
 
 /// Level 0..=127 with its label and numeric value, as one console line.
@@ -91,16 +89,16 @@ pub fn line<'a, M: 'a>(label: &'a str, value: impl Into<String>) -> Element<'a, 
 
 /// Black rectangular screen.
 pub fn screen<'a, M: 'a>(body: Element<'a, M>) -> Element<'a, M> {
-    screen_sized(body, Length::Fill, Length::Shrink)
+    screen_sized(body, Length::Fill, Length::Shrink, 0)
 }
 
-pub fn screen_sized<'a, M: 'a>(body: Element<'a, M>, width: Length, height: Length) -> Element<'a, M> {
+pub fn screen_sized<'a, M: 'a>(body: Element<'a, M>, width: Length, height: Length, transparency: u8) -> Element<'a, M> {
     container(body)
         .padding(10)
         .width(width)
         .height(height)
-        .style(|_| container::Style {
-            background: Some(SCREEN.into()),
+        .style(move |_| container::Style {
+            background: Some(screen_background(transparency).into()),
             ..Default::default()
         })
         .into()
@@ -116,9 +114,9 @@ pub fn frame<'a, M: 'a>(body: Element<'a, M>) -> container::Container<'a, M> {
 }
 
 /// A screen with a dim title line above its content.
-pub fn titled<'a, M: 'a>(title: &'a str, body: Element<'a, M>) -> Element<'a, M> {
+pub fn titled<'a, M: 'a>(title: &'a str, body: Element<'a, M>, transparency: u8) -> Element<'a, M> {
     screen_sized(column![text(title).font(MONO).size(TEXT_PX).color(ACCENT), body].spacing(4).into(),
-        Length::Fill, Length::Fill)
+        Length::Fill, Length::Fill, transparency)
 }
 
 const DOT: f32 = 12.0;
@@ -182,11 +180,11 @@ impl<Message> canvas::Program<Message> for TouchShape {
 /// Black XY pad with a continuous centre cross and a dot for the touch.
 pub fn xy_pad<'a, M: 'a>(label: &'a str, point: Option<(f64, f64)>, size: f32) -> Element<'a, M> {
     let points: Vec<_> = point.into_iter().collect();
-    xy_pad_contacts(label, &points, size, false)
+    xy_pad_contacts(label, &points, size, false, 0)
 }
 
 pub fn xy_pad_contacts<'a, M: 'a>(
-    label: &'a str, points: &[(f64, f64)], size: f32, held: bool,
+    label: &'a str, points: &[(f64, f64)], size: f32, held: bool, transparency: u8,
 ) -> Element<'a, M> {
     let line = |width: Length, height: Length| container(Space::new(width, height))
         .style(|_| container::Style::default().background(DIM));
@@ -216,17 +214,21 @@ pub fn xy_pad_contacts<'a, M: 'a>(
         })).padding(iced::Padding { top, left, right: 0.0, bottom: 0.0 })
             .width(Length::Fill).height(Length::Fill));
     }
-    let pad = container(layers).width(size).height(size).style(|_| container::Style {
-        background: Some(SCREEN.into()),
-        ..Default::default()
-    });
+    let pad = container(layers).width(size).height(size);
     screen_sized(column![text(label).font(MONO).size(TEXT_PX).color(DIM), pad].spacing(4).into(),
-        Length::Shrink, Length::Shrink)
+        Length::Shrink, Length::Shrink, transparency)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn screen_background_uses_requested_transparency() {
+        assert_eq!(screen_background(0), Color::BLACK);
+        assert_eq!(screen_background(50), Color { a: 0.5, ..Color::BLACK });
+        assert_eq!(screen_background(100), Color::TRANSPARENT);
+    }
 
     #[test]
     fn multitouch_shape_joins_dot_centers_and_uses_a_convex_polygon_above_two_contacts() {

@@ -20,7 +20,7 @@ use iced::widget::text;
 use iced::{Element, Subscription, Task};
 use std::time::{Duration, Instant};
 
-const DESIGN_WIDTH: f64 = 1500.0;
+const DESIGN_WIDTH: f64 = computharp_gui_iced::DESIGN_WIDTH as f64;
 const DESIGN_HEIGHT: f64 = 725.0;
 const INITIAL_WIDTH: f32 = 1500.0;
 const INITIAL_HEIGHT: f32 = 725.0;
@@ -35,6 +35,7 @@ struct ConsoleRepeat {
 #[derive(Default)]
 struct KeyboardCapture {
     background: bool,
+    toggle_decorations: bool,
     held: Vec<(String, u16)>,
     blocked: Vec<(String, u16)>,
 }
@@ -58,6 +59,11 @@ impl KeyboardCapture {
         }
         if self.blocked.contains(&key) {
             if !down { self.blocked.retain(|blocked| *blocked != key); }
+            return false;
+        }
+        if focused && event.key_code == 0x5D && down && !repeated && selector {
+            self.toggle_decorations = !self.toggle_decorations;
+            self.blocked.push(key);
             return false;
         }
         if event.key_code == 0x1B {
@@ -1259,6 +1265,15 @@ fn update(state: &mut ComputharpApp, message: Message) -> Task<Message> {
         }
     }
     state.sync_touchpad();
+    if std::mem::take(&mut state.keyboard_capture.toggle_decorations) {
+        return iced::window::get_latest().then(|window| match window {
+            Some(id) => iced::window::toggle_decorations(id),
+            None => {
+                eprintln!("Cannot toggle window decorations: no window is open");
+                Task::none()
+            }
+        });
+    }
     Task::none()
 }
 
@@ -1317,6 +1332,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         include_bytes!("../ComputharpLogo.png"), None,
     )?;
     iced::application("Computharp", update, view)
+        .style(|state: &ComputharpApp, _| iced::application::Appearance {
+            background_color: if state.instrument.is_some() { iced::Color::TRANSPARENT } else { iced::Color::BLACK },
+            text_color: iced::Color::WHITE,
+        })
         .subscription(subscription)
         .font(computharp_gui_iced::terminal::FONT_REGULAR_BYTES)
         .font(computharp_gui_iced::terminal::FONT_BOLD_BYTES)
@@ -1325,6 +1344,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .window(iced::window::Settings {
             size: iced::Size::new(INITIAL_WIDTH, INITIAL_HEIGHT),
             icon: Some(icon),
+            transparent: true,
             #[cfg(target_os = "linux")]
             platform_specific: iced::window::settings::PlatformSpecific {
                 application_id: "computharp".into(),
@@ -1854,6 +1874,38 @@ mod tests {
         }
         assert!(!capture.background);
         assert!(!instrument.console_active());
+    }
+
+    #[test]
+    fn selector_menu_toggles_decorations_once_per_press_only_when_focused() {
+        let mut instrument = sounding_touchpad_mode(Arc::default(), BowModeView::Off);
+        instrument.set_console_active(true);
+        let menu = instrument.console_view();
+        let mut capture = KeyboardCapture::default();
+        let mut repeat = ConsoleRepeat::default();
+        let events = vec![
+            event("keyboard", 0xA3, KeyPressState::Down),
+            event("other", 0x5D, KeyPressState::Down),
+            event("other", 0x5D, KeyPressState::Up),
+            event("keyboard", 0x5D, KeyPressState::Down),
+            event("keyboard", 0x5D, KeyPressState::Down),
+            event("keyboard", 0xA3, KeyPressState::Up),
+            event("keyboard", 0x5D, KeyPressState::Up),
+        ];
+        process_input_with_capture(&mut instrument, &mut FakeInput(events), &mut repeat,
+            Duration::ZERO, Some((&mut capture, true)));
+        assert!(std::mem::take(&mut capture.toggle_decorations));
+        assert!(capture.blocked.is_empty());
+        assert_eq!(instrument.console_view().breadcrumb, menu.breadcrumb);
+        assert_eq!(instrument.console_view().cursor, menu.cursor);
+        capture.background = true;
+        process_input_with_capture(&mut instrument, &mut FakeInput(vec![
+            event("keyboard", 0xA3, KeyPressState::Down),
+            event("keyboard", 0x5D, KeyPressState::Down),
+            event("keyboard", 0x5D, KeyPressState::Up),
+            event("keyboard", 0xA3, KeyPressState::Up),
+        ]), &mut repeat, Duration::ZERO, Some((&mut capture, false)));
+        assert!(!capture.toggle_decorations);
     }
 
     #[test]
@@ -2935,14 +2987,28 @@ mod tests {
         press(&mut app, 0x64);
         press(&mut app, 0x65);
         press(&mut app, 0x66);
-        let display = KeyboardDisplay {
+        let mut display = KeyboardDisplay {
             labels: computharp_core::view_model::KeyLabels::Notes,
             centered: true,
             color_saturation: 75,
             color_scheme: computharp_core::view_model::KeyColorScheme::Neutral,
             profile: computharp_core::view_model::KeyboardProfile::FullSizeAnsi,
             legends: computharp_core::view_model::KeyboardLegends::Us,
+            ..Default::default()
         };
+        assert_eq!(settings::load(&path).unwrap().unwrap().keyboard_display, display);
+        press(&mut app, 0x08);
+        press(&mut app, 0x60);
+        for (index, key) in [0x61, 0x62, 0x63, 0x64].into_iter().enumerate() {
+            press(&mut app, key);
+            press(&mut app, 0x27);
+            match index {
+                0 => display.background_transparency = 5,
+                1 => display.screen_transparency = 5,
+                2 => display.key_transparency = 5,
+                _ => display.colored_key_transparency = 5,
+            }
+        }
         assert_eq!(settings::load(&path).unwrap().unwrap().keyboard_display, display);
         press(&mut app, 0x08);
         press(&mut app, 0x66);
@@ -3005,6 +3071,7 @@ mod tests {
                 color_scheme: computharp_core::view_model::KeyColorScheme::Neutral,
                 profile: KeyboardProfile::FullSizeAnsi,
                 legends: KeyboardLegends::German,
+                ..Default::default()
             });
             instrument.set_scale_selection(Some(AbsNotes::D), ScaleCodes::Phrygian);
             instrument.set_rules(-2, -7).unwrap();

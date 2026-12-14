@@ -628,6 +628,7 @@ version = "0.0.0"
 dependencies = [
  "computharp-core",
  "iced",
+ "iced_tiny_skia",
 ]
 
 [[package]]

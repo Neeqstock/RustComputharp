@@ -293,6 +293,7 @@ pub fn load(path: &Path) -> Result<Option<Settings>, String> {
         let mut color_scheme = None;
         let mut keyboard_profile = None;
         let mut keyboard_legends = None;
+        let mut transparency = [None; 4];
         let mut scale_root = None;
         let mut scale_mode = None;
         let mut h_rule = None;
@@ -376,6 +377,18 @@ pub fn load(path: &Path) -> Result<Option<Settings>, String> {
                 "keyboard_legends" if keyboard_legends.is_none() => {
                     keyboard_legends = Some(KeyboardLegends::from_key(value.trim())
                         .ok_or("Invalid keyboard legends")?);
+                }
+                "background_transparency" | "screen_transparency" | "key_transparency" | "colored_key_transparency" => {
+                    let index = match key.trim() {
+                        "background_transparency" => 0,
+                        "screen_transparency" => 1,
+                        "key_transparency" => 2,
+                        _ => 3,
+                    };
+                    if transparency[index].is_some() { return Err(format!("Duplicate setting: {key}")); }
+                    let value = value.trim().parse::<u8>().map_err(|_| format!("Invalid {key}"))?;
+                    if value > 100 { return Err(format!("Invalid {key}")); }
+                    transparency[index] = Some(value);
                 }
                 "scale_root" if scale_root.is_none() => {
                     let value = value.trim();
@@ -553,6 +566,10 @@ pub fn load(path: &Path) -> Result<Option<Settings>, String> {
                 color_scheme: color_scheme.unwrap_or_default(),
                 profile: keyboard_profile.unwrap_or_default(),
                 legends: keyboard_legends.unwrap_or_default(),
+                background_transparency: transparency[0].unwrap_or_default(),
+                screen_transparency: transparency[1].unwrap_or_default(),
+                key_transparency: transparency[2].unwrap_or_default(),
+                colored_key_transparency: transparency[3].unwrap_or(transparency[2].unwrap_or_default()),
             },
             scale_root: scale_root.unwrap_or(None),
             scale_mode: scale_mode.unwrap_or(ScaleCodes::Maj),
@@ -605,6 +622,11 @@ pub(crate) fn validate(settings: &Settings) -> Result<(), String> {
     }
     if settings.keyboard_display.color_saturation > 100 {
         return Err("Keyboard color saturation must be between 0 and 100".into());
+    }
+    if [settings.keyboard_display.background_transparency, settings.keyboard_display.screen_transparency,
+        settings.keyboard_display.key_transparency, settings.keyboard_display.colored_key_transparency]
+        .iter().any(|value| *value > 100) {
+        return Err("Transparency must be between 0 and 100".into());
     }
     if settings.scale_root == Some(AbsNotes::NaN) {
         return Err("Scale root must be a musical note".into());
@@ -684,6 +706,9 @@ pub fn save(path: &Path, settings: Settings) -> Result<(), String> {
                 settings.keyboard_display.legends.key())?;
             writeln!(file, "keyboard_labels={}", settings.keyboard_display.labels.key())?;
             writeln!(file, "keyboard_color_scheme={}", settings.keyboard_display.color_scheme.key())?;
+            writeln!(file, "background_transparency={}\nscreen_transparency={}\nkey_transparency={}\ncolored_key_transparency={}",
+                settings.keyboard_display.background_transparency, settings.keyboard_display.screen_transparency,
+                settings.keyboard_display.key_transparency, settings.keyboard_display.colored_key_transparency)?;
             writeln!(file, "scale_root={}\nscale_mode={}",
                 settings.scale_root.map_or_else(|| "off".into(), |root| (root as u8).to_string()),
                 settings.scale_mode.key())?;
@@ -842,6 +867,10 @@ mod tests {
                 color_scheme: KeyColorScheme::Neutral,
                 profile: KeyboardProfile::LaptopIntegratedIso,
                 legends: KeyboardLegends::German,
+                background_transparency: 23,
+                screen_transparency: 50,
+                key_transparency: 100,
+                colored_key_transparency: 35,
             },
             touchpad: TouchpadSettings { sensitivity: 2.4, smoothing_ms: 300, border_deadzone_percent: 10, multitouch_guard_ms: 250 },
             expression_hz: 20,
@@ -878,6 +907,11 @@ mod tests {
         };
         assert!(save(&path, invalid).unwrap_err().contains("color saturation"));
         assert!(!path.exists());
+        let invalid = Settings {
+            keyboard_display: KeyboardDisplay { screen_transparency: 101, ..settings.keyboard_display },
+            ..settings.clone()
+        };
+        assert!(save(&path, invalid).unwrap_err().contains("Transparency"));
         save(&path, settings.clone()).unwrap();
         let loaded = load(&path).unwrap().unwrap();
         assert_eq!(loaded.numpad_routes, settings.numpad_routes);
@@ -926,6 +960,15 @@ mod tests {
         assert_eq!(loaded.multitouch_enabled, [true; 2]);
         assert_eq!(loaded.guitar_voicing, GuitarVoicing::RowMonophony);
         assert_eq!(loaded.keyboard_display, KeyboardDisplay::default());
+        for key in ["background_transparency", "screen_transparency", "key_transparency", "colored_key_transparency"] {
+            std::fs::write(&path, format!("sensitivity=1.7\nsmoothing_ms=200\n{key}=101")).unwrap();
+            assert!(load(&path).is_err());
+            std::fs::write(&path, format!("sensitivity=1.7\nsmoothing_ms=200\n{key}=invalid")).unwrap();
+            assert!(load(&path).is_err());
+        }
+        std::fs::write(&path, "sensitivity=1.7\nsmoothing_ms=200\nkey_transparency=65").unwrap();
+        let display = load(&path).unwrap().unwrap().keyboard_display;
+        assert_eq!((display.key_transparency, display.colored_key_transparency), (65, 65));
         assert_eq!(loaded.output_mappings, [OutputMapping::default(); 8]);
         assert_eq!(loaded.axis_inversions, [AxisInversion::default(); 2]);
         assert_eq!(loaded.scale_root, None);

@@ -64,6 +64,7 @@ instrument, with touchpad and **PMP ([Poor Man's Pedal](https://github.com/Neeqs
 - Per-play-mode controller mappings and saved configuration presets.
 - Editable keypad cards (0–9 and .) and eight fixed pads per keyboard, with momentary or toggle notes and CCs.
 - 24 scales/modes, interval presets, keyboard profiles and customizable display.
+- Adjustable background, screen, black-key and colored-key transparency.
 - Key labels: physical key names, effective note names, or chromatic scale degrees.
 - Touchpad distance and area controls, live levels and contextual menu previews.
 - Independent keyboard assignments, octave and transpose; one device cannot
@@ -86,6 +87,7 @@ Repeat the assignment key to unassign; use another keyboard to replace the slot.
 | Esc | Toggle terminal focus / playing |
 | SEL + Esc | Toggle keyboard background capture (off by default) |
 | SEL + AltGr | Toggle multitouch for this player |
+| SEL + Menu | Toggle window decorations (borderless) |
 | Left / Right | Transpose the originating keyboard |
 | Up / Down | Change its octave |
 | Right Ctrl (SEL) + note | Select the scale root, retaining its type |
@@ -101,6 +103,7 @@ Repeat the assignment key to unassign; use another keyboard to replace the slot.
 
 While SEL is held, keyboard labels show scale roots and the active alternate
 shortcuts for that keyboard; the other keyboard keeps its own labels.
+The main panel is centered when the window is larger than the interface.
 
 In the terminal, **numpad 1..9 and 0 select and activate** numbered entries;
 the tenth entry is displayed as **0**, at the end. Up/Down move; Left/Right edit
@@ -146,6 +149,19 @@ Nonzero offsets show the layout as **Customized**. Selecting a built-in layout
 resets offsets to zero; editing H or V preserves them.
 
 ### Configuration
+
+In **Transparency** (terminal shortcut **0**), adjust the background, little
+screens, black keys and non-black keys independently from 0% (opaque) to 100%
+(transparent). The key's unpressed color determines which setting applies,
+including for each half of a custom-colored keypad key.
+The settings are autosaved and included in complete presets. To see a window or
+visualizer behind a screen or key, also make the background transparent: the
+wood texture sits beneath the controls. Text, borders and menu highlights remain
+visible; key fills, including pressed-key colors, become transparent. These
+settings do not make black pixels in images or text transparent. Contrast can
+depend on what is behind the window.
+Transparency requires a desktop compositor and does not make the window
+click-through. Place the visualizer behind Computharp using the desktop.
 
 Linux settings: `$XDG_CONFIG_HOME/computharp/touchpad.conf`, or
 `~/.config/computharp/touchpad.conf`. Windows: `%APPDATA%\computharp\touchpad.conf`.

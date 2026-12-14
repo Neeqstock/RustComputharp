@@ -17,7 +17,7 @@ struct RootEntry {
 }
 
 // Keep numbered shortcuts stable; navigation and presentation share this order.
-const ROOT_ENTRIES: [RootEntry; 9] = [
+const ROOT_ENTRIES: [RootEntry; 10] = [
     RootEntry {
         screen: ConsoleScreen::PlayMode, label: "Play mode", path: "play mode",
         help: "Performance: Keyboard, Bow, Pad, Guitar or Pad Hold.",
@@ -54,6 +54,10 @@ const ROOT_ENTRIES: [RootEntry; 9] = [
         screen: ConsoleScreen::ResetConfirm, label: "General reset", path: "general reset",
         help: "Maintenance: reset active settings after confirmation; saved presets are kept.",
     },
+    RootEntry {
+        screen: ConsoleScreen::Appearance, label: "Transparency", path: "transparency",
+        help: "Adjust background, screen and keyboard transparency.",
+    },
 ];
 const MAX_NAME_CHARS: usize = 40;
 const MAX_PATH_CHARS: usize = 1024;
@@ -87,6 +91,7 @@ pub enum ConsoleScreen {
     RowOffsets,
     Mappings,
     Keyboard,
+    Appearance,
     Multiplayer,
     Numpad,
     NumpadCcBehavior,
@@ -276,6 +281,10 @@ enum Row {
     KeyLegends,
     KeySaturation,
     KeyColors,
+    BackgroundTransparency,
+    ScreenTransparency,
+    KeyTransparency,
+    ColoredKeyTransparency,
     MultiplayerMenu,
     MultiplayerEnabled,
     PlayerOneMode,
@@ -645,6 +654,8 @@ impl Instrument {
                 Row::NumpadRoutingMenu,
                 Row::NumpadCardsMenu,
             ],
+            ConsoleScreen::Appearance => vec![Row::BackgroundTransparency, Row::ScreenTransparency,
+                Row::KeyTransparency, Row::ColoredKeyTransparency],
             ConsoleScreen::Multiplayer => vec![
                 Row::MultiplayerEnabled, Row::PlayerOneMode, Row::PlayerOneChannel,
                 Row::PlayerTwoMode, Row::PlayerTwoChannel,
@@ -929,7 +940,9 @@ impl Instrument {
                 Some(Row::LearnY) => self.console.events.push(ConsoleEvent::LearnRequested(LearnAxis::Y)),
                 Some(Row::Guard | Row::Sensitivity | Row::Smoothing | Row::Deadzone | Row::MultitouchGuard | Row::ScaleRoot
                     | Row::ScaleType | Row::HRule | Row::VRule | Row::PlayerOneChannel
-                    | Row::PlayerTwoChannel | Row::NumpadNumber | Row::NumpadOn | Row::NumpadOff | Row::RowOffset(_)) | None => {}
+                    | Row::PlayerTwoChannel | Row::NumpadNumber | Row::NumpadOn | Row::NumpadOff | Row::RowOffset(_)
+                    | Row::BackgroundTransparency | Row::ScreenTransparency | Row::KeyTransparency
+                    | Row::ColoredKeyTransparency) | None => {}
             },
         }
     }
@@ -1235,6 +1248,20 @@ impl Instrument {
                 }
                 true
             }
+            Row::BackgroundTransparency | Row::ScreenTransparency | Row::KeyTransparency | Row::ColoredKeyTransparency => {
+                let value = match row {
+                    Row::BackgroundTransparency => &mut self.keyboard_display.background_transparency,
+                    Row::ScreenTransparency => &mut self.keyboard_display.screen_transparency,
+                    Row::KeyTransparency => &mut self.keyboard_display.key_transparency,
+                    _ => &mut self.keyboard_display.colored_key_transparency,
+                };
+                let next = (i32::from(*value) + sign * if big { 10 } else { 5 }).clamp(0, 100) as u8;
+                if *value != next {
+                    *value = next;
+                    self.console.events.push(ConsoleEvent::SettingsChanged);
+                }
+                true
+            }
             Row::KeyColors => {
                 let schemes = crate::view_model::KeyColorScheme::ALL;
                 let current = schemes.iter().position(|scheme| *scheme == self.keyboard_display.color_scheme).unwrap_or(0);
@@ -1513,6 +1540,10 @@ impl Instrument {
                         Some(format!("{}%", self.keyboard_display.color_saturation)), true, false),
                     Row::KeyColors => entry("Color scheme",
                         Some(self.keyboard_display.color_scheme.name().into()), true, false),
+                    Row::BackgroundTransparency => entry("Background", Some(format!("{}%", self.keyboard_display.background_transparency)), true, false),
+                    Row::ScreenTransparency => entry("Screens", Some(format!("{}%", self.keyboard_display.screen_transparency)), true, false),
+                    Row::KeyTransparency => entry("Black keys", Some(format!("{}%", self.keyboard_display.key_transparency)), true, false),
+                    Row::ColoredKeyTransparency => entry("Colored keys", Some(format!("{}%", self.keyboard_display.colored_key_transparency)), true, false),
                     Row::MultiplayerMenu => entry("Multiplayer", None, false, false),
                     Row::NumpadMenu => entry("Numpad MIDI", None, false, false),
                     Row::NumpadCardsMenu => entry("Keypad cards", None, false, false),
@@ -1874,6 +1905,10 @@ impl Row {
             Self::KeyProfile => "Keyboard profile", Self::KeyLegends => "Key legends",
             Self::KeySaturation => "Color intensity",
             Self::KeyColors => "Color scheme",
+            Self::BackgroundTransparency => "Background transparency",
+            Self::ScreenTransparency => "Screen transparency",
+            Self::KeyTransparency => "Key transparency",
+            Self::ColoredKeyTransparency => "Colored key transparency",
             Self::MultiplayerMenu | Self::MultiplayerEnabled => "Multiplayer",
             Self::NumpadMenu => "Numpad MIDI", Self::NumpadPlayer => "Keyboard",
             Self::NumpadRoutingMenu => "Numpad routing & look",
@@ -1937,7 +1972,31 @@ mod tests {
         instrument.console_input(ConsoleKey::Left);
         assert_eq!(instrument.console.screen, ConsoleScreen::Root);
         instrument.console_input(ConsoleKey::Digit(0));
-        assert_eq!(instrument.console.screen, ConsoleScreen::Root);
+        assert_eq!(instrument.console.screen, ConsoleScreen::Appearance);
+    }
+
+    #[test]
+    fn transparency_controls_adjust_independently_and_emit_save_events() {
+        let mut instrument = Instrument::new(Box::new(SilentMidi));
+        instrument.set_console_active(true);
+        instrument.console_input(ConsoleKey::Digit(0));
+        for index in 0..4 {
+            instrument.console.cursor = index;
+            instrument.console_input(ConsoleKey::Right);
+        }
+        let display = instrument.keyboard_display();
+        assert_eq!((display.background_transparency, display.screen_transparency, display.key_transparency,
+            display.colored_key_transparency), (5, 5, 5, 5));
+        assert_eq!(instrument.take_console_events(), vec![ConsoleEvent::SettingsChanged; 4]);
+        for _ in 0..20 { instrument.console_input(ConsoleKey::Plus); }
+        assert_eq!(instrument.keyboard_display().colored_key_transparency, 100);
+        instrument.take_console_events();
+        instrument.console_input(ConsoleKey::Right);
+        assert!(instrument.take_console_events().is_empty());
+        for _ in 0..20 { instrument.console_input(ConsoleKey::Minus); }
+        assert_eq!(instrument.keyboard_display().colored_key_transparency, 0);
+        assert_eq!(instrument.keyboard_display().key_transparency, 5);
+        assert_eq!(instrument.keyboard_display().screen_transparency, 5);
     }
 
     #[test]

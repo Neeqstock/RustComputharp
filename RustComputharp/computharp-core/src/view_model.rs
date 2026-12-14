@@ -74,6 +74,10 @@ pub struct KeyboardDisplay {
     pub color_scheme: KeyColorScheme,
     pub profile: KeyboardProfile,
     pub legends: KeyboardLegends,
+    pub background_transparency: u8,
+    pub screen_transparency: u8,
+    pub key_transparency: u8,
+    pub colored_key_transparency: u8,
 }
 
 impl Default for KeyboardDisplay {
@@ -85,6 +89,10 @@ impl Default for KeyboardDisplay {
             color_scheme: KeyColorScheme::Colored,
             profile: KeyboardProfile::FullSizeIso,
             legends: KeyboardLegends::Italian,
+            background_transparency: 0,
+            screen_transparency: 0,
+            key_transparency: 0,
+            colored_key_transparency: 0,
         }
     }
 }
