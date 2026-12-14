@@ -447,7 +447,7 @@ impl Instrument {
             return;
         }
         if active { self.reset_numpad(); }
-        if active && (self.multiplayer.enabled || self.bow_mode == BowModeView::PadHold) { self.midi_panic(); }
+        if active && (self.multiplayer.enabled || self.bow_mode == BowModeView::PadHold) { self.suspend_midi_for_console(); }
         self.console.active = active;
         self.console.show_scale_types = false;
         self.console.preview_numpad_player = None;
@@ -455,7 +455,7 @@ impl Instrument {
         self.alt_selector = false;
         if active && !self.multiplayer.enabled { self.selector_keys.clear(); }
         if !self.multiplayer.enabled && self.bow_mode.is_touch_gated() {
-            self.reset_pfp_touch();
+            self.suspend_pfp_touch();
         }
     }
 

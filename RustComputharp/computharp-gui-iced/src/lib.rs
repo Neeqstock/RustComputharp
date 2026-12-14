@@ -333,7 +333,7 @@ impl IcedAdapter {
                 inner_height: frame_height,
                 transparency: display.background_transparency,
             }).width(Length::Fill).height(frame_height + 4.0),
-            terminal::frame(rectangle.into(), display.wood_border),
+            terminal::frame(rectangle.into(), display.wood_border, display.background_transparency),
         ].width(Length::Fill).height(frame_height + 4.0);
 
         let mut below = column![].spacing(8);
@@ -885,13 +885,11 @@ fn key_legend(
 
 fn selector_shortcut(code: u16) -> Option<&'static str> {
     match code {
-        0x1B => Some("TRANS\nPARENCY"),
         0x6A => Some("PANIC"),
         0x6B => Some("SCL+"),
         0x6D => Some("SCL-"),
         0x21 => Some("MIDI+"),
         0x22 => Some("MIDI-"),
-        0x5D => Some("FRAME"),
         0xA5 => Some("MULTI"),
         _ => None,
     }
@@ -906,6 +904,16 @@ fn selector_aware_legend(
             if key.note {
                 return view.and_then(|key| key.midi_note)
                     .map_or_else(|| "-".into(), |note| note.to_abs_note().to_standard_string());
+            }
+            if matches!(key.code, Some(0x5D | 0x1B)) {
+                let shift = keyboard.fun_keys.iter().any(|key| matches!(key.key_code, 0xA0 | 0xA1)
+                    && key.state == KeyPressState::Down);
+                return match (key.code, shift) {
+                    (Some(0x5D), true) => "FULL\nSCREEN",
+                    (Some(0x5D), false) => "FRAME\nSHIFT+\nFULL\nSCREEN",
+                    (Some(0x1B), true) => "TRANS\nPARENCY",
+                    _ => "CAPTURE\nSHIFT+\nTRANS\nPARENCY",
+                }.into();
             }
             if let Some(shortcut) = key.code.and_then(selector_shortcut) { return shortcut.into(); }
         }
@@ -1444,6 +1452,7 @@ mod tests {
                 let mut vm = ViewModel::empty();
                 vm.keyboard_display.transparency_enabled = transparency_enabled;
                 vm.keyboard_display.wood_border = wood_border;
+                vm.keyboard_display.background_transparency = 50;
                 let view = IcedAdapter::new().render(&vm, &PfpControls::default(), &TouchpadControls::default(), 1500.0);
                 let widget = view.as_widget();
                 let mut renderer = iced::Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT, 14.0.into()));
@@ -1453,10 +1462,13 @@ mod tests {
                 widget.draw(&tree, &mut renderer, &iced::Theme::Dark, &renderer::Style::default(),
                     Layout::new(&node), iced::mouse::Cursor::Unavailable, &iced::Rectangle::with_size(size));
                 let iced::Renderer::Secondary(renderer) = &mut renderer else { unreachable!() };
-                let borders = renderer.layers().iter().flat_map(|layer| &layer.quads)
-                    .filter(|(quad, _)| quad.border.width == 1.0 && quad.border.color == Color::from_rgb(0.85, 0.85, 0.85))
-                    .count();
-                assert_eq!(borders, usize::from(wood_border));
+                let borders: Vec<_> = renderer.layers().iter().flat_map(|layer| &layer.quads)
+                    .filter(|(quad, _)| quad.border.width == 1.0
+                        && quad.border.color.r == 0.85 && quad.border.color.g == 0.85 && quad.border.color.b == 0.85)
+                    .map(|(quad, _)| quad.border.color.a).collect();
+                assert_eq!(borders, if wood_border {
+                    vec![if transparency_enabled { 0.5 } else { 1.0 }]
+                } else { Vec::new() });
             }
         }
     }
@@ -1578,7 +1590,15 @@ mod tests {
         assert_eq!(selector_aware_legend(KeySpec::fun("AltGr", 0xA5, 4), None, None,
             &primary, &secondary, display), "AltGr\nMULTI");
         assert_eq!(selector_aware_legend(KeySpec::fun("Esc", 0x1B, 4), None, None,
-            &primary, &secondary, display), "Esc\nTRANS\nPARENCY");
+            &primary, &secondary, display), "Esc\nCAPTURE\nSHIFT+\nTRANS\nPARENCY");
+        let menu = KeySpec::fun("Menu", 0x5D, 4);
+        assert_eq!(selector_aware_legend(menu, None, None, &primary, &secondary, display),
+            "Menu\nFRAME\nSHIFT+\nFULL\nSCREEN");
+        let mut shift = key(KeyPressState::Down);
+        shift.key_code = 0xA1;
+        secondary.fun_keys.push(shift);
+        assert_eq!(selector_aware_legend(menu, None, None, &primary, &secondary, display),
+            "Menu\nFULL\nSCREEN");
         assert_eq!(numpad_legend(0x6B, &primary, &secondary).as_deref(), Some("\nSCL+"));
         assert_eq!(numpad_legend(0x6D, &primary, &secondary).as_deref(), Some("\nSCL-"));
         assert_eq!(numpad_legend(0x6A, &primary, &secondary).as_deref(), Some("\nPANIC"));
@@ -1588,6 +1608,14 @@ mod tests {
         assert_eq!(selector_aware_legend(KeySpec::fun("AltGr", 0xA5, 4), None, None,
             &primary, &secondary, display), "MULTI");
         assert_eq!(selector_aware_legend(KeySpec::fun("Esc", 0x1B, 4), None, None,
+            &primary, &secondary, display), "CAPTURE\nSHIFT+\nTRANS\nPARENCY");
+        assert_eq!(selector_aware_legend(menu, None, None, &primary, &secondary, display),
+            "FRAME\nSHIFT+\nFULL\nSCREEN");
+        let mut shift = key(KeyPressState::Down);
+        shift.key_code = 0xA0;
+        primary.fun_keys.push(shift);
+        assert_eq!(selector_aware_legend(menu, None, None, &primary, &secondary, display), "FULL\nSCREEN");
+        assert_eq!(selector_aware_legend(KeySpec::fun("Esc", 0x1B, 4), None, None,
             &primary, &secondary, display), "TRANS\nPARENCY");
         let notes = KeyboardDisplay { labels: computharp_core::view_model::KeyLabels::Notes, ..display };
         assert_eq!(selector_aware_legend(spec, Some(&first), None, &primary, &secondary, notes), "C");
@@ -1596,6 +1624,7 @@ mod tests {
             &primary, &secondary, display), "AltGr");
         assert_eq!(selector_aware_legend(KeySpec::fun("Esc", 0x1B, 4), None, None,
             &primary, &secondary, display), "Esc");
+        assert_eq!(selector_aware_legend(menu, None, None, &primary, &secondary, display), "Menu");
         assert_eq!(selector_aware_legend(spec, Some(&first), None, &primary, &secondary, display), "Z");
     }
 

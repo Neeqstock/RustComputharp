@@ -105,11 +105,11 @@ pub fn screen_sized<'a, M: 'a>(body: Element<'a, M>, width: Length, height: Leng
 }
 
 /// Space around the inner panel, optionally outlined.
-pub fn frame<'a, M: 'a>(body: Element<'a, M>, show_border: bool) -> container::Container<'a, M> {
+pub fn frame<'a, M: 'a>(body: Element<'a, M>, show_border: bool, transparency: u8) -> container::Container<'a, M> {
     container(body).padding(2).style(move |_| {
         if show_border {
             container::Style::default().border(Border {
-                color: Color::from_rgb(0.85, 0.85, 0.85),
+                color: with_alpha(Color::from_rgb(0.85, 0.85, 0.85), 1.0 - f32::from(transparency) / 100.0),
                 width: 1.0,
                 radius: 0.0.into(),
             })
@@ -232,8 +232,8 @@ mod tests {
     #[test]
     fn wood_frame_draws_border_only_when_requested() {
         use iced::advanced::{layout::{Layout, Limits}, renderer, widget::Tree};
-        for show_border in [false, true] {
-            let element: Element<'_, ()> = frame(Space::new(10.0, 10.0).into(), show_border).into();
+        for (show_border, transparency) in [(false, 0), (true, 0), (true, 50), (true, 100)] {
+            let element: Element<'_, ()> = frame(Space::new(10.0, 10.0).into(), show_border, transparency).into();
             let widget = element.as_widget();
             let mut renderer = iced::Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT, 14.0.into()));
             let mut tree = Tree::new(widget);
@@ -248,7 +248,8 @@ mod tests {
             if show_border {
                 assert_eq!(borders.len(), 1);
                 assert_eq!(borders[0].width, 1.0);
-                assert_eq!(borders[0].color, Color::from_rgb(0.85, 0.85, 0.85));
+                assert_eq!(borders[0].color, with_alpha(Color::from_rgb(0.85, 0.85, 0.85),
+                    1.0 - f32::from(transparency) / 100.0));
             } else {
                 assert!(borders.is_empty());
             }

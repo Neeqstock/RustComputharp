@@ -31,6 +31,7 @@ const INVERSION_KEYS: [&str; 4] = [
 
 #[derive(Debug, Clone)]
 pub struct Settings {
+    pub window: WindowSettings,
     pub touchpad: TouchpadSettings,
     pub multitouch_enabled: [bool; 2],
     pub expression_hz: u16,
@@ -59,6 +60,23 @@ pub struct Settings {
     pub keyboard_transposes: [i32; 2],
     pub midi_input: MidiInputSetting,
     pub midi_outputs: Option<MidiOutputs>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WindowSettings {
+    pub width: u32,
+    pub height: u32,
+    pub maximized: bool,
+    pub minimized: bool,
+    pub decorations: bool,
+    #[serde(default)]
+    pub fullscreen: bool,
+}
+
+impl Default for WindowSettings {
+    fn default() -> Self {
+        Self { width: 1500, height: 725, maximized: false, minimized: false, decorations: true, fullscreen: false }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -223,6 +241,7 @@ impl From<MidiOutputs> for computharp_core::midi::MidiOutputSelections {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            window: WindowSettings::default(),
             touchpad: TouchpadSettings::default(),
             multitouch_enabled: [true; 2],
             expression_hz: DEFAULT_EXPRESSION_HZ,
@@ -296,6 +315,7 @@ pub fn load(path: &Path) -> Result<Option<Settings>, String> {
         let mut transparency = [None; 4];
         let mut transparency_enabled = None;
         let mut wood_border = None;
+        let mut window = None;
         let mut scale_root = None;
         let mut scale_mode = None;
         let mut h_rule = None;
@@ -320,6 +340,10 @@ pub fn load(path: &Path) -> Result<Option<Settings>, String> {
         for line in text.lines().filter(|line| !line.trim().is_empty()) {
             let (key, value) = line.split_once('=').ok_or("Expected key=value")?;
             match key.trim() {
+                "window" if window.is_none() => {
+                    window = Some(serde_json::from_str::<WindowSettings>(value.trim())
+                        .map_err(|error| format!("Invalid window settings: {error}"))?);
+                }
                 "sensitivity" if sensitivity.is_none() => {
                     sensitivity = Some(value.trim().parse().map_err(|_| "Invalid sensitivity")?);
                 }
@@ -560,6 +584,7 @@ pub fn load(path: &Path) -> Result<Option<Settings>, String> {
         mappings[3] = mappings[3].or(mappings[1]);
         let output_mappings = output_mappings.map(|mapping| mapping.unwrap_or_default());
         let result = Settings {
+            window: window.unwrap_or_default(),
             touchpad: settings, expression_hz: hz,
             multitouch_enabled: multitouch_enabled.map(|enabled| enabled.unwrap_or(true)),
             pfp_mappings: mappings.map(|mapping| mapping.unwrap_or_default()),
@@ -608,6 +633,9 @@ pub fn load(path: &Path) -> Result<Option<Settings>, String> {
 }
 
 pub(crate) fn validate(settings: &Settings) -> Result<(), String> {
+    if !(1..=65535).contains(&settings.window.width) || !(1..=65535).contains(&settings.window.height) {
+        return Err("Window width and height must be between 1 and 65535".into());
+    }
     for pad in settings.numpad_appearance.iter().flatten() {
         PadAppearance::from(pad.clone()).validate()?;
     }
@@ -689,6 +717,7 @@ pub fn save(path: &Path, settings: Settings) -> Result<(), String> {
         std::fs::create_dir_all(parent)?;
         let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temporary)?;
         let result = (|| {
+            writeln!(file, "window={}", serde_json::to_string(&settings.window).map_err(io::Error::other)?)?;
             writeln!(file, "sensitivity={}\nsmoothing_ms={}\nexpression_hz={}",
                 settings.touchpad.sensitivity, settings.touchpad.smoothing_ms, settings.expression_hz)?;
             writeln!(file, "border_deadzone_percent={}", settings.touchpad.border_deadzone_percent)?;
@@ -766,6 +795,26 @@ mod tests {
     use super::*;
     use computharp_core::midi::OutputDestination;
     use computharp_core::numpad::{NumpadBinding, PadSources, ValueSource};
+
+    #[test]
+    fn legacy_window_settings_default_and_invalid_sizes_are_rejected() {
+        let directory = std::env::temp_dir().join(format!("computharp-window-settings-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("settings.conf");
+        let legacy = "sensitivity=1\nsmoothing_ms=80\n";
+        std::fs::write(&path, legacy).unwrap();
+        assert_eq!(load(&path).unwrap().unwrap().window, WindowSettings::default());
+        std::fs::write(&path, format!("{legacy}window={{\"width\":1000,\"height\":600,\"maximized\":true,\"minimized\":false,\"decorations\":false}}\n")).unwrap();
+        let old_window = load(&path).unwrap().unwrap().window;
+        assert!(!old_window.fullscreen && old_window.maximized && !old_window.decorations);
+        assert_eq!((old_window.width, old_window.height), (1000, 600));
+        std::fs::write(&path, format!("{legacy}window={{\"width\":0,\"height\":725,\"maximized\":false,\"minimized\":false,\"decorations\":true}}\n")).unwrap();
+        assert!(load(&path).unwrap_err().contains("Window width and height"));
+        std::fs::write(&path, format!("{legacy}window=invalid\n")).unwrap();
+        assert!(load(&path).unwrap_err().contains("Invalid window settings"));
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+    }
 
     #[test]
     fn deck_round_trip_keeps_order_selection_and_fixed_appearance() {

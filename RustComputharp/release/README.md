@@ -124,13 +124,14 @@ text entry, terminal exit or focus loss.
 Keyboard assignments and the current musical scale/root are restored on the
 next launch and are included in configuration presets.
 Keyboard input is ignored while the window is unfocused by default; focus loss
-stops notes and clears held keyboard state. While focused, **SEL + Shift + Esc** toggles
+stops notes and clears held keyboard state. While focused, **SEL + Esc** toggles
 background keyboard capture without changing terminal focus. The terminal
 reports whether it is on or off. It starts off on every launch and does not
 override touchpad focus restrictions. Keys held while capture is disabled must
 be released and pressed again.
 
-**SEL + Esc** toggles transparency without changing the configured levels.
+**SEL + Shift + Menu** toggles borderless fullscreen on the current monitor.
+**SEL + Shift + Esc** toggles transparency without changing the configured levels.
 
 While playing, **Right Ctrl (SEL) + note key** changes only
 the scale root, preserving the chosen scale type even when the same root is
@@ -417,7 +418,10 @@ Enabled sources must use distinct destinations.
   output and channel are protected from retrigger. Pad Hold keeps its existing
   note behavior. Distance and area are disabled while multitouch is OFF.
 - **Surface > 7 Multitouch guard** requires a stable two-finger or three-plus-finger
-  gesture before updating distance or area. The default is **150 ms**, adjustable
+  gesture before updating distance or area while fingers remain down. A short
+  two-finger gesture also commits its final distance on release, unless it is a
+  guarded transition from an area gesture. Short area gestures are filtered.
+  The default is **150 ms**, adjustable
   from **0 to 500 ms**; 0 disables it. Left/Right changes it by 10 ms, numpad +/-
   by 50 ms. Switching gesture types restarts the timer, filtering brief intermediate
   contacts when placing or lifting fingers. Once recognized, geometry updates
@@ -431,10 +435,11 @@ Enabled sources must use distinct destinations.
   the contacts, excluding interior/duplicate points and avoiding crossing edges.
   Its area runs from 0 to 127 for the full normalized pad. Collinear contacts
   have area zero. The XY graph shows a white outline and light fill.
-- Confirmed gesture changes or losing contacts neutralize inactive controls,
-  except in Pad Hold, which retains their last values. Changing mode or resetting
-  capture neutralizes controls: CC/pressure -> 0, pitch bend -> center. A real
-  value zero still means full bend down.
+- Distance and area retain their last recognized values after contacts lift in
+  all touchpad play modes, including when capture is paused or the terminal is
+  opened. Changing mode, explicitly resetting capture or disabling multitouch
+  neutralizes controls: CC/pressure -> 0, pitch bend -> center. A real value zero
+  still means full bend down.
 - Values use raw normalized contact coordinates, independently of Bow
   sensitivity, smoothing and deadzone. All mapped outputs share the Guard budget.
 - With multitouch ON, extra fingers do not add notes or take over the primary musical contact.
@@ -722,10 +727,14 @@ Release packages include `licenses/Hack-LICENSE.md`; retain it when redistributi
 The application license is included as `LICENSE`.
 
 The window uses Hack throughout and scales its contents together
-as it is resized. Assigned Insert/Delete keys are highlighted with a white
+as it is resized. Window size, decorations, fullscreen, maximization and transparency are
+saved and restored on restart; minimized state is restored when the window
+manager reports it. Assigned Insert/Delete keys are highlighted with a white
 background; note-key colors and pressed-key highlights still work.
-Only the main light-wood panel has a light border: one logical pixel thick,
-with one clear pixel before its inner panel. The outer background is black;
+The main light-wood panel can have a light border, controlled by **Wood border**
+in **Transparency**. Its opacity follows the background transparency. The
+border is one logical pixel thick, with one clear pixel before its inner panel.
+The outer background is black;
 the small screens, progress bars and XY plots have no outer border.
 The MUSIC screen also shows the last note key pressed, including its octave
 and the originating keyboard's transpose/octave and octave pedal. It remains

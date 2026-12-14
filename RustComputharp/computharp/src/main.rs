@@ -36,6 +36,7 @@ struct ConsoleRepeat {
 struct KeyboardCapture {
     background: bool,
     toggle_decorations: bool,
+    toggle_fullscreen: bool,
     held: Vec<(String, u16)>,
     blocked: Vec<(String, u16)>,
 }
@@ -66,23 +67,29 @@ impl KeyboardCapture {
             return false;
         }
         if focused && event.key_code == 0x5D && down && !repeated && selector {
-            self.toggle_decorations = !self.toggle_decorations;
+            if shift {
+                self.toggle_fullscreen = !self.toggle_fullscreen;
+            } else {
+                self.toggle_decorations = !self.toggle_decorations;
+            }
             self.blocked.push(key);
             return false;
         }
         if event.key_code == 0x1B {
             if focused && down && !repeated {
-                if selector && shift {
-                    self.background = !self.background;
-                    let message = if self.background {
-                        "Keyboard background capture ON (SEL + Shift + Esc to disable)"
+                if selector {
+                    if shift {
+                        instrument.toggle_transparency();
                     } else {
-                        "Keyboard background capture OFF"
-                    };
-                    eprintln!("{message}");
-                    instrument.set_console_message(Some(message.into()));
-                } else if selector {
-                    instrument.toggle_transparency();
+                        self.background = !self.background;
+                        let message = if self.background {
+                            "Keyboard background capture ON (SEL + Esc to disable)"
+                        } else {
+                            "Keyboard background capture OFF"
+                        };
+                        eprintln!("{message}");
+                        instrument.set_console_message(Some(message.into()));
+                    }
                 } else if instrument.console_editing() {
                     instrument.console_edit_key(EditKey::Cancel);
                 } else {
@@ -180,6 +187,12 @@ struct ComputharpApp {
     keyboard_capture: KeyboardCapture,
     ui_scale: f64,
     window_width: f32,
+    window: settings::WindowSettings,
+    window_ready: bool,
+    window_query_in_flight: bool,
+    window_mode_revision: u64,
+    window_closing: bool,
+    minimize_status_unavailable: bool,
     touchpad_attempted: bool,
     touchpad_controls: TouchpadControls,
     settings_path: Option<std::path::PathBuf>,
@@ -201,6 +214,13 @@ enum Message {
     ConsoleText(EditKey),
     WindowResizeRequested(iced::window::Id),
     WindowResized(iced::Size),
+    WindowReady,
+    WindowPoll,
+    WindowSnapshot { id: iced::window::Id, size: iced::Size, maximized: bool, minimized: Option<bool>, mode: iced::window::Mode, revision: u64, closing: bool },
+    WindowCloseRequested(iced::window::Id),
+    ToggleWindowDecorations(Option<iced::window::Id>),
+    ToggleFullscreen(Option<iced::window::Id>),
+    WindowUnavailable,
 }
 
 fn console_text_character(text: &str, location: iced::keyboard::Location, control: bool) -> Option<char> {
@@ -242,6 +262,12 @@ impl ComputharpApp {
                 keyboard_capture: KeyboardCapture::default(),
                 ui_scale: fit_scale(f64::from(INITIAL_WIDTH), f64::from(INITIAL_HEIGHT)),
                 window_width: initial_window_width(),
+                window: settings::WindowSettings::default(),
+                window_ready: false,
+                window_query_in_flight: false,
+                window_mode_revision: 0,
+                window_closing: false,
+                minimize_status_unavailable: false,
                 touchpad_attempted: false,
                 touchpad_controls: TouchpadControls::default(),
                 settings_path: None,
@@ -268,6 +294,12 @@ impl ComputharpApp {
                     keyboard_capture: KeyboardCapture::default(),
                     ui_scale: fit_scale(f64::from(INITIAL_WIDTH), f64::from(INITIAL_HEIGHT)),
                     window_width: initial_window_width(),
+                    window: settings::WindowSettings::default(),
+                    window_ready: false,
+                    window_query_in_flight: false,
+                    window_mode_revision: 0,
+                    window_closing: false,
+                    minimize_status_unavailable: false,
                     touchpad_attempted: false,
                     touchpad_controls: TouchpadControls::default(),
                     settings_path: None,
@@ -308,6 +340,7 @@ impl ComputharpApp {
         self.settings_path = Some(path);
         match loaded {
             Ok(Some(settings)) => {
+                self.window = settings.window;
                 if let Err(error) = self.apply_settings(settings) {
                     self.settings_error(error);
                 }
@@ -414,6 +447,7 @@ impl ComputharpApp {
         let instrument = self.instrument.as_ref().ok_or("No instrument")?;
         let (scale_root, scale_mode) = instrument.scale_selection();
         Ok(settings::Settings {
+            window: self.window,
             guitar_voicing: instrument.guitar_voicing(),
             x_output: instrument.pfp_vibrato(),
             keyboard_display: instrument.keyboard_display(),
@@ -577,7 +611,7 @@ impl ComputharpApp {
             { self.touchpad = None; }
             if selected && self.touchpad_attempted {
                 if let Some(instrument) = &mut self.instrument {
-                    instrument.reset_touchpad_touch();
+                    instrument.suspend_touchpad_touch();
                 }
             }
             self.touchpad_attempted = false;
@@ -614,7 +648,7 @@ impl ComputharpApp {
         if let Some(instrument) = &mut self.instrument {
             if instrument.mode_for_source(ControlSource::Touchpad).is_touch_gated() {
                 self.touchpad_controls.paused = true;
-                instrument.reset_touchpad_touch();
+                instrument.suspend_touchpad_touch();
             }
         }
     }
@@ -1020,6 +1054,16 @@ fn stop_notes(instrument: &mut Instrument) {
     }
 }
 
+fn query_window(id: iced::window::Id, closing: bool, revision: u64) -> Task<Message> {
+    iced::window::get_maximized(id).then(move |maximized| {
+        iced::window::get_minimized(id).then(move |minimized| {
+            iced::window::get_mode(id).then(move |mode| iced::window::get_size(id).map(move |size| Message::WindowSnapshot {
+                id, size, maximized, minimized, mode, revision, closing,
+            }))
+        })
+    })
+}
+
 impl Drop for ComputharpApp {
     fn drop(&mut self) {
         #[cfg(target_os = "linux")]
@@ -1037,6 +1081,77 @@ impl Drop for ComputharpApp {
 
 fn update(state: &mut ComputharpApp, message: Message) -> Task<Message> {
     match message {
+        Message::WindowReady => state.window_ready = true,
+        Message::WindowPoll => {
+            if state.window_ready && !state.window_query_in_flight && !state.window_closing {
+                state.window_query_in_flight = true;
+                let revision = state.window_mode_revision;
+                return iced::window::get_latest().then(move |window| match window {
+                    Some(id) => query_window(id, false, revision),
+                    None => Task::done(Message::WindowUnavailable),
+                });
+            }
+        }
+        Message::WindowUnavailable => {
+            state.window_query_in_flight = false;
+            eprintln!("Cannot read window settings: no window is open");
+        }
+        Message::WindowCloseRequested(id) => {
+            state.window_closing = true;
+            if !state.window_ready { return iced::window::close(id); }
+            return query_window(id, true, state.window_mode_revision);
+        }
+        Message::WindowSnapshot { id, size, maximized, minimized, mode, revision, closing } => {
+            if !closing {
+                state.window_query_in_flight = false;
+                if state.window_closing || revision != state.window_mode_revision { return Task::none(); }
+            }
+            let previous = state.window;
+            if let Some(minimized) = minimized {
+                state.window.minimized = minimized;
+            } else if !state.minimize_status_unavailable {
+                eprintln!("Window manager does not report whether the window is minimized");
+                state.minimize_status_unavailable = true;
+            }
+            if mode != iced::window::Mode::Hidden {
+                state.window.fullscreen = mode == iced::window::Mode::Fullscreen;
+            }
+            if maximized && !state.window.fullscreen { state.window.maximized = true; }
+            if !state.window.minimized && !state.window.fullscreen {
+                state.window.maximized = maximized;
+                if !maximized {
+                    if size.width.is_finite() && size.height.is_finite()
+                        && (1.0..=65535.0).contains(&size.width)
+                        && (1.0..=65535.0).contains(&size.height)
+                    {
+                        state.window.width = size.width.round() as u32;
+                        state.window.height = size.height.round() as u32;
+                    } else {
+                        eprintln!("Cannot save invalid window size: {} x {}", size.width, size.height);
+                    }
+                }
+            }
+            if state.window != previous && state.instrument.is_some() { state.save_settings(); }
+            if closing { return iced::window::close(id); }
+        }
+        Message::ToggleWindowDecorations(window) => {
+            if let Some(id) = window {
+                state.window.decorations = !state.window.decorations;
+                if state.instrument.is_some() { state.save_settings(); }
+                return iced::window::toggle_decorations(id);
+            }
+            eprintln!("Cannot toggle window decorations: no window is open");
+        }
+        Message::ToggleFullscreen(window) => {
+            if let Some(id) = window {
+                state.window_mode_revision = state.window_mode_revision.wrapping_add(1);
+                state.window.fullscreen = !state.window.fullscreen;
+                if state.instrument.is_some() { state.save_settings(); }
+                let mode = if state.window.fullscreen { iced::window::Mode::Fullscreen } else { iced::window::Mode::Windowed };
+                return iced::window::change_mode(id, mode);
+            }
+            eprintln!("Cannot toggle fullscreen: no window is open");
+        }
         Message::WindowResizeRequested(id) => {
             return iced::window::get_size(id).map(Message::WindowResized);
         }
@@ -1054,6 +1169,10 @@ fn update(state: &mut ComputharpApp, message: Message) -> Task<Message> {
         }
         Message::Focused(focused) => {
             state.focused = focused;
+            if focused && state.window_ready && state.window.minimized {
+                state.window.minimized = false;
+                if state.instrument.is_some() { state.save_settings(); }
+            }
             if !focused {
                 state.escape_down = false;
                 state.console_enter_down = false;
@@ -1271,14 +1390,11 @@ fn update(state: &mut ComputharpApp, message: Message) -> Task<Message> {
         }
     }
     state.sync_touchpad();
+    if std::mem::take(&mut state.keyboard_capture.toggle_fullscreen) {
+        return iced::window::get_latest().map(Message::ToggleFullscreen);
+    }
     if std::mem::take(&mut state.keyboard_capture.toggle_decorations) {
-        return iced::window::get_latest().then(|window| match window {
-            Some(id) => iced::window::toggle_decorations(id),
-            None => {
-                eprintln!("Cannot toggle window decorations: no window is open");
-                Task::none()
-            }
-        });
+        return iced::window::get_latest().map(Message::ToggleWindowDecorations);
     }
     Task::none()
 }
@@ -1314,7 +1430,9 @@ fn subscription(state: &ComputharpApp) -> Subscription<Message> {
     } else {
         Subscription::none()
     };
-    Subscription::batch([poll, iced::window::resize_events()
+    Subscription::batch([poll, iced::time::every(Duration::from_secs(1)).map(|_| Message::WindowPoll),
+        iced::window::close_requests().map(Message::WindowCloseRequested),
+        iced::window::resize_events()
         .map(|(id, _)| Message::WindowResizeRequested(id)),
         iced::event::listen_with(|event, _, _| match event {
         iced::Event::Window(iced::window::Event::Focused) => Some(Message::Focused(true)),
@@ -1337,6 +1455,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let icon = iced::window::icon::from_file_data(
         include_bytes!("../ComputharpLogo.png"), None,
     )?;
+    let app = ComputharpApp::new();
+    let window = app.window;
     iced::application("Computharp", update, view)
         .style(|state: &ComputharpApp, _| iced::application::Appearance {
             background_color: if state.instrument.is_some() { iced::Color::TRANSPARENT } else { iced::Color::BLACK },
@@ -1348,7 +1468,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .default_font(computharp_gui_iced::terminal::MONO)
         .scale_factor(|state: &ComputharpApp| state.ui_scale)
         .window(iced::window::Settings {
-            size: iced::Size::new(INITIAL_WIDTH, INITIAL_HEIGHT),
+            size: iced::Size::new(window.width as f32, window.height as f32),
+            decorations: window.decorations,
+            exit_on_close_request: false,
             icon: Some(icon),
             transparent: true,
             #[cfg(target_os = "linux")]
@@ -1358,7 +1480,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             },
             ..Default::default()
         })
-        .run_with(|| (ComputharpApp::new(), Task::none()))?;
+        .run_with(move || {
+            let startup = iced::window::get_latest().then(move |window_id| match window_id {
+                Some(id) => {
+                    let mut restore = Task::none();
+                    if window.maximized { restore = restore.chain(iced::window::maximize(id, true)); }
+                    if window.fullscreen { restore = restore.chain(iced::window::change_mode(id, iced::window::Mode::Fullscreen)); }
+                    if window.minimized { restore = restore.chain(iced::window::minimize(id, true)); }
+                    restore.chain(Task::done(Message::WindowReady))
+                }
+                None => {
+                    eprintln!("Cannot restore window state: no window is open");
+                    Task::done(Message::WindowReady)
+                }
+            });
+            (app, startup)
+        })?;
     Ok(())
 }
 
@@ -1783,6 +1920,8 @@ mod tests {
             console_repeat: ConsoleRepeat::default(),
             keyboard_capture: KeyboardCapture::default(),
             ui_scale: fit_scale(f64::from(INITIAL_WIDTH), f64::from(INITIAL_HEIGHT)), window_width: initial_window_width(),
+            window: settings::WindowSettings::default(), window_ready: true,
+            window_query_in_flight: false, window_mode_revision: 0, window_closing: false, minimize_status_unavailable: false,
             touchpad_attempted: false,
             touchpad_controls: TouchpadControls::default(),
             settings_path: None,
@@ -1850,8 +1989,8 @@ mod tests {
     }
 
     #[test]
-    fn selector_escape_toggles_and_saves_transparency() {
-        let directory = std::env::temp_dir().join(format!("computharp-selector-escape-{}", std::process::id()));
+    fn selector_shift_escape_toggles_and_saves_transparency() {
+        let directory = std::env::temp_dir().join(format!("computharp-selector-shift-escape-{}", std::process::id()));
         std::fs::create_dir(&directory).unwrap();
         let path = directory.join("settings.conf");
         let mut app = test_app(sounding_touchpad_mode(Arc::default(), BowModeView::Off));
@@ -1862,9 +2001,11 @@ mod tests {
         instrument.set_keyboard_display(display);
         let events = vec![
             event("keyboard", 0xA3, KeyPressState::Down),
+            event("keyboard", 0xA0, KeyPressState::Down),
             event("keyboard", 0x1B, KeyPressState::Down),
             event("keyboard", 0x1B, KeyPressState::Down),
             event("keyboard", 0xA3, KeyPressState::Up),
+            event("keyboard", 0xA0, KeyPressState::Up),
             event("keyboard", 0x1B, KeyPressState::Up),
         ];
         process_input_with_capture(instrument, &mut FakeInput(events), &mut app.console_repeat,
@@ -1872,6 +2013,7 @@ mod tests {
         assert!(!instrument.console_active());
         assert!(instrument.drone_notes.is_empty());
         assert!(!app.keyboard_capture.background);
+        assert!(!app.keyboard_capture.toggle_decorations);
         display.transparency_enabled = false;
         assert_eq!(instrument.keyboard_display(), display);
         app.apply_console_events();
@@ -1884,8 +2026,10 @@ mod tests {
         instrument.set_console_active(true);
         let events = vec![
             event("keyboard", 0xA3, KeyPressState::Down),
+            event("keyboard", 0xA1, KeyPressState::Down),
             event("keyboard", 0x1B, KeyPressState::Down),
             event("keyboard", 0x1B, KeyPressState::Up),
+            event("keyboard", 0xA1, KeyPressState::Up),
             event("keyboard", 0xA3, KeyPressState::Up),
         ];
         process_input_with_capture(instrument, &mut FakeInput(events), &mut app.console_repeat,
@@ -1900,7 +2044,7 @@ mod tests {
     }
 
     #[test]
-    fn selector_shift_escape_toggles_background_keyboard_capture_without_toggling_menu() {
+    fn selector_escape_toggles_background_keyboard_capture_without_toggling_menu() {
         let messages = Arc::new(Mutex::new(Vec::new()));
         let mut instrument = sounding_touchpad_mode(messages.clone(), BowModeView::Off);
         instrument.release_keyboard_input();
@@ -1909,7 +2053,7 @@ mod tests {
         let menu = instrument.console_view();
         let mut capture = KeyboardCapture::default();
         let mut repeat = ConsoleRepeat::default();
-        for key in [0xA3, 0xA0, 0x1B, 0x1B] {
+        for key in [0xA3, 0x1B, 0x1B] {
             process_input_with_capture(&mut instrument, &mut FakeInput(vec![event("keyboard", key, KeyPressState::Down)]),
                 &mut repeat, Duration::ZERO, Some((&mut capture, true)));
         }
@@ -1921,12 +2065,11 @@ mod tests {
         instrument.set_console_active(false);
         messages.lock().unwrap().clear();
         process_input_with_capture(&mut instrument, &mut FakeInput(vec![
-            event("keyboard", 0x1B, KeyPressState::Up), event("keyboard", 0xA0, KeyPressState::Up),
-            event("keyboard", 0xA3, KeyPressState::Up),
+            event("keyboard", 0x1B, KeyPressState::Up), event("keyboard", 0xA3, KeyPressState::Up),
             event("keyboard", 0x58, KeyPressState::Down), event("keyboard", 0x58, KeyPressState::Up),
         ]), &mut repeat, Duration::ZERO, Some((&mut capture, false)));
         assert_eq!(*messages.lock().unwrap(), [(61, 127), (61, 0)]);
-        for key in [0xA3, 0xA1, 0x1B] {
+        for key in [0xA3, 0x1B] {
             process_input_with_capture(&mut instrument, &mut FakeInput(vec![event("keyboard", key, KeyPressState::Down)]),
                 &mut repeat, Duration::ZERO, Some((&mut capture, true)));
         }
@@ -1992,6 +2135,66 @@ mod tests {
     }
 
     #[test]
+    fn selector_shift_menu_requires_modifiers_from_the_same_keyboard_and_focus() {
+        let mut instrument = sounding_touchpad_mode(Arc::default(), BowModeView::Off);
+        let mut capture = KeyboardCapture::default();
+        let mut repeat = ConsoleRepeat::default();
+        process_input_with_capture(&mut instrument, &mut FakeInput(vec![
+            event("keyboard", 0xA2, KeyPressState::Down),
+            event("keyboard", 0xA0, KeyPressState::Down),
+            event("keyboard", 0x5D, KeyPressState::Down),
+            event("keyboard", 0x5D, KeyPressState::Up),
+            event("keyboard", 0xA0, KeyPressState::Up),
+            event("keyboard", 0xA2, KeyPressState::Up),
+        ]), &mut repeat, Duration::ZERO, Some((&mut capture, true)));
+        assert!(!capture.toggle_fullscreen);
+        process_input_with_capture(&mut instrument, &mut FakeInput(vec![
+            event("keyboard", 0xA3, KeyPressState::Down),
+            event("other", 0xA0, KeyPressState::Down),
+            event("keyboard", 0x5D, KeyPressState::Down),
+            event("keyboard", 0x5D, KeyPressState::Up),
+            event("other", 0xA0, KeyPressState::Up),
+            event("keyboard", 0xA3, KeyPressState::Up),
+        ]), &mut repeat, Duration::ZERO, Some((&mut capture, true)));
+        assert!(std::mem::take(&mut capture.toggle_decorations));
+        assert!(instrument.keyboard_display().transparency_enabled);
+        capture.background = true;
+        process_input_with_capture(&mut instrument, &mut FakeInput(vec![
+            event("keyboard", 0xA3, KeyPressState::Down),
+            event("keyboard", 0xA0, KeyPressState::Down),
+            event("keyboard", 0x5D, KeyPressState::Down),
+            event("keyboard", 0x5D, KeyPressState::Up),
+            event("keyboard", 0xA0, KeyPressState::Up),
+            event("keyboard", 0xA3, KeyPressState::Up),
+        ]), &mut repeat, Duration::ZERO, Some((&mut capture, false)));
+        assert!(instrument.keyboard_display().transparency_enabled);
+        assert!(!capture.toggle_decorations);
+        assert!(!capture.toggle_fullscreen);
+    }
+
+    #[test]
+    fn selector_shift_menu_toggles_fullscreen_once_without_changing_other_shortcuts() {
+        let mut instrument = sounding_touchpad_mode(Arc::default(), BowModeView::Off);
+        let mut capture = KeyboardCapture::default();
+        let mut repeat = ConsoleRepeat::default();
+        for shift in [0xA0, 0xA1] {
+            process_input_with_capture(&mut instrument, &mut FakeInput(vec![
+                event("keyboard", 0xA3, KeyPressState::Down),
+                event("keyboard", shift, KeyPressState::Down),
+                event("keyboard", 0x5D, KeyPressState::Down),
+                event("keyboard", 0x5D, KeyPressState::Down),
+                event("keyboard", 0x5D, KeyPressState::Up),
+                event("keyboard", shift, KeyPressState::Up),
+                event("keyboard", 0xA3, KeyPressState::Up),
+            ]), &mut repeat, Duration::ZERO, Some((&mut capture, true)));
+            assert!(std::mem::take(&mut capture.toggle_fullscreen));
+            assert!(!capture.toggle_decorations && !capture.background);
+            assert!(instrument.keyboard_display().transparency_enabled);
+            assert!(capture.blocked.is_empty());
+        }
+    }
+
+    #[test]
     fn losing_focus_stops_keyboard_notes_and_clears_modifiers_unless_capture_is_enabled() {
         for background in [false, true] {
             let messages = Arc::new(Mutex::new(Vec::new()));
@@ -2022,6 +2225,98 @@ mod tests {
         let previous = app.ui_scale;
         let _ = update(&mut app, Message::WindowResized(iced::Size::new(0.0, 0.0)));
         assert_eq!(app.ui_scale, previous);
+    }
+
+    #[test]
+    fn window_state_survives_restart_without_overwriting_normal_size() {
+        let directory = std::env::temp_dir().join(format!("computharp-window-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("settings.conf");
+        let mut app = test_app(sounding_touchpad_mode(Arc::default(), BowModeView::Off));
+        app.restore_settings(path.clone());
+        let id = iced::window::Id::unique();
+        let snapshot = |app: &mut ComputharpApp, size, maximized, minimized| {
+            let revision = app.window_mode_revision;
+            let _ = update(app, Message::WindowSnapshot {
+                id, size, maximized, minimized, mode: iced::window::Mode::Windowed, revision, closing: false,
+            });
+        };
+        snapshot(&mut app, iced::Size::new(1000.0, 600.0), false, Some(false));
+        assert_eq!((app.window.width, app.window.height), (1000, 600));
+        snapshot(&mut app, iced::Size::new(1920.0, 1080.0), true, Some(false));
+        assert!(app.window.maximized);
+        assert_eq!((app.window.width, app.window.height), (1000, 600));
+        let _ = update(&mut app, Message::ToggleFullscreen(Some(id)));
+        assert!(app.window.fullscreen);
+        let _ = update(&mut app, Message::WindowSnapshot {
+            id, size: iced::Size::new(1920.0, 1080.0), maximized: false, minimized: Some(false),
+            mode: iced::window::Mode::Windowed, revision: 0, closing: false,
+        });
+        assert!(app.window.fullscreen);
+        let revision = app.window_mode_revision;
+        let _ = update(&mut app, Message::WindowSnapshot {
+            id, size: iced::Size::new(1920.0, 1080.0), maximized: false, minimized: Some(false),
+            mode: iced::window::Mode::Fullscreen, revision, closing: false,
+        });
+        assert!(app.window.maximized && app.window.fullscreen);
+        assert_eq!((app.window.width, app.window.height), (1000, 600));
+        assert!(settings::load(&path).unwrap().unwrap().window.fullscreen);
+        {
+            let mut reopened = test_app(sounding_touchpad_mode(Arc::default(), BowModeView::Off));
+            reopened.restore_settings(path.clone());
+            assert!(reopened.window.fullscreen && reopened.window.maximized);
+            assert_eq!((reopened.window.width, reopened.window.height), (1000, 600));
+        }
+        let _ = update(&mut app, Message::ToggleFullscreen(Some(id)));
+        assert!(!app.window.fullscreen);
+        snapshot(&mut app, iced::Size::new(1920.0, 1080.0), true, Some(false));
+        assert!(app.window.maximized);
+        assert_eq!((app.window.width, app.window.height), (1000, 600));
+        snapshot(&mut app, iced::Size::new(0.0, 0.0), false, Some(true));
+        assert!(app.window.minimized && app.window.maximized);
+        let _ = update(&mut app, Message::ToggleWindowDecorations(Some(id)));
+        assert!(!app.window.decorations);
+        let saved = settings::load(&path).unwrap().unwrap().window;
+        assert_eq!(saved, app.window);
+        let mut reopened = test_app(sounding_touchpad_mode(Arc::default(), BowModeView::Off));
+        reopened.restore_settings(path.clone());
+        assert_eq!(reopened.window, saved);
+        reopened.window_ready = false;
+        let _ = update(&mut reopened, Message::Focused(true));
+        assert!(reopened.window.minimized, "Startup focus must not undo the restored minimized state");
+        reopened.window_ready = true;
+        let _ = update(&mut reopened, Message::Focused(true));
+        assert!(!reopened.window.minimized);
+        snapshot(&mut reopened, iced::Size::new(900.0, 500.0), false, None);
+        assert_eq!((reopened.window.width, reopened.window.height), (900, 500));
+        assert!(!reopened.window.maximized);
+        assert_eq!(settings::load(&path).unwrap().unwrap().window, reopened.window);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn releasing_touchpad_for_terminal_preserves_multitouch_levels() {
+        let mut app = test_app(sounding_touchpad_mode(Arc::default(), BowModeView::Pad));
+        app.focused = true;
+        app.touchpad_attempted = true;
+        let instrument = app.instrument.as_mut().unwrap();
+        instrument.set_multitouch_guard(0).unwrap();
+        for (contacts, at) in [
+            (vec![(0.0, 0.0), (0.3, 0.4)], 0),
+            (vec![(0.0, 0.0), (1.0, 0.0), (0.0, 1.0)], 1),
+        ] {
+            instrument.process_touchpad(computharp_core::input::TouchpadFrame {
+                position: Some((0.0, 0.0)), contacts, contact_ids: Vec::new(), at: Duration::from_millis(at),
+            }).unwrap();
+        }
+        instrument.process_touchpad(computharp_core::input::TouchpadFrame {
+            position: None, contacts: Vec::new(), contact_ids: Vec::new(), at: Duration::from_millis(2),
+        }).unwrap();
+        instrument.set_console_active(true);
+        app.sync_touchpad();
+        let instrument = app.instrument.as_ref().unwrap();
+        assert_eq!((instrument.multitouch_distance(), instrument.multitouch_area()), (Some(64), Some(64)));
     }
 
     fn sounding_touchpad(messages: Arc<Mutex<Vec<(u8, u8)>>>) -> Instrument {

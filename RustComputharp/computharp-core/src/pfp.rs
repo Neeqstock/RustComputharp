@@ -158,6 +158,7 @@ struct SurfaceState {
     multitouch_candidate: Option<(u8, Duration)>,
     multitouch_values: [Option<u8>; 2],
     multitouch_emitted: [bool; 2],
+    distance_from_area: bool,
     held_position: Option<(f64, f64)>,
     bow_seeded_at: Option<Duration>,
     expression_reset: bool,
@@ -184,6 +185,7 @@ impl Default for SurfaceState {
             multitouch_candidate: None,
             multitouch_values: [None; 2],
             multitouch_emitted: [false; 2],
+            distance_from_area: false,
             held_position: None,
             bow_seeded_at: None,
             expression_reset: true,
@@ -385,8 +387,17 @@ impl Instrument {
 
     /// Also used when changing or losing the MIDI input.
     pub fn reset_pfp_touch(&mut self) {
+        self.finish_pfp_touch(false);
+    }
+
+    pub(crate) fn suspend_pfp_touch(&mut self) {
+        self.finish_pfp_touch(true);
+        self.restore_multitouch_output();
+    }
+
+    fn finish_pfp_touch(&mut self, hold_multitouch: bool) {
         if self.multiplayer.enabled && self.multiplayer.active_player.is_none() {
-            self.midi_panic();
+            self.finish_midi_panic(hold_multitouch);
             return;
         }
         self.pfp.virtual_touches.clear();
@@ -399,22 +410,35 @@ impl Instrument {
         }
         for source in ControlSource::ALL {
             self.select_surface(source);
-            self.end_pfp_touch();
+            self.end_surface(false, false, hold_multitouch && source == ControlSource::Touchpad);
         }
     }
 
     pub fn reset_touchpad_touch(&mut self) {
+        self.finish_touchpad_capture(false);
+    }
+
+    /// Releases the touchpad and notes while preserving the last multitouch values.
+    pub fn suspend_touchpad_touch(&mut self) {
+        self.finish_touchpad_capture(true);
+    }
+
+    fn finish_touchpad_capture(&mut self, hold_multitouch: bool) {
         if self.multiplayer.enabled && self.multiplayer.active_player.is_none() {
-            self.with_player(0, |instrument| instrument.reset_touchpad_touch());
+            self.with_player(0, |instrument| instrument.finish_touchpad_capture(hold_multitouch));
             return;
         }
         if let Some(player) = self.multiplayer.active_player { self.reset_numpad_player(player); }
         else { self.reset_numpad(); }
         self.select_surface(ControlSource::Touchpad);
-        self.reset_surface();
+        self.finish_surface(hold_multitouch);
     }
 
     fn reset_surface(&mut self) {
+        self.finish_surface(false);
+    }
+
+    fn finish_surface(&mut self, hold_multitouch: bool) {
         if self.pfp.source == ControlSource::Touchpad {
             self.pfp.touchpad_contacts.clear();
             self.pfp.musical_contact = None;
@@ -426,7 +450,7 @@ impl Instrument {
         {
             self.drone_notes.clear();
         }
-        self.end_pfp_touch();
+        self.end_surface(false, false, hold_multitouch);
     }
 
     pub(crate) fn select_surface(&mut self, source: ControlSource) {
@@ -569,9 +593,12 @@ impl Instrument {
         self.pfp.surface.pending_since = None;
         self.pfp.surface.midi_position = [None; 2];
         self.pfp.surface.active = false;
-        self.pfp.surface.multitouch_candidate = None;
-        self.pfp.surface.multitouch_values = [None; 2];
-        self.pfp.surface.multitouch_emitted = [false; 2];
+        if !keep_contacts {
+            self.pfp.surface.multitouch_candidate = None;
+            self.pfp.surface.multitouch_values = [None; 2];
+            self.pfp.surface.multitouch_emitted = [false; 2];
+            self.pfp.surface.distance_from_area = false;
+        }
         let x = hold_values.then_some(self.pfp.surface.x.sample).flatten();
         let y = hold_values.then_some(self.pfp.surface.y.sample).flatten();
         self.pfp.surface.x = Axis { sample: x, ..Axis::default() };
@@ -632,6 +659,14 @@ impl Instrument {
     }
 
     pub fn midi_panic(&mut self) {
+        self.finish_midi_panic(false);
+    }
+
+    pub(crate) fn suspend_midi_for_console(&mut self) {
+        self.finish_midi_panic(true);
+    }
+
+    fn finish_midi_panic(&mut self, hold_multitouch: bool) {
         if let Some(player) = self.multiplayer.active_player {
             self.reset_numpad_player(player);
         } else {
@@ -639,7 +674,7 @@ impl Instrument {
         }
         if self.multiplayer.enabled && self.multiplayer.active_player.is_none() {
             for player in 0..2 {
-                self.with_player(player, |instrument| instrument.midi_panic());
+                self.with_player(player, |instrument| instrument.finish_midi_panic(hold_multitouch));
             }
             return;
         }
@@ -648,7 +683,7 @@ impl Instrument {
             let pmp_note = self.pfp.input.note;
             let id = self.active_keyboard().expect("active player has a keyboard");
             self.pfp.virtual_touches.retain(|keyboard| *keyboard != id);
-            self.reset_surface();
+            self.finish_surface(hold_multitouch && player == 0);
             if player == 0 { self.pfp.blocked_touchpad = touchpad_down; }
             else { self.pfp.blocked_pmp_note = pmp_note; }
             let mut notes = std::mem::take(&mut self.notes_on);
@@ -668,11 +703,12 @@ impl Instrument {
             }
             for cc in [64, 120, 123] { self.midi_port.set_control_change(cc, 0); }
             self.midi_port.restore_keyboard_controls();
+            if hold_multitouch && player == 0 { self.restore_multitouch_output(); }
             return;
         }
         let touchpad_down = self.touchpad_surface().started_at.is_some();
         let pmp_note = self.pfp.input.note;
-        self.reset_pfp_touch();
+        self.finish_pfp_touch(hold_multitouch);
         self.pfp.blocked_touchpad = touchpad_down;
         self.pfp.blocked_pmp_note = pmp_note;
         let mut notes = std::mem::take(&mut self.notes_on);
@@ -702,6 +738,21 @@ impl Instrument {
             self.midi_port.restore_keyboard_controls();
             if !cfg!(target_os = "linux") { break; }
         }
+        self.select_surface(previous);
+        if hold_multitouch { self.restore_multitouch_output(); }
+    }
+
+    fn restore_multitouch_output(&mut self) {
+        let previous = self.selected_surface();
+        self.select_surface(ControlSource::Touchpad);
+        self.midi_port.set_control_touch(Some(Duration::ZERO));
+        if let Some(value) = self.pfp.surface.multitouch_distance {
+            self.midi_port.set_multitouch_distance(value);
+        }
+        if let Some(value) = self.pfp.surface.multitouch_area {
+            self.midi_port.set_multitouch_area(value);
+        }
+        self.midi_port.end_control_touch_hold();
         self.select_surface(previous);
     }
 
@@ -1053,6 +1104,9 @@ impl Instrument {
             return Ok(());
         }
         let enabled = self.pfp.multitouch_enabled[0];
+        if enabled && frame.contacts.len() < 2 {
+            self.commit_pending_distance();
+        }
         let previous_ids = std::mem::replace(&mut self.pfp.touchpad_contacts, frame.contact_ids.clone());
         let new_contacts: Vec<_> = frame.contact_ids.iter().zip(&frame.contacts)
             .filter(|(id, _)| !previous_ids.contains(id)).map(|(_, point)| *point).collect();
@@ -1143,10 +1197,27 @@ impl Instrument {
         });
         let kind = if area.is_some() { 3 } else if distance.is_some() { 2 } else { 0 };
         if self.pfp.surface.multitouch_candidate.is_none_or(|(previous, _)| previous != kind) {
+            self.pfp.surface.distance_from_area = kind == 2
+                && self.pfp.surface.multitouch_candidate.is_some_and(|(previous, _)| previous == 3);
             self.pfp.surface.multitouch_candidate = Some((kind, at));
         }
         self.pfp.surface.multitouch_values = [distance, area];
         self.flush_multitouch_controls(at);
+    }
+
+    fn commit_pending_distance(&mut self) {
+        if self.pfp.surface.distance_from_area
+            || !self.pfp.surface.multitouch_candidate.is_some_and(|(kind, _)| kind == 2)
+        {
+            return;
+        }
+        if let Some(value) = self.pfp.surface.multitouch_values[0] {
+            if self.pfp.surface.multitouch_distance != Some(value) || !self.pfp.surface.multitouch_emitted[0] {
+                self.midi_port.set_multitouch_distance(value);
+                self.pfp.surface.multitouch_distance = Some(value);
+                self.pfp.surface.multitouch_emitted[0] = true;
+            }
+        }
     }
 
     fn flush_multitouch_controls(&mut self, at: Duration) {
@@ -1871,6 +1942,37 @@ mod tests {
     }
 
     #[test]
+    fn short_distance_is_kept_but_area_to_distance_transition_is_guarded() {
+        for mode in [BowModeView::Bow, BowModeView::Pad, BowModeView::Guitar, BowModeView::PadHold] {
+            let (mut instrument, out) = setup(mode);
+            let frame = |position, contacts, ms| TouchpadFrame {
+                position, contacts, contact_ids: Vec::new(), at: Duration::from_millis(ms),
+            };
+            instrument.process_touchpad(frame(Some((0.0, 0.0)), vec![(0.0, 0.0), (0.3, 0.4)], 0)).unwrap();
+            instrument.process_touchpad(frame(Some((0.0, 0.0)), vec![(0.0, 0.0)], 20)).unwrap();
+            assert_eq!(out.multitouch(), [MultitouchOutput::Distance(64)], "{mode:?}");
+            instrument.process_touchpad(frame(None, Vec::new(), 30)).unwrap();
+            instrument.process_touchpad(frame(Some((0.0, 0.0)),
+                vec![(0.0, 0.0), (1.0, 0.0), (0.0, 1.0)], 40)).unwrap();
+            instrument.process_touchpad(frame(None, Vec::new(), 80)).unwrap();
+            assert!(out.multitouch().is_empty(), "A transient area must be guarded: {mode:?}");
+            instrument.process_touchpad(frame(Some((0.0, 0.0)),
+                vec![(0.0, 0.0), (1.0, 0.0), (0.0, 1.0)], 100)).unwrap();
+            instrument.tick_pfp(Duration::from_millis(250));
+            assert_eq!(out.multitouch(), [MultitouchOutput::Area(64)], "{mode:?}");
+            instrument.process_touchpad(frame(None, vec![(0.0, 0.0), (1.0, 0.0)], 260)).unwrap();
+            instrument.process_touchpad(frame(None, vec![(0.0, 0.0)], 270)).unwrap();
+            instrument.process_touchpad(frame(None, Vec::new(), 280)).unwrap();
+            instrument.tick_pfp(Duration::from_millis(500));
+            assert!(out.multitouch().is_empty(), "{mode:?}");
+            assert_eq!((instrument.multitouch_distance(), instrument.multitouch_area()), (Some(64), Some(64)));
+            instrument.suspend_touchpad_touch();
+            assert!(out.multitouch().is_empty(), "{mode:?}");
+            assert_eq!((instrument.multitouch_distance(), instrument.multitouch_area()), (Some(64), Some(64)));
+        }
+    }
+
+    #[test]
     fn multitouch_guard_rejects_transient_distance_and_tracks_stable_area_without_delaying_notes() {
         for mode in [BowModeView::Pad, BowModeView::PadHold] {
             let (mut instrument, out) = setup(mode);
@@ -1913,7 +2015,7 @@ mod tests {
     }
 
     #[test]
-    fn multitouch_guard_is_adjustable_and_cancels_pending_values_on_lift_and_reset() {
+    fn multitouch_guard_is_adjustable_and_commits_short_distance_on_lift() {
         let (mut instrument, out) = setup(BowModeView::PadHold);
         instrument.set_multitouch_guard(250).unwrap();
         let frame = |ms| TouchpadFrame { contact_ids: Vec::new(),
@@ -1929,6 +2031,7 @@ mod tests {
         out.multitouch();
         instrument.process_touchpad(frame(300)).unwrap();
         pad(&mut instrument, None, 310);
+        assert_eq!(out.multitouch(), [MultitouchOutput::Distance(127)]);
         instrument.tick_pfp(Duration::from_millis(600));
         assert!(out.multitouch().is_empty());
         instrument.process_touchpad(frame(700)).unwrap();

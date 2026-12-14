@@ -2500,4 +2500,75 @@ mod tests {
             assert!(messages.contains(&vec![0xB0, 74, 0]) && messages.contains(&vec![0xD0, 0]), "{mode:?}");
         }
     }
+
+    #[test]
+    fn console_preserves_multitouch_midi_values_in_all_touch_modes() {
+        use crate::input::TouchpadFrame;
+        use crate::view_model::BowModeView;
+        use crate::Instrument;
+
+        for mode in [BowModeView::Bow, BowModeView::Pad, BowModeView::Guitar, BowModeView::PadHold] {
+            let out = Recorder::default();
+            let mut instrument = Instrument::new(Box::new(OutputGuard::new(Box::new(out.clone()))));
+            instrument.configure_output_mapping(mode, OutputMapping {
+                expression: OutputDestination::Disabled, modulation: OutputDestination::Disabled,
+                multitouch_distance: OutputDestination::Cc(74), multitouch_area: OutputDestination::ChannelPressure,
+            }).unwrap();
+            instrument.set_bow_mode(mode);
+            instrument.set_multitouch_guard(0).unwrap();
+            instrument.midi_port.set_expression_rate(10).unwrap();
+            for (contacts, at) in [
+                (vec![(0.0, 0.0), (0.3, 0.4)], 0),
+                (vec![(0.0, 0.0), (1.0, 0.0), (0.0, 1.0)], 1),
+                (Vec::new(), 2),
+            ] {
+                let position = (!contacts.is_empty()).then_some((0.0, 0.0));
+                instrument.process_touchpad(TouchpadFrame {
+                    contact_ids: Vec::new(), position, contacts, at: Duration::from_millis(at),
+                }).unwrap();
+            }
+            out.1.lock().unwrap().clear();
+            instrument.set_console_active(true);
+            instrument.set_console_active(false);
+            let messages = out.1.lock().unwrap();
+            assert_eq!(messages.iter().rev().find(|msg| msg.starts_with(&[0xB0, 74])), Some(&vec![0xB0, 74, 64]), "{mode:?}");
+            assert_eq!(messages.iter().rev().find(|msg| msg.starts_with(&[0xD0])), Some(&vec![0xD0, 64]), "{mode:?}");
+            assert_eq!((instrument.multitouch_distance(), instrument.multitouch_area()), (Some(64), Some(64)), "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn short_distance_is_sent_on_lift_but_short_area_is_guarded() {
+        use crate::input::TouchpadFrame;
+        use crate::view_model::BowModeView;
+        use crate::Instrument;
+
+        for mode in [BowModeView::Bow, BowModeView::Pad, BowModeView::Guitar, BowModeView::PadHold] {
+            let out = Recorder::default();
+            let mut instrument = Instrument::new(Box::new(OutputGuard::new(Box::new(out.clone()))));
+            instrument.configure_output_mapping(mode, OutputMapping {
+                expression: OutputDestination::Disabled, modulation: OutputDestination::Disabled,
+                multitouch_distance: OutputDestination::Cc(74), multitouch_area: OutputDestination::ChannelPressure,
+            }).unwrap();
+            instrument.set_bow_mode(mode);
+            instrument.midi_port.set_expression_rate(10).unwrap();
+            out.1.lock().unwrap().clear();
+            for (contacts, at) in [
+                (vec![(0.0, 0.0), (0.3, 0.4)], 0),
+                (Vec::new(), 10),
+                (vec![(0.0, 0.0), (1.0, 0.0), (0.0, 1.0)], 20),
+                (vec![(0.0, 0.0), (1.0, 0.0)], 30),
+                (Vec::new(), 40),
+            ] {
+                let position = (!contacts.is_empty()).then_some((0.0, 0.0));
+                instrument.process_touchpad(TouchpadFrame {
+                    contact_ids: Vec::new(), position, contacts, at: Duration::from_millis(at),
+                }).unwrap();
+            }
+            let messages = out.1.lock().unwrap();
+            assert_eq!(messages.iter().filter(|msg| msg.starts_with(&[0xB0, 74])).collect::<Vec<_>>(), [&vec![0xB0, 74, 64]], "{mode:?}");
+            assert!(!messages.iter().any(|msg| msg.starts_with(&[0xD0])), "{mode:?}");
+            assert_eq!((instrument.multitouch_distance(), instrument.multitouch_area()), (Some(64), None), "{mode:?}");
+        }
+    }
 }

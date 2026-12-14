@@ -56,7 +56,9 @@ instrument, with touchpad and **PMP ([Poor Man's Pedal](https://github.com/Neeqs
 - Five play modes: **Keyboard**, **Bow**, **Pad**, **Guitar** and **Pad Hold**.
   Pad Hold plays notes without touch and retains controller values and Y-based note velocity on lift.
 - Adjustable multitouch guard filters brief two/three-finger transitions so area
-  gestures do not accidentally change held distance. Set it in **Surface > Multitouch guard**.
+  gestures do not accidentally change held distance. Short two-finger gestures
+  retain their distance on release; brief area gestures are filtered. Set the guard in
+  **Surface > Multitouch guard**.
 - SEL + AltGr toggles multitouch per player; the same controls are available as
   **Surface > Multitouch KB1 / KB2**. When off, additional fingers
   retrigger held notes in Bow, Pad and Guitar; Pad Hold keeps its note behavior.
@@ -69,6 +71,8 @@ instrument, with touchpad and **PMP ([Poor Man's Pedal](https://github.com/Neeqs
 - Key labels: physical key names, effective note names, or chromatic scale degrees.
 - Touchpad distance and area controls retain their last values after release in all touchpad-enabled
   play modes; explicit resets, mode changes and disabling multitouch clear them.
+- Window size, decorations, fullscreen, maximization and transparency are restored on restart.
+  Minimized state is restored when the window manager reports it.
 - Live levels and contextual menu previews.
 - Independent keyboard assignments, octave and transpose; one device cannot
   occupy both KB1 and KB2.
@@ -88,10 +92,11 @@ Repeat the assignment key to unassign; use another keyboard to replace the slot.
 | Key | While playing |
 | --- | --- |
 | Esc | Toggle terminal focus / playing |
-| SEL + Esc | Toggle transparency without changing its levels |
-| SEL + Shift + Esc | Toggle keyboard background capture (off by default) |
+| SEL + Esc | Toggle keyboard background capture (off by default) |
 | SEL + AltGr | Toggle multitouch for this player |
 | SEL + Menu | Toggle window decorations (borderless) |
+| SEL + Shift + Menu | Toggle borderless fullscreen |
+| SEL + Shift + Esc | Toggle transparency without changing its levels |
 | Left / Right | Transpose the originating keyboard |
 | Up / Down | Change its octave |
 | Right Ctrl (SEL) + note | Select the scale root, retaining its type |
@@ -120,7 +125,7 @@ cancels a text prompt. In text prompts, Left/Right move the cursor and Backspace
 deletes before it. While playing, the terminal stays visible in grey and
 retains its submenu, selected row and unapplied edits. Esc focuses it again.
 Keyboard input stops on window focus loss by default, releasing notes and
-modifiers. While focused, **SEL + Shift + Esc** enables/disables background keyboard
+modifiers. While focused, **SEL + Esc** enables/disables background keyboard
 capture without changing terminal focus. This opt-in lasts only for the current
 session; touchpad capture still requires window focus.
 Panic stops notes/drone, clears sustain and resets controllers without changing
@@ -160,7 +165,7 @@ screens, black keys and non-black keys independently from 0% (opaque) to 100%
 including for each half of a custom-colored keypad key.
 Use **Transparency on/off** in the same menu to disable or restore all four
 levels without changing them. **Wood border** independently shows or hides the
-outline around the wood.
+outline around the wood; its opacity follows the background transparency.
 The settings are autosaved and included in complete presets. To see a window or
 visualizer behind a screen or key, also make the background transparent: the
 wood texture sits beneath the controls. Text, borders and menu highlights remain
