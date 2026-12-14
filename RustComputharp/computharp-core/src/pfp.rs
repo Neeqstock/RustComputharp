@@ -130,6 +130,9 @@ pub struct PfpState {
     held_source: Option<ControlSource>,
     inversions: [AxisInversion; 2],
     touchpad_settings: TouchpadSettings,
+    multitouch_enabled: [bool; 2],
+    touchpad_contacts: Vec<u64>,
+    musical_contact: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -196,6 +199,7 @@ impl Default for PfpState {
             surface: SurfaceState::default(), other_surface: SurfaceState::default(),
             source: ControlSource::Touchpad, held_source: None, inversions: [AxisInversion::default(); 2],
             touchpad_settings: TouchpadSettings::default(),
+            multitouch_enabled: [true; 2], touchpad_contacts: Vec::new(), musical_contact: None,
         }
     }
 }
@@ -386,6 +390,8 @@ impl Instrument {
         self.pfp.virtual_touches.clear();
         self.pfp.blocked_touchpad = false;
         self.pfp.blocked_pmp_note = None;
+        self.pfp.touchpad_contacts.clear();
+        self.pfp.musical_contact = None;
         if self.bow_mode.notes_require_touch() {
             self.drone_notes.clear();
         }
@@ -407,6 +413,10 @@ impl Instrument {
     }
 
     fn reset_surface(&mut self) {
+        if self.pfp.source == ControlSource::Touchpad {
+            self.pfp.touchpad_contacts.clear();
+            self.pfp.musical_contact = None;
+        }
         self.reset_numpad_player(self.pfp.source.index());
         if self.bow_mode.notes_require_touch()
             && (self.multiplayer.active_player.is_some() || !self.pfp.other_surface.active)
@@ -544,8 +554,11 @@ impl Instrument {
                 else { self.pfp.other_surface.pressure };
             if !hold_values {
                 self.midi_port.reset_modulation();
-                self.midi_port.reset_multitouch_distance();
-                self.midi_port.reset_multitouch_area();
+                let player = self.multiplayer.active_player.unwrap_or(0);
+                if self.pfp.multitouch_enabled[player] {
+                    self.midi_port.reset_multitouch_distance();
+                    self.midi_port.reset_multitouch_area();
+                }
             }
         }
         self.pfp.surface.touch_note = None;
@@ -963,6 +976,29 @@ impl Instrument {
         self.pfp.touchpad_settings
     }
 
+    pub fn multitouch_enabled(&self) -> [bool; 2] {
+        self.pfp.multitouch_enabled
+    }
+
+    pub fn set_multitouch_enabled(&mut self, player: usize, enabled: bool) -> Result<(), String> {
+        if player >= 2 { return Err("Player must be 0 or 1".into()); }
+        if self.pfp.multitouch_enabled[player] == enabled { return Ok(()); }
+        self.pfp.multitouch_enabled[player] = enabled;
+        if !enabled && (self.multiplayer.enabled || player == 0) {
+            let source = if self.multiplayer.enabled { Self::player_source(player) } else { ControlSource::Touchpad };
+            let previous = self.selected_surface();
+            self.select_surface(source);
+            self.midi_port.reset_multitouch_distance();
+            self.midi_port.reset_multitouch_area();
+            self.pfp.surface.multitouch_distance = None;
+            self.pfp.surface.multitouch_area = None;
+            self.pfp.surface.multitouch_candidate = None;
+            self.pfp.surface.multitouch_values = [None; 2];
+            self.select_surface(previous);
+        }
+        Ok(())
+    }
+
     pub fn configure_touchpad(&mut self, settings: TouchpadSettings) -> Result<(), String> {
         settings.validate()?;
         if self.pfp.touchpad_settings.multitouch_guard_ms != settings.multitouch_guard_ms {
@@ -999,6 +1035,8 @@ impl Instrument {
             && (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y);
         if frame.position.is_some_and(|point| !valid(point))
             || frame.contacts.iter().any(|point| !valid(*point))
+            || (!frame.contact_ids.is_empty() && frame.contact_ids.len() != frame.contacts.len())
+            || frame.contact_ids.iter().enumerate().any(|(i, id)| frame.contact_ids[..i].contains(id))
         {
             self.reset_surface();
             return Err("Touchpad supplied invalid coordinates".into());
@@ -1007,11 +1045,37 @@ impl Instrument {
             if frame.position.is_none() && frame.contacts.is_empty() { self.pfp.blocked_touchpad = false; }
             return Ok(());
         }
-        let Some((x, y)) = frame.position else {
+        let enabled = self.pfp.multitouch_enabled[0];
+        let previous_ids = std::mem::replace(&mut self.pfp.touchpad_contacts, frame.contact_ids.clone());
+        let new_contacts: Vec<_> = frame.contact_ids.iter().zip(&frame.contacts)
+            .filter(|(id, _)| !previous_ids.contains(id)).map(|(_, point)| *point).collect();
+        let was_active = self.pfp.surface.active;
+        if enabled {
+            if let Some(position) = frame.position {
+                if self.pfp.musical_contact.is_none_or(|id| {
+                    frame.contact_ids.iter().position(|other| *other == id)
+                        .is_none_or(|index| frame.contacts[index] != position)
+                }) {
+                    self.pfp.musical_contact = frame.contacts.iter().position(|point| *point == position)
+                        .and_then(|index| frame.contact_ids.get(index).copied());
+                }
+            }
+        }
+        let position = if !enabled && !frame.contact_ids.is_empty() {
+            if self.pfp.musical_contact.is_none_or(|id| !frame.contact_ids.contains(&id)) {
+                self.pfp.musical_contact = frame.contact_ids.first().copied();
+            }
+            self.pfp.musical_contact.and_then(|id| frame.contact_ids.iter().position(|other| *other == id))
+                .map(|index| frame.contacts[index])
+        } else {
+            if frame.contact_ids.is_empty() { self.pfp.musical_contact = None; }
+            frame.position
+        };
+        let Some((x, y)) = position else {
             if self.pfp.surface.active {
                 self.lift_pfp_touch(!frame.contacts.is_empty());
             }
-            self.update_multitouch_controls(&frame.contacts, frame.at);
+            if enabled { self.update_multitouch_controls(&frame.contacts, frame.at); }
             if frame.contacts.is_empty() {
                 self.pfp.surface.started_at = None;
                 if self.bow_mode == BowModeView::PadHold { self.midi_port.end_control_touch_hold(); }
@@ -1029,8 +1093,39 @@ impl Instrument {
             self.pfp.surface.held_position = Some((x, y));
         }
         self.process_surface_position(Some(x), Some(y), frame.at);
-        self.update_multitouch_controls(&frame.contacts, frame.at);
+        if enabled {
+            self.update_multitouch_controls(&frame.contacts, frame.at);
+        } else if self.bow_mode.notes_require_touch() {
+            for (_, y) in new_contacts.into_iter().skip(usize::from(!was_active)) {
+                let y = if self.axis_inversion(ControlSource::Touchpad).invert_y { 1.0 - y } else { y };
+                let border = f64::from(self.pfp.touchpad_settings.border_deadzone_percent) / 100.0;
+                let normalized = ((y - border) / (1.0 - 2.0 * border)).clamp(0.0, 1.0);
+                let velocity = ((1.0 - normalized) * 127.0).round().max(1.0) as u8;
+                self.retrigger_touch_notes(velocity);
+            }
+        }
         Ok(())
+    }
+
+    fn retrigger_touch_notes(&mut self, velocity: u8) {
+        if cfg!(target_os = "linux") && !self.multiplayer.enabled {
+            let previous = self.selected_surface();
+            for player in 0..2 {
+                self.select_surface(Self::player_source(player));
+                for note in self.routed_notes[player].clone() {
+                    if !self.routed_drones[player].contains(&note) {
+                        self.midi_port.retrigger_note(note.pitch_value() as u8, velocity);
+                    }
+                }
+            }
+            self.select_surface(previous);
+        } else {
+            for note in self.notes_on.clone() {
+                if !self.drone_notes.contains(&note) {
+                    self.midi_port.retrigger_note(note.pitch_value() as u8, velocity);
+                }
+            }
+        }
     }
 
     fn update_multitouch_controls(&mut self, contacts: &[(f64, f64)], at: Duration) {
@@ -1514,9 +1609,126 @@ mod tests {
     }
 
     fn pad(instrument: &mut Instrument, position: Option<(f64, f64)>, ms: u64) {
-        instrument.process_touchpad(TouchpadFrame {
+        instrument.process_touchpad(TouchpadFrame { contact_ids: Vec::new(),
             position, contacts: Vec::new(), at: Duration::from_millis(ms),
         }).unwrap();
+    }
+
+    fn identified_pad(instrument: &mut Instrument, contacts: &[(u64, f64)], position: Option<f64>, ms: u64) {
+        instrument.process_touchpad(TouchpadFrame {
+            position: position.map(|y| (0.5, y)),
+            contacts: contacts.iter().map(|(_, y)| (0.5, *y)).collect(),
+            contact_ids: contacts.iter().map(|(id, _)| *id).collect(),
+            at: Duration::from_millis(ms),
+        }).unwrap();
+    }
+
+    #[test]
+    fn disabled_multitouch_retriggers_new_contacts_and_sustains_through_handoff() {
+        for mode in [BowModeView::Bow, BowModeView::Pad, BowModeView::Guitar] {
+            let (mut instrument, out) = setup(mode);
+            assert_eq!(instrument.multitouch_enabled(), [true, true]);
+            assert!(instrument.set_multitouch_enabled(2, false).is_err());
+            instrument.set_multitouch_enabled(1, false).unwrap();
+            assert_eq!(instrument.multitouch_enabled(), [true, false]);
+            instrument.set_multitouch_enabled(0, false).unwrap();
+            key(&mut instrument, 0x5A, KeyPressState::Down);
+            identified_pad(&mut instrument, &[(10, 0.75)], Some(0.75), 0);
+            assert_eq!(out.notes(), [(60, 32)]);
+            identified_pad(&mut instrument, &[(10, 0.5)], Some(0.5), 1);
+            assert!(out.notes().is_empty());
+            identified_pad(&mut instrument, &[(10, 0.5), (11, 0.25)], Some(0.5), 2);
+            assert_eq!(out.notes(), [(60, 0), (60, 95)]);
+            identified_pad(&mut instrument, &[(11, 0.25)], None, 3);
+            assert!(out.notes().is_empty());
+            identified_pad(&mut instrument, &[(12, 1.0)], None, 4);
+            assert_eq!(out.notes(), [(60, 0), (60, 1)]);
+            identified_pad(&mut instrument, &[], None, 5);
+            assert_eq!(out.notes(), [(60, 0)]);
+        }
+    }
+
+    #[test]
+    fn retrigger_velocity_applies_inversion_and_deadzone_and_toggle_is_not_onset() {
+        let (mut instrument, out) = setup(BowModeView::Pad);
+        instrument.set_touchpad_border_deadzone(10).unwrap();
+        instrument.set_axis_inversion(ControlSource::Touchpad, AxisInversion { invert_x: false, invert_y: true });
+        key(&mut instrument, 0x5A, KeyPressState::Down);
+        identified_pad(&mut instrument, &[(1, 0.5)], Some(0.5), 0);
+        assert_eq!(out.notes(), [(60, 64)]);
+        instrument.set_multitouch_enabled(0, false).unwrap();
+        identified_pad(&mut instrument, &[(1, 0.5)], Some(0.5), 1);
+        assert!(out.notes().is_empty());
+        identified_pad(&mut instrument, &[(1, 0.5), (2, 0.9)], Some(0.5), 2);
+        assert_eq!(out.notes(), [(60, 0), (60, 127)]);
+        instrument.set_multitouch_enabled(0, true).unwrap();
+        instrument.set_multitouch_enabled(0, false).unwrap();
+        identified_pad(&mut instrument, &[(1, 0.5), (2, 0.9)], Some(0.5), 3);
+        assert!(out.notes().is_empty());
+    }
+
+    #[test]
+    fn disabled_multitouch_clears_live_and_pending_values_including_pad_hold() {
+        for mode in [BowModeView::Pad, BowModeView::PadHold] {
+            let (mut instrument, out) = setup(mode);
+            instrument.set_multitouch_guard(0).unwrap();
+            identified_pad(&mut instrument, &[(1, 0.1), (2, 0.9)], Some(0.1), 0);
+            assert!(out.multitouch().iter().any(|e| matches!(e, MultitouchOutput::Distance(_))));
+            instrument.set_multitouch_enabled(0, false).unwrap();
+            assert_eq!(out.multitouch(), [MultitouchOutput::ResetDistance, MultitouchOutput::ResetArea]);
+            assert_eq!((instrument.multitouch_distance(), instrument.multitouch_area()), (None, None));
+            identified_pad(&mut instrument, &[(1, 0.1), (2, 0.9), (3, 0.3)], Some(0.1), 1);
+            instrument.tick_pfp(Duration::from_secs(1));
+            assert!(out.multitouch().is_empty());
+            identified_pad(&mut instrument, &[], None, 2);
+            assert!(out.multitouch().is_empty());
+        }
+        let (mut instrument, out) = setup(BowModeView::Pad);
+        identified_pad(&mut instrument, &[(1, 0.1), (2, 0.9)], Some(0.1), 0);
+        out.multitouch();
+        instrument.set_multitouch_enabled(0, false).unwrap();
+        out.multitouch();
+        instrument.tick_pfp(Duration::from_secs(1));
+        assert!(out.multitouch().is_empty());
+    }
+
+    #[test]
+    fn disabled_multitouch_never_retriggers_pad_hold_or_drone() {
+        let (mut instrument, out) = setup(BowModeView::PadHold);
+        instrument.set_multitouch_enabled(0, false).unwrap();
+        key(&mut instrument, 0x5A, KeyPressState::Down);
+        out.notes();
+        identified_pad(&mut instrument, &[(1, 0.5)], Some(0.5), 0);
+        identified_pad(&mut instrument, &[(1, 0.5), (2, 0.2)], Some(0.5), 1);
+        assert!(out.notes().is_empty());
+
+        let (mut instrument, out) = setup(BowModeView::Pad);
+        instrument.set_multitouch_enabled(0, false).unwrap();
+        key(&mut instrument, 0x5A, KeyPressState::Down);
+        identified_pad(&mut instrument, &[(1, 0.5)], Some(0.5), 0);
+        out.notes();
+        key(&mut instrument, 0xA2, KeyPressState::Down);
+        key(&mut instrument, 0xA2, KeyPressState::Up);
+        identified_pad(&mut instrument, &[(1, 0.5), (2, 0.2)], Some(0.5), 1);
+        assert!(out.notes().is_empty());
+    }
+
+    #[test]
+    fn retrigger_preserves_shared_keypad_note_ownership() {
+        let (mut instrument, out) = setup(BowModeView::Pad);
+        instrument.set_multitouch_enabled(0, false).unwrap();
+        key(&mut instrument, 0x5A, KeyPressState::Down);
+        identified_pad(&mut instrument, &[(1, 0.5)], Some(0.5), 0);
+        out.notes();
+        instrument.midi_port.note_on_key(0, 60, 100);
+        identified_pad(&mut instrument, &[(1, 0.5), (2, 0.2)], Some(0.5), 1);
+        assert!(out.notes().is_empty());
+        instrument.midi_port.note_off_key(0, 60);
+        assert!(out.notes().is_empty());
+        identified_pad(&mut instrument, &[(1, 0.5), (2, 0.2), (3, 0.5)], Some(0.5), 2);
+        assert_eq!(out.notes(), [(60, 0), (60, 64)]);
+        identified_pad(&mut instrument, &[], None, 3);
+        assert_eq!(out.notes(), [(60, 0)]);
     }
 
     #[test]
@@ -1634,7 +1846,7 @@ mod tests {
             (1, vec![(0.0, 0.0), (1.0, 0.0)]),
             (2, vec![(0.0, 0.0)]),
         ] {
-            instrument.process_touchpad(TouchpadFrame {
+            instrument.process_touchpad(TouchpadFrame { contact_ids: Vec::new(),
                 position: Some((0.5, 0.5)), contacts, at: Duration::from_millis(ms),
             }).unwrap();
         }
@@ -1658,7 +1870,7 @@ mod tests {
         for mode in [BowModeView::Pad, BowModeView::PadHold] {
             let (mut instrument, out) = setup(mode);
             key(&mut instrument, 0x5A, KeyPressState::Down);
-            let frame = |contacts, ms| TouchpadFrame {
+            let frame = |contacts, ms| TouchpadFrame { contact_ids: Vec::new(),
                 position: Some((0.0, 0.0)), contacts, at: Duration::from_millis(ms),
             };
             instrument.process_touchpad(frame(vec![(0.0, 0.0), (1.0, 0.0)], 0)).unwrap();
@@ -1703,7 +1915,7 @@ mod tests {
     fn multitouch_guard_is_adjustable_and_cancels_pending_values_on_lift_and_reset() {
         let (mut instrument, out) = setup(BowModeView::PadHold);
         instrument.set_multitouch_guard(250).unwrap();
-        let frame = |ms| TouchpadFrame {
+        let frame = |ms| TouchpadFrame { contact_ids: Vec::new(),
             position: Some((0.0, 0.0)), contacts: vec![(0.0, 0.0), (1.0, 0.0)],
             at: Duration::from_millis(ms),
         };
@@ -1898,7 +2110,7 @@ mod tests {
         assert!(out.notes().is_empty(), "PMP timeout/disconnect must not stop the touchpad");
         touch(&mut instrument, 80, 90);
         out.take();
-        assert!(instrument.process_touchpad(TouchpadFrame {
+        assert!(instrument.process_touchpad(TouchpadFrame { contact_ids: Vec::new(),
             position: Some((f64::NAN, 0.0)), contacts: vec![], at: Duration::from_millis(100),
         }).is_err());
         assert!(out.notes().is_empty(), "A touchpad failure must not stop PMP");
@@ -1953,14 +2165,14 @@ mod tests {
     fn extra_touchpad_contacts_are_visual_only_and_do_not_create_musical_notes() {
         let (mut instrument, out) = setup(BowModeView::Pad);
         key(&mut instrument, 0x5A, KeyPressState::Down);
-        instrument.process_touchpad(TouchpadFrame {
+        instrument.process_touchpad(TouchpadFrame { contact_ids: Vec::new(),
             position: Some((0.2, 0.3)),
             contacts: vec![(0.2, 0.3), (0.8, 0.7), (0.4, 0.9)],
             at: Duration::ZERO,
         }).unwrap();
         assert_eq!(out.notes(), [(60, 89)]);
         assert_eq!(instrument.notes_on.len(), 1);
-        instrument.process_touchpad(TouchpadFrame {
+        instrument.process_touchpad(TouchpadFrame { contact_ids: Vec::new(),
             position: None, contacts: Vec::new(), at: Duration::from_millis(10),
         }).unwrap();
         assert_eq!(out.notes(), [(60, 0)]);
@@ -1973,7 +2185,7 @@ mod tests {
             let (mut instrument, out) = setup(mode);
             instrument.set_multitouch_guard(0).unwrap();
             key(&mut instrument, 0x5A, KeyPressState::Down);
-            let frame = |contacts: Vec<(f64, f64)>, at| TouchpadFrame {
+            let frame = |contacts: Vec<(f64, f64)>, at| TouchpadFrame { contact_ids: Vec::new(),
                 position: Some((0.0, 0.0)), contacts, at: Duration::from_millis(at),
             };
             instrument.process_touchpad(frame(vec![(0.0, 0.0), (0.3, 0.4)], 0)).unwrap();
@@ -1991,12 +2203,12 @@ mod tests {
             assert_eq!(out.multitouch(), [Area(0)], "Zero area is a real control value, not a neutral reset");
             assert!(out.notes().is_empty(), "Extra contacts do not add/retrigger notes");
 
-            instrument.process_touchpad(TouchpadFrame {
+            instrument.process_touchpad(TouchpadFrame { contact_ids: Vec::new(),
                 position: None, contacts: vec![(0.0, 0.0), (0.3, 0.4)], at: Duration::from_millis(50),
             }).unwrap();
             assert_eq!(out.multitouch(), [ResetDistance, ResetArea, Distance(64)]);
             assert_eq!(out.notes(), [(60, 0)], "Losing the musical contact does not transfer note ownership");
-            instrument.process_touchpad(TouchpadFrame {
+            instrument.process_touchpad(TouchpadFrame { contact_ids: Vec::new(),
                 position: None, contacts: Vec::new(), at: Duration::from_millis(60),
             }).unwrap();
             assert_eq!(out.multitouch(), [ResetDistance]);
@@ -2720,7 +2932,7 @@ mod tests {
         key(&mut instrument, 0x5A, KeyPressState::Down);
         pad(&mut instrument, Some((0.1, 0.8)), 0);
         out.take();
-        assert!(instrument.process_touchpad(TouchpadFrame {
+        assert!(instrument.process_touchpad(TouchpadFrame { contact_ids: Vec::new(),
             position: Some((f64::NAN, 0.5)), contacts: Vec::new(), at: Duration::from_millis(10),
         }).is_err());
         assert!(instrument.notes_on.is_empty());

@@ -93,6 +93,10 @@ pub trait MidiPort: Send + 'static {
     }
     fn note_on(&mut self, note: u8, velocity: u8);
     fn note_off(&mut self, note: u8);
+    fn retrigger_note(&mut self, note: u8, velocity: u8) {
+        self.note_off(note);
+        self.note_on(note, velocity);
+    }
     fn note_on_key(&mut self, _owner: u8, note: u8, velocity: u8) { self.note_on(note, velocity); }
     fn note_off_key(&mut self, _owner: u8, note: u8) { self.note_off(note); }
     fn set_pressure(&mut self, pressure: u8);

@@ -754,10 +754,10 @@ mod tests {
         instrument.set_primary_device("keyboard".into());
         instrument.set_bow_mode(BowModeView::Bow);
         instrument.process_key_event("keyboard", 0x5A, KeyPressState::Down);
-        instrument.process_touchpad(TouchpadFrame {
+        instrument.process_touchpad(TouchpadFrame { contact_ids: Vec::new(),
             position: Some((0.2, 0.5)), contacts: Vec::new(), at: Duration::ZERO,
         }).unwrap();
-        instrument.process_touchpad(TouchpadFrame {
+        instrument.process_touchpad(TouchpadFrame { contact_ids: Vec::new(),
             position: Some((0.22, 0.5)), contacts: Vec::new(), at: Duration::from_millis(20),
         }).unwrap();
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -769,7 +769,7 @@ mod tests {
             assert!(Instant::now() < deadline, "Expected CC11 B0 0B 7F; got {messages:?}");
             std::thread::sleep(Duration::from_millis(1));
         }
-        instrument.process_touchpad(TouchpadFrame {
+        instrument.process_touchpad(TouchpadFrame { contact_ids: Vec::new(),
             position: None, contacts: Vec::new(), at: Duration::from_millis(21),
         }).unwrap();
         loop {
@@ -808,7 +808,7 @@ mod tests {
         instrument.set_bow_mode(BowModeView::Pad);
         instrument.set_primary_device("keyboard".into());
         instrument.process_key_event("keyboard", 0x5A, KeyPressState::Down);
-        instrument.process_touchpad(TouchpadFrame {
+        instrument.process_touchpad(TouchpadFrame { contact_ids: Vec::new(),
             position: Some((1.0, 0.25)), contacts: Vec::new(), at: Duration::ZERO,
         }).unwrap();
         let mut messages = Vec::new();
@@ -819,7 +819,7 @@ mod tests {
             assert!(Instant::now() < deadline, "Mapped output was not delivered: {messages:?}");
             std::thread::sleep(Duration::from_millis(1));
         }
-        instrument.process_touchpad(TouchpadFrame {
+        instrument.process_touchpad(TouchpadFrame { contact_ids: Vec::new(),
             position: Some((0.0, 0.25)), contacts: Vec::new(), at: Duration::from_millis(20),
         }).unwrap();
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -830,7 +830,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         let before_release = messages.len();
-        instrument.process_touchpad(TouchpadFrame { position: None, contacts: Vec::new(), at: Duration::from_millis(21) }).unwrap();
+        instrument.process_touchpad(TouchpadFrame { contact_ids: Vec::new(), position: None, contacts: Vec::new(), at: Duration::from_millis(21) }).unwrap();
         let deadline = Instant::now() + Duration::from_secs(3);
         while !messages[before_release..].contains(&vec![0xD0, 0])
             || !messages[before_release..].contains(&vec![0xE0, 0, 64])

@@ -371,6 +371,9 @@ impl ComputharpApp {
                 instrument.set_player_mode(index, mode)?;
             }
             instrument.set_multiplayer_enabled(settings.multiplayer_enabled)?;
+            for (player, enabled) in settings.multitouch_enabled.into_iter().enumerate() {
+                instrument.set_multitouch_enabled(player, enabled)?;
+            }
             for (player, route) in settings.numpad_routes.clone().into_iter().enumerate() {
                 instrument.set_numpad_route(player, route.into())?;
             }
@@ -410,6 +413,7 @@ impl ComputharpApp {
             primary_keyboard_device: instrument.primary_keyboard.raw_device_name.clone(),
             secondary_keyboard_device: instrument.secondary_keyboard.raw_device_name.clone(),
             touchpad: instrument.touchpad_settings(),
+            multitouch_enabled: instrument.multitouch_enabled(),
             expression_hz: self.touchpad_controls.expression_hz,
             pfp_mappings: self.pfp_mappings,
             output_mappings: instrument.output_mappings(),
@@ -1272,6 +1276,17 @@ fn view(state: &ComputharpApp) -> Element<'_, Message> {
     }
 }
 
+fn prompt_named_key(key: iced::keyboard::key::Named) -> Option<EditKey> {
+    use iced::keyboard::key::Named;
+    match key {
+        Named::Backspace => Some(EditKey::Backspace),
+        Named::ArrowLeft => Some(EditKey::Left),
+        Named::ArrowRight => Some(EditKey::Right),
+        Named::Enter => Some(EditKey::Enter),
+        _ => None,
+    }
+}
+
 fn subscription(state: &ComputharpApp) -> Subscription<Message> {
     let poll = if state.input.is_some() {
         iced::time::every(Duration::from_millis(10)).map(|_| Message::PollInput)
@@ -1284,11 +1299,10 @@ fn subscription(state: &ComputharpApp) -> Subscription<Message> {
         iced::Event::Window(iced::window::Event::Focused) => Some(Message::Focused(true)),
         iced::Event::Window(iced::window::Event::Unfocused) => Some(Message::Focused(false)),
         iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
-            key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Backspace), ..
-        }) => Some(Message::ConsoleText(EditKey::Backspace)),
-        iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
-            key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Enter), ..
-        }) => Some(Message::ConsoleText(EditKey::Enter)),
+            key: iced::keyboard::Key::Named(key), text, location, modifiers, ..
+        }) => prompt_named_key(key).map(Message::ConsoleText).or_else(||
+            text.and_then(|text| console_text_character(&text, location, modifiers.control()))
+                .map(|c| Message::ConsoleText(EditKey::Char(c)))),
         iced::Event::Keyboard(iced::keyboard::Event::KeyReleased {
             key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Enter), ..
         }) => Some(Message::ConsoleEnterReleased),
@@ -1325,6 +1339,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn prompt_named_keys_map_to_single_editor_events() {
+        use iced::keyboard::key::Named;
+        assert_eq!(prompt_named_key(Named::ArrowLeft), Some(EditKey::Left));
+        assert_eq!(prompt_named_key(Named::ArrowRight), Some(EditKey::Right));
+        assert_eq!(prompt_named_key(Named::Backspace), Some(EditKey::Backspace));
+        assert_eq!(prompt_named_key(Named::Enter), Some(EditKey::Enter));
+        assert_eq!(prompt_named_key(Named::ArrowUp), None);
+    }
+
     #[test]
     fn panic_key_does_not_insert_an_asterisk_into_a_text_prompt() {
         use iced::keyboard::Location;
@@ -1433,6 +1457,7 @@ mod tests {
             solo_mode: Mode::Bow,
             x_output: false,
             multiplayer_enabled: true,
+            multitouch_enabled: [false, true],
             player_modes: [Mode::Pad, Mode::Guitar],
             player_channels: [4, 9],
             numpad_appearance: {
@@ -1482,6 +1507,7 @@ mod tests {
         let actual = app.current_settings().unwrap();
         assert!(actual.multiplayer_enabled);
         assert_eq!(actual.player_modes, wanted.player_modes);
+        assert_eq!(actual.multitouch_enabled, wanted.multitouch_enabled);
         assert_eq!(actual.player_channels, wanted.player_channels);
         assert_eq!(actual.numpad_routes, wanted.numpad_routes);
         assert_eq!(actual.numpad_appearance, wanted.numpad_appearance);
@@ -1875,7 +1901,7 @@ mod tests {
         instrument.set_bow_mode(mode);
         instrument.process_key_event("keyboard", 0x5A, KeyPressState::Down);
         instrument.process_touchpad(computharp_core::input::TouchpadFrame {
-            position: Some((0.2, 0.5)), contacts: Vec::new(), at: Duration::ZERO,
+            position: Some((0.2, 0.5)), contacts: Vec::new(), contact_ids: Vec::new(), at: Duration::ZERO,
         }).unwrap();
         instrument
     }
@@ -1891,10 +1917,10 @@ mod tests {
         assert_eq!(*messages.lock().unwrap(), vec![(60, 64)]);
         let instrument = app.instrument.as_mut().unwrap();
         instrument.process_touchpad(computharp_core::input::TouchpadFrame {
-            position: Some((0.201, 0.5)), contacts: Vec::new(), at: Duration::from_millis(20),
+            position: Some((0.201, 0.5)), contacts: Vec::new(), contact_ids: Vec::new(), at: Duration::from_millis(20),
         }).unwrap();
         instrument.process_touchpad(computharp_core::input::TouchpadFrame {
-            position: Some((0.211, 0.5)), contacts: Vec::new(), at: Duration::from_millis(40),
+            position: Some((0.211, 0.5)), contacts: Vec::new(), contact_ids: Vec::new(), at: Duration::from_millis(40),
         }).unwrap();
         instrument.tick_pfp(Duration::from_millis(40));
         assert!((8..=10).contains(&instrument.pressure));
@@ -2493,8 +2519,16 @@ mod tests {
         }
         let _ = update(&mut app, Message::ConsoleText(EditKey::Backspace));
         assert_eq!(app.instrument.as_ref().unwrap().view_model().console.edit.unwrap().1, "Recor");
+        press(&mut app, 0x25);
+        let _ = update(&mut app, Message::ConsoleText(EditKey::Left));
+        assert_eq!(app.instrument.as_ref().unwrap().view_model().console.edit_cursor, Some(4));
+        let _ = update(&mut app, Message::ConsoleText(EditKey::Char('X')));
+        press(&mut app, 0x27);
+        let _ = update(&mut app, Message::ConsoleText(EditKey::Right));
+        assert_eq!(app.instrument.as_ref().unwrap().view_model().console.edit.unwrap().1, "RecoXr");
+        let _ = update(&mut app, Message::ConsoleText(EditKey::Backspace));
         let _ = update(&mut app, Message::ConsoleText(EditKey::Enter));
-        assert_eq!(app.instrument.as_ref().unwrap().numpad_appearance()[0][1].name, "Recor");
+        assert_eq!(app.instrument.as_ref().unwrap().numpad_appearance()[0][1].name, "RecoX");
 
         press(&mut app, 0x65);
         assert!(app.instrument.as_ref().unwrap().console_editing());

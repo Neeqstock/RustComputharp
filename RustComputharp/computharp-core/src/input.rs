@@ -10,6 +10,8 @@ pub struct TouchpadFrame {
     pub position: Option<(f64, f64)>,
     /// Every live non-palm contact, independent of the single musical contact.
     pub contacts: Vec<(f64, f64)>,
+    /// Stable tracking IDs aligned with `contacts`; empty for unidentified legacy input.
+    pub contact_ids: Vec<u64>,
     pub at: std::time::Duration,
 }
 

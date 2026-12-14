@@ -79,9 +79,12 @@ struct Surface {
     border_deadzone_percent: u16,
     #[serde(default = "default_multitouch_guard_ms")]
     multitouch_guard_ms: u16,
+    #[serde(default = "default_multitouch_enabled")]
+    multitouch_enabled: [bool; 2],
 }
 
 fn default_multitouch_guard_ms() -> u16 { TouchpadSettings::default().multitouch_guard_ms }
+fn default_multitouch_enabled() -> [bool; 2] { [true; 2] }
 
 #[derive(Serialize, Deserialize)]
 struct Input {
@@ -177,6 +180,7 @@ fn encode(name: &str, settings: &Settings, complete: bool) -> Result<String, Str
             smoothing_ms: settings.touchpad.smoothing_ms,
             border_deadzone_percent: settings.touchpad.border_deadzone_percent,
             multitouch_guard_ms: settings.touchpad.multitouch_guard_ms,
+            multitouch_enabled: settings.multitouch_enabled,
         },
         guard_hz: settings.expression_hz,
         guitar_voicing: match settings.guitar_voicing {
@@ -282,6 +286,7 @@ fn read_mapping(path: &Path) -> Result<(String, Settings, bool), String> {
         };
     }
     let mut settings = Settings {
+        multitouch_enabled: contents.surface.multitouch_enabled,
         touchpad: TouchpadSettings {
             sensitivity: contents.surface.sensitivity,
             smoothing_ms: contents.surface.smoothing_ms,
@@ -458,6 +463,26 @@ mod tests {
         assert_eq!(file.numpad_appearance[0][16], Default::default());
     }
 
+    #[test]
+    fn legacy_seventeen_key_preset_deck_preserves_appearances() {
+        let mut value: serde_json::Value = serde_json::from_str(&encode("legacy", &sample(), true).unwrap()).unwrap();
+        value["numpad_deck"]["fixed_appearance"][1][16]["name"] = "End".into();
+        for row in value["numpad_appearance"].as_array_mut().unwrap() {
+            row.as_array_mut().unwrap().truncate(17);
+        }
+        for row in value["numpad_deck"]["fixed_appearance"].as_array_mut().unwrap() {
+            row.as_array_mut().unwrap().truncate(17);
+        }
+        for card in value["numpad_deck"]["cards"].as_array_mut().unwrap() {
+            card["appearance"].as_array_mut().unwrap().truncate(17);
+        }
+        let file: MappingFile = serde_json::from_value(value).unwrap();
+        let deck: computharp_core::numpad::NumpadDeck = file.numpad_deck.unwrap().try_into().unwrap();
+        assert_eq!(deck.fixed_appearance[1][16].name, "End");
+        assert_eq!(deck.fixed_appearance[1][17], Default::default());
+        assert_eq!(deck.fixed_appearance[1][18], Default::default());
+    }
+
     fn sample() -> Settings {
         let mut numpads = [NumpadConfig::default(); 2];
         numpads[0].keys[3] = NumpadBinding::Cc { controller: 30, on: 100, off: 10, toggle: true };
@@ -479,6 +504,7 @@ mod tests {
                 settings::NumpadRouteSetting { channel: Some(3), destination: Some("Synth two".into()) },
             ],
             multiplayer_enabled: true,
+            multitouch_enabled: [false, true],
             player_modes: [BowModeView::Pad, BowModeView::Guitar],
             player_channels: [4, 9],
             solo_mode: BowModeView::Bow,
@@ -540,6 +566,7 @@ mod tests {
         assert_eq!(list(&dir).unwrap(), ["alpha", "Live set"]);
         let loaded = load(&dir, "Live set").unwrap();
         assert_eq!(loaded.touchpad, settings.touchpad);
+        assert_eq!(loaded.multitouch_enabled, [false, true]);
         assert_eq!((loaded.expression_hz, loaded.guitar_voicing), (45, GuitarVoicing::FullPolyphony));
         assert_eq!(loaded.pfp_mappings, settings.pfp_mappings);
         assert_eq!(loaded.output_mappings, settings.output_mappings);
@@ -639,6 +666,13 @@ mod tests {
         deck.cards[0].appearance[2].color = Some([30, 20, 10]);
         deck.fixed[1].keys[CARD_KEYS] = NumpadBinding::Bank { selection: MidiSelection::Previous };
         deck.cards[1].config.keys[3] = NumpadBinding::Program { selection: MidiSelection::Set(81) };
+        for player in 0..2 {
+            for key in [17, 18] {
+                deck.fixed[player].keys[key] = NumpadBinding::Note { note: 70 + key as u8, velocity: 100, toggle: false };
+                deck.fixed_appearance[player][key].name = format!("Key {player} {key}");
+                deck.fixed_appearance[player][key].color = Some([player as u8, key as u8, 42]);
+            }
+        }
         settings.numpad_deck = Some(deck.clone());
         save(&dir, "Keys", &settings).unwrap();
         assert_eq!(load(&dir, "Keys").unwrap().deck(), deck);
@@ -654,6 +688,7 @@ mod tests {
         let mut contents: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         contents["version"] = 1.into();
         contents["surface"].as_object_mut().unwrap().remove("multitouch_guard_ms");
+        contents["surface"].as_object_mut().unwrap().remove("multitouch_enabled");
         contents.as_object_mut().unwrap().remove("configuration");
         for key in ["touchpad_invert_x", "touchpad_invert_y", "pmp_invert_x", "pmp_invert_y"] {
             contents.as_object_mut().unwrap().remove(key);
@@ -667,6 +702,7 @@ mod tests {
         std::fs::write(&path, serde_json::to_string(&contents).unwrap()).unwrap();
         let loaded = load(&dir, "legacy").unwrap();
         assert_eq!(loaded.touchpad.multitouch_guard_ms, 150);
+        assert_eq!(loaded.multitouch_enabled, [true; 2]);
         assert!(!load_for_apply(&dir, "legacy").unwrap().1);
         duplicate(&dir, "legacy", "copy").unwrap();
         assert!(!load_for_apply(&dir, "copy").unwrap().1);

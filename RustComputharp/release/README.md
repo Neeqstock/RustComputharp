@@ -114,7 +114,8 @@ the tenth entry is shown as **0**, at the end of the list. **Up/Down** navigate,
 confirms, and **Backspace** goes back. **Esc** returns to play without hiding
 the terminal: its contents turn grey, and the submenu, selected row and unapplied
 edits are retained. Press **Esc** again to focus the same menu. Inside a text
-prompt, **Esc** still cancels the prompt. **9 General reset**
+prompt, **Esc** still cancels the prompt; Left/Right move the text cursor and
+Backspace deletes before it. **9 General reset**
 restores active settings after a confirmation; it keeps saved presets.
 Hold arrows or numpad **+/-** for rapid scrolling after a short delay. Left/Right
 repeat only on editable values, not menu actions. Notes, modifiers, numbered
@@ -176,7 +177,9 @@ In **Keyboard > Keypad cards** (the last Keyboard row, reachable with arrows),
 select a card and activate, create, duplicate, rename, delete, reorder or transfer
 it. Each keyboard must retain at least one card. Active names are pinned in the
 MUSIC status panel between layout and H / V, separately for KB1/KB2; use
-**Rename card** to edit them. Page Up/Down cycles the originating keyboard's cards.
+**Rename card** to edit them. Page Up/Down cycles the originating keyboard's cards,
+including while navigating menus, except during text input; the editor follows
+the selected keyboard and card.
 The bottom-right context lists its card names and highlights the active card.
 Inside **Keypad cards**, it shows the complete ordered list with KB assignments,
 following the selected card while picking, reordering, renaming or transferring.
@@ -184,7 +187,9 @@ Switching releases the old card's controls without stopping the fixed keys.
 
 In **Keyboard > Numpad MIDI**, select KB1 or KB2, then
 select a pad. **Editor** switches between the active card (0-9 and .) and the
-fixed keys (/, *, -, +, Home, End). Set its action to Disabled, Note or CC, adjust the note/CC
+fixed keys (/, *, -, +, Home, End, Num Lock and keypad Enter). Keypad Enter
+confirms menus without sending MIDI while the menu is open. Num Lock may also
+change the system's Num Lock state. Set its action to Disabled, Note or CC, adjust the note/CC
 number and velocity or on/off values, and choose Momentary or Toggle. For CC
 pads, open **CC behavior** (row 7) to set the behavior and independently turn
 **Send on press** and **Send on release** on or off. For a loopstation that
@@ -207,9 +212,10 @@ successive presses change the state, while physical releases send nothing.
 Safety resets send a CC off value only when both events are enabled; disabling
 the release/deactivate message also suppresses it on resets and route changes.
 Note pads always send the note-off needed to prevent stuck notes.
-Note-on velocity is 1-127; CC values and note numbers are 0-127. The menu
-rejects conflicting CC mappings on the same channel and warns about channel
-mode CC120-127. When changing a CC number, arrows skip conflicting assignments.
+Note-on velocity is 1-127; CC values and note numbers are 0-127. Multiple pads
+may share a CC; each sends independently and the last message sent sets the
+value. Conflicts with controller output mappings are rejected. The menu warns
+about channel mode CC120-127.
 Unmapped pads do nothing. SEL + numpad +/- changes scale type and SEL + * is
 global PANIC; without SEL those keys use their fixed mappings. The terminal retains its
 normal navigation regardless of these assignments.
@@ -400,6 +406,14 @@ Disabled, Pitch bend, Channel pressure and CC0-CC127. Bindings are independent
 for Bow/Pad/Guitar/Pad Hold, saved in settings and mapping presets, and initially Disabled.
 Enabled sources must use distinct destinations.
 
+- **SEL + AltGr** toggles multitouch for the player, with a temporary ON/OFF
+  preview. The selection is saved per player and defaults to ON. In single-player
+  the shared controller uses KB1's setting; PMP is single-contact.
+- With multitouch OFF, new fingers retrigger the held keyboard notes in Bow,
+  Pad and Guitar using the new finger's Y for velocity, and notes continue
+  until the last finger lifts. Notes shared with a drone or pad on the same
+  output and channel are protected from retrigger. Pad Hold keeps its existing
+  note behavior. Distance and area are disabled while multitouch is OFF.
 - **Surface > 7 Multitouch guard** requires a stable two-finger or three-plus-finger
   gesture before updating distance or area. The default is **150 ms**, adjustable
   from **0 to 500 ms**; 0 disables it. Left/Right changes it by 10 ms, numpad +/-
@@ -421,7 +435,7 @@ Enabled sources must use distinct destinations.
   value zero still means full bend down.
 - Values use raw normalized contact coordinates, independently of Bow
   sensitivity, smoothing and deadzone. All mapped outputs share the Guard budget.
-- Extra fingers do not add notes or take over the primary musical contact.
+- With multitouch ON, extra fingers do not add notes or take over the primary musical contact.
   Geometry controls can continue from remaining contacts after that contact
   lifts, while its notes are silenced unless PMP is still touched.
   PMP is single-contact and has no such bindings.

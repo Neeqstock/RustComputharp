@@ -769,7 +769,7 @@ fn render_numpad(
         },
         render_key(KeySpec::fun("-", 0x6D, 4), primary, secondary, scale, display, key_h, key_h),
         render_key(KeySpec::fun("+", 0x6B, 4), primary, secondary, scale, display, key_h * 2.0, key_h),
-        render_key(KeySpec::fun("", NUMPAD_ENTER, 4), primary, secondary, scale, display, key_h * 2.0, key_h),
+        render_key(KeySpec::fun("Enter", NUMPAD_ENTER, 4), primary, secondary, scale, display, key_h * 2.0, key_h),
     ];
     row![
         container(render_rows(&numpad_layout(display.profile), primary, secondary, scale, display, key_h))
@@ -1109,7 +1109,7 @@ fn context_panel(console: &computharp_core::console::ConsoleView) -> Element<'st
     let color = if console.active { terminal::ACCENT } else { terminal::DIM };
     let mut editor = column![
         text(prompt.clone()).font(terminal::MONO).size(terminal::TEXT_PX).color(color),
-        text(format!("{value}_")).font(terminal::MONO).size(terminal::TEXT_PX)
+        text(prompt_with_cursor(value, console.edit_cursor.unwrap_or(value.len()))).font(terminal::MONO).size(terminal::TEXT_PX)
             .color(if console.active { terminal::TEXT } else { terminal::DIM }),
         text("Enter confirm / Esc cancel").font(terminal::MONO).size(terminal::TEXT_PX).color(terminal::DIM),
     ].spacing(4);
@@ -1118,6 +1118,10 @@ fn context_panel(console: &computharp_core::console::ConsoleView) -> Element<'st
             .color(if console.active { terminal::WARN } else { terminal::DIM }));
     }
     terminal::screen_sized(scrollable(editor).into(), Length::Fill, Length::Fill)
+}
+
+fn prompt_with_cursor(value: &str, cursor: usize) -> String {
+    format!("{}_{}", &value[..cursor], &value[cursor..])
 }
 
 #[derive(Debug, Clone)]
@@ -1152,6 +1156,12 @@ pub enum Message {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn prompt_cursor_is_rendered_at_unicode_boundary() {
+        assert_eq!(super::prompt_with_cursor("aé🦀b", 3), "aé_🦀b");
+        assert_eq!(super::prompt_with_cursor("é", 0), "_é");
+        assert_eq!(super::prompt_with_cursor("é", "é".len()), "é_");
+    }
     use computharp_core::music::ScaleCodes;
     use super::*;
     use computharp_core::console::midi_message_text;
@@ -1466,6 +1476,21 @@ mod tests {
             Some([WHITE, Color::from_rgb8(0, 0, 255)]));
         assert_eq!(numpad_half_colors(0, &vm.primary_keyboard, &vm.secondary_keyboard, [false, true]),
             Some([Color::from_rgb8(255, 0, 0), SECONDARY]));
+    }
+
+    #[test]
+    fn new_fixed_key_legends_and_colors_are_per_player() {
+        let mut vm = ViewModel::empty();
+        for (code, index) in [(0x90, 17), (NUMPAD_ENTER, 18)] {
+            assert_eq!(numpad_legend(code, &vm.primary_keyboard, &vm.secondary_keyboard), None);
+            vm.primary_keyboard.numpad_appearance[index].name = "One".into();
+            vm.secondary_keyboard.numpad_appearance[index].name = "Two".into();
+            vm.primary_keyboard.numpad_appearance[index].color = Some([255, 0, 0]);
+            vm.secondary_keyboard.numpad_appearance[index].color = Some([0, 0, 255]);
+            assert_eq!(numpad_legend(code, &vm.primary_keyboard, &vm.secondary_keyboard).as_deref(), Some("One\nTwo"));
+            assert_eq!(numpad_half_colors(index, &vm.primary_keyboard, &vm.secondary_keyboard, [false, true]),
+                Some([Color::from_rgb8(255, 0, 0), SECONDARY]));
+        }
     }
 
     #[test]

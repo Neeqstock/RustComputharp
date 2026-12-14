@@ -355,6 +355,26 @@ impl Instrument {
             if state == KeyPressState::Up { self.shortcut_keys.retain(|key| *key != shortcut); }
             return true;
         }
+        if key_code == 0xA5 && state == KeyPressState::Down && selector
+            && id != KeyboardId::NaK && !self.console_editing()
+            && self.find_key(id, key_code).is_some_and(|(_, _, previous)| previous == KeyPressState::Up)
+        {
+            let player = usize::from(id == KeyboardId::Secondary);
+            self.shortcut_keys.push(shortcut);
+            self.set_key_state(id, key_code, state);
+            let enabled = !self.multitouch_enabled()[player];
+            match self.set_multitouch_enabled(player, enabled) {
+                Ok(()) => {
+                    self.preview_multitouch(player, enabled);
+                    self.console.events.push(console::ConsoleEvent::SettingsChanged);
+                }
+                Err(error) => {
+                    eprintln!("{error}");
+                    self.set_console_message(Some(error));
+                }
+            }
+            return true;
+        }
         if state == KeyPressState::Down && selector && matches!(key_code, 0x6A | 0x6B | 0x6D | 0x21 | 0x22)
             && (key_code == 0x6A || !self.console.active)
             && self.find_key(id, key_code).is_some_and(|(_, _, previous)| previous == KeyPressState::Up)
@@ -376,7 +396,7 @@ impl Instrument {
             }
             return true;
         }
-        if !self.console.active && matches!(key_code, 0x21 | 0x22) {
+        if !self.console_editing() && matches!(key_code, 0x21 | 0x22) {
             let previous = self.find_key(id, key_code).map(|(_, _, previous)| previous);
             self.set_key_state(id, key_code, state);
             if state == KeyPressState::Down && previous == Some(KeyPressState::Up) && id != KeyboardId::NaK {
@@ -384,6 +404,7 @@ impl Instrument {
                     eprintln!("{error}");
                     self.set_console_message(Some(error));
                 } else {
+                    self.follow_numpad_card(usize::from(id == KeyboardId::Secondary));
                     self.console.events.push(console::ConsoleEvent::SettingsChanged);
                 }
             }

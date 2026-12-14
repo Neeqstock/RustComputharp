@@ -57,10 +57,12 @@ instrument, with touchpad and **PMP ([Poor Man's Pedal](https://github.com/Neeqs
   Pad Hold plays notes without touch and retains controller values and Y-based note velocity on lift.
 - Adjustable multitouch guard filters brief two/three-finger transitions so area
   gestures do not accidentally change held distance. Set it in **Surface > Multitouch guard**.
+- SEL + AltGr toggles multitouch per player. When off, additional fingers
+  retrigger held notes in Bow, Pad and Guitar; Pad Hold keeps its note behavior.
 - Multiplayer with independent modes, MIDI outputs and channels; shared scale
   and H/V rules.
 - Per-play-mode controller mappings and saved configuration presets.
-- Editable keypad cards (0–9 and .) and six fixed pads per keyboard, with momentary or toggle notes and CCs.
+- Editable keypad cards (0–9 and .) and eight fixed pads per keyboard, with momentary or toggle notes and CCs.
 - 24 scales/modes, interval presets, keyboard profiles and customizable display.
 - Key labels: physical key names, effective note names, or chromatic scale degrees.
 - Touchpad distance and area controls, live levels and contextual menu previews.
@@ -83,10 +85,11 @@ Repeat the assignment key to unassign; use another keyboard to replace the slot.
 | --- | --- |
 | Esc | Toggle terminal focus / playing |
 | SEL + Esc | Toggle keyboard background capture (off by default) |
+| SEL + AltGr | Toggle multitouch for this player |
 | Left / Right | Transpose the originating keyboard |
 | Up / Down | Change its octave |
 | Right Ctrl (SEL) + note | Select the scale root, retaining its type |
-| Numpad 0–9, ., /, *, -, +, Home, End | Send configured MIDI notes or CCs |
+| Numpad 0–9, ., /, *, -, +, Home, End, Num Lock, Enter | Send configured MIDI notes or CCs |
 | SEL + numpad + / - | Next / previous scale type, with contextual scale list |
 | SEL + numpad * | MIDI panic/reset, including inside the terminal |
 | SEL + PMODE | Cycle Keyboard, Bow, Pad, Guitar and Pad Hold |
@@ -106,7 +109,8 @@ values, with larger steps where supported.
 Hold arrows or numpad +/- for rapid scrolling; notes, modifiers and Enter do not
 repeat menu actions. Left/Right repeat only when editing a value. Repetition stops
 on release, text entry, terminal exit or focus loss. Esc returns to playing or
-cancels a text prompt. While playing, the terminal stays visible in grey and
+cancels a text prompt. In text prompts, Left/Right move the cursor and Backspace
+deletes before it. While playing, the terminal stays visible in grey and
 retains its submenu, selected row and unapplied edits. Esc focuses it again.
 Keyboard input stops on window focus loss by default, releasing notes and
 modifiers. While focused, **SEL + Esc** enables/disables background keyboard
@@ -163,13 +167,14 @@ reorder, transfer and activate cards. Each keyboard must retain at least one.
 The editable active names appear in the MUSIC status panel, between layout and
 H / V, separately for KB1 and KB2. Use **Rename card** to edit a name. Page Up/Down cycles that
 keyboard's cards; the bottom-right context lists that keyboard's card names and
-highlights the active card. The cards menu shows the full ordered list and
+highlights the active card. This also works inside menus except while typing;
+the keypad editor follows the keyboard and card selected. The cards menu shows the full ordered list and
 tracks selection, reordering and transfers. Switching releases the old card's
 controls without stopping the fixed pads. In **Keyboard > Numpad MIDI**, select KB1 or KB2 and configure each pad's
 action, number, velocity or CC values, and momentary/toggle behavior. Numpad
 settings, multiplayer channels and modes are saved in configuration presets.
 The **Editor** row switches between active card keys and the separately stored
-fixed /, *, -, +, Home and End keys.
+fixed /, *, -, +, Home, End, Num Lock and keypad Enter keys.
 In **Keyboard > Key labels**, choose physical key names, effective note names
 or scale degrees. Degrees use the selected tonic and major-scale intervals
 (`1`, `♭3`, `♯4`, etc.), regardless of mode, and follow transpose and octave.
@@ -180,11 +185,12 @@ messages independently. To trigger a loopstation once per press, use
 Choose **Bank** or **Program** as a keypad action to select Previous, Next or
 a specific value. Bank changes send CC0 followed by the current Program Change.
 In **Keyboard > Numpad routing & look**, choose a MIDI channel and output for
-each keypad. Conflicting CC assignments on the same output and
-channel are rejected.
+each keypad. Pads may share a CC: their messages are independent and the last
+message sent sets its value. Conflicts with controller output mappings are rejected.
 
-In the same menu, set **Editor** to **Fixed keys** to choose /, *, -, +, Home
-or End and edit its name and palette or custom RGB color. Fixed keys remain
+In the same menu, set **Editor** to **Fixed keys** to edit a fixed key's name
+and palette or custom RGB color. Keypad Enter confirms menus instead of sending
+MIDI while the menu is open; Num Lock may also change the system's Num Lock state. Fixed keys remain
 the same when cards change. To move a card binding, choose **Active card keys**,
 select the source key, then use **Swap card keys** and confirm the target.
 Bindings, settings, names and colors swap together. KB1 and KB2 have independent

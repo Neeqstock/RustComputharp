@@ -98,6 +98,14 @@ impl MidiPort for OwnedMidi {
     fn set_expression_rate(&mut self, hz: u16) -> Result<(), String> { self.inner.set_expression_rate(hz) }
     fn note_on(&mut self, note: u8, velocity: u8) { self.on(1, note, velocity); }
     fn note_off(&mut self, note: u8) { self.off(1, note); }
+    fn retrigger_note(&mut self, note: u8, velocity: u8) {
+        let channel = usize::from(self.channels[self.source.index()] - 1);
+        let bank = if self.multiplayer || cfg!(target_os = "linux") { self.source.index() + 1 } else { 0 };
+        if self.notes[bank][channel][usize::from(note)] == 1 {
+            self.inner.note_off(note);
+            self.inner.note_on(note, velocity);
+        }
+    }
     fn note_on_key(&mut self, owner: u8, note: u8, velocity: u8) {
         assert!(usize::from(owner) < 2 * crate::numpad::NUMPAD_KEYS && note < 128);
         self.on(1u64 << (owner + 1), note, velocity);

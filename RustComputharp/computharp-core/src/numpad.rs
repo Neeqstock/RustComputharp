@@ -5,7 +5,7 @@ use crate::Instrument;
 use std::fmt;
 use std::str::FromStr;
 
-pub const NUMPAD_KEYS: usize = 17;
+pub const NUMPAD_KEYS: usize = 19;
 pub const CARD_KEYS: usize = 11;
 pub const MAX_PAD_NAME_CHARS: usize = 12;
 
@@ -78,6 +78,8 @@ pub fn numpad_index(code: u16) -> Option<usize> {
         0x6B => Some(14),
         0x24 => Some(15),
         0x23 => Some(16),
+        0x90 => Some(17),
+        crate::input::NUMPAD_ENTER => Some(18),
         _ => None,
     }
 }
@@ -85,7 +87,8 @@ pub fn numpad_index(code: u16) -> Option<usize> {
 pub fn numpad_key_label(index: usize) -> String {
     match index {
         10 => ".".into(), 11 => "/".into(), 12 => "*".into(), 13 => "-".into(),
-        14 => "+".into(), 15 => "Home".into(), 16 => "End".into(), _ => index.to_string(),
+        14 => "+".into(), 15 => "Home".into(), 16 => "End".into(),
+        17 => "Num Lock".into(), 18 => "Enter".into(), _ => index.to_string(),
     }
 }
 
@@ -220,8 +223,8 @@ impl FromStr for NumpadConfig {
     type Err = String;
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         let fields = text.split(';').collect::<Vec<_>>();
-        if ![11, 13, NUMPAD_KEYS + 1].contains(&fields.len()) {
-            return Err("Numpad mapping requires a mode and ten, twelve or seventeen keys".into());
+        if ![11, 13, 18, NUMPAD_KEYS + 1].contains(&fields.len()) {
+            return Err("Numpad mapping requires a mode and ten, twelve, seventeen or nineteen keys".into());
         }
         match fields[0] { "midi" | "scale" => {}, _ => return Err("Invalid numpad mode".into()) };
         let mut keys = [NumpadBinding::Disabled; NUMPAD_KEYS];
@@ -405,23 +408,6 @@ pub fn validate_numpad_routing(
     for player in 0..2 {
         for digit in 0..NUMPAD_KEYS {
             let Some(cc) = configs[player].keys[digit].cc() else { continue };
-            for other_player in 0..2 {
-                let same_output = match (&routes[player].destination, &routes[other_player].destination) {
-                    (None, None) => !multiplayer || other_player == player,
-                    (Some(a), Some(b)) => a == b
-                        && (!matches!(a.as_str(), crate::midi::NUMPAD_VIRTUAL_OUTPUT | crate::midi::NUMPAD_LINUX_OUTPUT)
-                            || player == other_player),
-                    _ => false,
-                };
-                if !same_output || channels[player] != channels[other_player] { continue; }
-                for other_digit in 0..NUMPAD_KEYS {
-                    if (other_player, other_digit) > (player, digit)
-                        && configs[other_player].keys[other_digit].cc() == Some(cc)
-                    {
-                        return Err(format!("CC{cc} is assigned to multiple numpad keys on the same channel"));
-                    }
-                }
-            }
             for ((_, source), mapping) in BowModeView::MAPPING_SLOTS.into_iter().zip(mappings) {
                 if routes[player].destination.is_some() { continue; }
                 if multiplayer && source.index() != player { continue; }
@@ -827,6 +813,80 @@ impl Instrument {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    struct RecordingMidi(Arc<Mutex<Vec<[u8; 3]>>>);
+
+    impl crate::midi::MidiPort for RecordingMidi {
+        fn note_on(&mut self, note: u8, velocity: u8) { self.send_message(0x90, note, velocity); }
+        fn note_off(&mut self, note: u8) { self.send_message(0x90, note, 0); }
+        fn set_pressure(&mut self, _: u8) {}
+        fn set_modulation(&mut self, _: u8) {}
+        fn set_pitch_bend(&mut self, _: i16) {}
+        fn set_pitch_no_bend(&mut self) {}
+        fn send_message(&mut self, a: u8, b: u8, c: u8) { self.0.lock().unwrap().push([a, b, c]); }
+        fn set_expression(&mut self, _: u8) {}
+        fn get_interfaces(&self) -> Vec<String> { vec![] }
+        fn refresh_interfaces(&mut self) -> Result<(), String> { Ok(()) }
+        fn get_current_device_name(&self) -> Option<String> { None }
+        fn set_output_device(&mut self, _: usize) -> bool { true }
+    }
+
+    #[test]
+    fn new_fixed_keys_play_for_both_players_and_enter_only_confirms_in_menu() {
+        use crate::keyboard::KeyPressState::{Down, Up};
+        let output = RecordingMidi::default();
+        let mut instrument = Instrument::new(Box::new(output.clone()));
+        instrument.set_primary_device("one".into());
+        instrument.set_secondary_device("two".into());
+        let mut configs = instrument.numpad_configs();
+        for (player, key, note) in [(0, 17, 81), (0, 18, 82), (1, 17, 83), (1, 18, 84)] {
+            configs[player].keys[key] = NumpadBinding::Note { note, velocity: 100, toggle: false };
+        }
+        instrument.set_numpad_configs(configs).unwrap();
+        output.0.lock().unwrap().clear();
+        for (device, code, note) in [("one", 0x90, 81), ("one", crate::input::NUMPAD_ENTER, 82),
+            ("two", 0x90, 83), ("two", crate::input::NUMPAD_ENTER, 84)] {
+            instrument.process_key_event(device, code, Down);
+            instrument.process_key_event(device, code, Up);
+            let wire = output.0.lock().unwrap();
+            assert!(wire.contains(&[0x90, note, 100]));
+            assert!(wire.contains(&[0x90, note, 0]));
+        }
+        instrument.set_console_active(true);
+        output.0.lock().unwrap().clear();
+        let before = instrument.console_view().breadcrumb;
+        instrument.process_key_event("one", crate::input::NUMPAD_ENTER, Down);
+        instrument.process_key_event("one", crate::input::NUMPAD_ENTER, Up);
+        assert_ne!(instrument.console_view().breadcrumb, before);
+        assert!(output.0.lock().unwrap().is_empty());
+        instrument.process_key_event("two", 0x90, Down);
+        instrument.set_console_active(false);
+        instrument.process_key_event("two", 0x90, Up);
+        assert!(output.0.lock().unwrap().is_empty(), "menu-held keys remain blocked until release");
+    }
+
+    #[test]
+    fn new_fixed_keys_preserve_legacy_indices_and_seventeen_key_configs() {
+        let codes = [0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68,
+            0x69, 0x6E, 0x6F, 0x6A, 0x6D, 0x6B, 0x24, 0x23, 0x90, crate::input::NUMPAD_ENTER];
+        for (index, code) in codes.into_iter().enumerate() {
+            assert_eq!(numpad_index(code), Some(index));
+        }
+        assert_eq!(numpad_index(0x0D), None);
+        assert_eq!(numpad_key_label(16), "End");
+        assert_eq!(numpad_key_label(17), "Num Lock");
+        assert_eq!(numpad_key_label(18), "Enter");
+        let mut old = NumpadConfig::default();
+        old.keys[16] = NumpadBinding::Note { note: 99, velocity: 100, toggle: true };
+        let serialized = old.to_string().split(';').take(18).collect::<Vec<_>>().join(";");
+        assert_eq!(serialized.parse::<NumpadConfig>().unwrap(), old);
+        for index in 17..19 {
+            old.keys[index] = NumpadBinding::Note { note: index as u8, velocity: 100, toggle: false };
+        }
+        assert_eq!(old.to_string().parse::<NumpadConfig>().unwrap(), old);
+    }
 
     #[test]
     fn bank_and_program_bindings_round_trip_and_reject_invalid_values() {
@@ -892,7 +952,7 @@ mod tests {
         assert!(validate_numpad_routing(configs, mappings, false, [1, 2], &routes).is_ok());
         configs[1].keys[0] = cc;
         routes[1].channel = Some(2);
-        assert!(validate_numpad_routing(configs, mappings, false, [1, 2], &routes).is_err());
+        assert!(validate_numpad_routing(configs, mappings, false, [1, 2], &routes).is_ok());
         routes[0].destination = Some(crate::midi::NUMPAD_VIRTUAL_OUTPUT.into());
         routes[1].destination = Some(crate::midi::NUMPAD_VIRTUAL_OUTPUT.into());
         assert!(validate_numpad_routing(configs, mappings, false, [1, 2], &routes).is_ok());
@@ -900,7 +960,7 @@ mod tests {
         routes[1].destination = Some(crate::midi::NUMPAD_LINUX_OUTPUT.into());
         assert!(validate_numpad_routing(configs, mappings, false, [1, 2], &routes).is_ok());
         configs[0].keys[1] = cc;
-        assert!(validate_numpad_routing(configs, mappings, false, [1, 2], &routes).is_err());
+        assert!(validate_numpad_routing(configs, mappings, false, [1, 2], &routes).is_ok());
     }
 
     #[test]
@@ -921,7 +981,7 @@ mod tests {
     }
 
     #[test]
-    fn alternative_cards_can_reuse_ccs_but_fixed_keys_and_other_routes_cannot() {
+    fn card_and_fixed_keys_can_share_ccs_across_players() {
         let mut deck = NumpadDeck::default();
         let cc = NumpadBinding::Cc { controller: 30, on: 100, off: 0, toggle: false };
         deck.cards[0].config.keys[0] = cc;
@@ -932,10 +992,10 @@ mod tests {
         let routes = Default::default();
         validate_deck_routing(&deck, mappings, false, [1, 2], &routes).unwrap();
         deck.fixed[0].keys[11] = cc;
-        assert!(validate_deck_routing(&deck, mappings, false, [1, 2], &routes).is_err());
+        assert!(validate_deck_routing(&deck, mappings, false, [1, 2], &routes).is_ok());
         deck.fixed[0].keys[11] = NumpadBinding::Disabled;
         deck.cards[1].config.keys[0] = cc;
-        assert!(validate_deck_routing(&deck, mappings, false, [1, 2], &routes).is_err());
+        assert!(validate_deck_routing(&deck, mappings, false, [1, 2], &routes).is_ok());
         validate_deck_routing(&deck, mappings, true, [1, 2], &routes).unwrap();
         deck.selected[1] = 3;
         assert!(deck.validate().is_err());

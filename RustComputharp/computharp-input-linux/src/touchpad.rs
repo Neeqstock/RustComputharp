@@ -24,6 +24,7 @@ fn slot_values(device: &RawDevice, axis: Abs, count: usize) -> Result<Vec<i32>, 
 #[derive(Clone, Copy, Default)]
 struct Slot {
     id: Option<i32>,
+    generation: u64,
     x: Option<i32>,
     y: Option<i32>,
     palm: bool,
@@ -35,6 +36,8 @@ struct Frames {
     primary: Option<(usize, i32)>,
     touching: bool,
     blocked: bool,
+    initial_blocked: bool,
+    next_generation: u64,
     x: AbsInfo,
     y: AbsInfo,
 }
@@ -52,6 +55,11 @@ impl Frames {
             EventSummary::AbsoluteAxis(_, Abs::ABS_MT_TRACKING_ID, value) => {
                 // Unchanged slot coordinates need not be resent for a new contact.
                 self.slots[self.slot].id = (value >= 0).then_some(value);
+                if value >= 0 {
+                    self.next_generation = self.next_generation.checked_add(1)
+                        .ok_or("Touchpad contact identity exhausted")?;
+                    self.slots[self.slot].generation = self.next_generation;
+                }
             }
             EventSummary::AbsoluteAxis(_, Abs::ABS_MT_POSITION_X, value) => {
                 self.slots[self.slot].x = Some(value);
@@ -65,7 +73,13 @@ impl Frames {
             EventSummary::Key(_, KeyCode::BTN_TOUCH, value) => self.touching = value != 0,
             EventSummary::Synchronization(_, Syn::SYN_REPORT, _) => {
                 let contacts = self.contacts();
-                return Ok(Some(TouchpadFrame { position: self.position(), contacts, at }));
+                if !self.touching { self.initial_blocked = false; }
+                let contact_ids = if self.initial_blocked { Vec::new() } else {
+                    self.slots.iter().filter(|slot| self.touching && !slot.palm
+                        && slot.id.is_some() && slot.x.is_some() && slot.y.is_some())
+                        .map(|slot| slot.generation).collect()
+                };
+                return Ok(Some(TouchpadFrame { position: self.position(), contacts, contact_ids, at }));
             }
             _ => {}
         }
@@ -178,6 +192,7 @@ impl TouchpadInput {
         };
         let initial_slots = (0..count).map(|index| Slot {
             id: (ids[index] >= 0).then_some(ids[index]),
+            generation: index as u64 + 1,
             x: Some(xs[index]), y: Some(ys[index]), palm: tools[index] == 2,
         }).collect();
         // Request monotonic evdev timestamps before receiving movement frames.
@@ -197,6 +212,8 @@ impl TouchpadInput {
                 touching,
                 // Never treat a finger already resting on the pad as a fresh onset.
                 blocked: touching,
+                initial_blocked: touching,
+                next_generation: count as u64,
                 x, y,
             },
             name,
@@ -254,6 +271,8 @@ mod tests {
         Frames {
             slots: vec![Slot::default(); 2], slot: 0, primary: None,
             touching: false, blocked: false,
+            initial_blocked: false,
+            next_generation: 0,
             x: AbsInfo::new(0, 0, 1000, 0, 0, 10),
             y: AbsInfo::new(0, 0, 500, 0, 0, 10),
         }
@@ -321,7 +340,7 @@ mod tests {
     #[test]
     fn new_contact_can_reuse_unchanged_slot_coordinates() {
         let mut f = frames();
-        f.slots[0] = Slot { id: None, x: Some(200), y: Some(250), palm: false };
+        f.slots[0] = Slot { id: None, generation: 0, x: Some(200), y: Some(250), palm: false };
         f.touching = true;
         abs(&mut f, Abs::ABS_MT_TRACKING_ID, 4);
         abs(&mut f, Abs::ABS_MT_POSITION_X, 300);
@@ -332,8 +351,8 @@ mod tests {
     fn visual_contacts_include_every_finger_and_exclude_palms_independently_of_primary() {
         let mut f = frames();
         f.touching = true;
-        f.slots[0] = Slot { id: Some(10), x: Some(200), y: Some(250), palm: false };
-        f.slots[1] = Slot { id: Some(11), x: Some(900), y: Some(500), palm: false };
+        f.slots[0] = Slot { id: Some(10), generation: 10, x: Some(200), y: Some(250), palm: false };
+        f.slots[1] = Slot { id: Some(11), generation: 11, x: Some(900), y: Some(500), palm: false };
         let frame = f.event(
             InputEvent::new(evdev::EventType::SYNCHRONIZATION.0, Syn::SYN_REPORT.0, 0),
             Duration::ZERO,
@@ -345,6 +364,27 @@ mod tests {
         assert_eq!(report_contacts(&mut f), [(0.2, 0.5)]);
         f.touching = false;
         assert!(report_contacts(&mut f).is_empty());
+    }
+
+    #[test]
+    fn tracking_ids_distinguish_replacement_and_exclude_palms_and_initial_contacts() {
+        let mut f = frames();
+        f.touching = true;
+        f.slots[0] = Slot { id: Some(10), generation: 10, x: Some(200), y: Some(250), palm: false };
+        f.slots[1] = Slot { id: Some(11), generation: 11, x: Some(900), y: Some(500), palm: true };
+        f.next_generation = 11;
+        let event = || InputEvent::new(evdev::EventType::SYNCHRONIZATION.0, Syn::SYN_REPORT.0, 0);
+        assert_eq!(f.event(event(), Duration::ZERO).unwrap().unwrap().contact_ids, [10]);
+        abs(&mut f, Abs::ABS_MT_TRACKING_ID, -1);
+        abs(&mut f, Abs::ABS_MT_TRACKING_ID, 10);
+        let frame = f.event(event(), Duration::ZERO).unwrap().unwrap();
+        assert_eq!(frame.contact_ids, [12]);
+        f.initial_blocked = true;
+        assert!(f.event(event(), Duration::ZERO).unwrap().unwrap().contact_ids.is_empty());
+        f.touching = false;
+        f.event(event(), Duration::ZERO).unwrap();
+        f.touching = true;
+        assert_eq!(f.event(event(), Duration::ZERO).unwrap().unwrap().contact_ids, [12]);
     }
 
     #[test]

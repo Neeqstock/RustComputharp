@@ -32,6 +32,7 @@ const INVERSION_KEYS: [&str; 4] = [
 #[derive(Debug, Clone)]
 pub struct Settings {
     pub touchpad: TouchpadSettings,
+    pub multitouch_enabled: [bool; 2],
     pub expression_hz: u16,
     pub pfp_mappings: [PfpConfig; 4],
     pub output_mappings: [OutputMapping; 8],
@@ -83,6 +84,7 @@ pub(crate) struct DeckSetting {
     cards: Vec<CardSetting>,
     selected: [u64; 2],
     fixed: [String; 2],
+    #[serde(deserialize_with = "deserialize_appearance")]
     fixed_appearance: [[PadAppearanceSetting; NUMPAD_KEYS]; 2],
 }
 
@@ -92,6 +94,7 @@ struct CardSetting {
     name: String,
     player: usize,
     config: String,
+    #[serde(deserialize_with = "deserialize_appearance_row")]
     appearance: [PadAppearanceSetting; NUMPAD_KEYS],
 }
 
@@ -138,16 +141,31 @@ pub(crate) fn deserialize_appearance<'de, D: serde::Deserializer<'de>>(deseriali
 fn appearance_from_rows(rows: Vec<Vec<PadAppearanceSetting>>)
     -> Result<[[PadAppearanceSetting; NUMPAD_KEYS]; 2], String>
 {
-    if rows.len() != 2 || rows.iter().any(|row| row.len() != 12 && row.len() != NUMPAD_KEYS) {
-        return Err("expected two keypad appearance arrays of 12 or 17 keys".into());
+    if rows.len() != 2 {
+        return Err("expected two keypad appearance arrays".into());
     }
     let mut result: [[PadAppearanceSetting; NUMPAD_KEYS]; 2] = Default::default();
     for (target, row) in result.iter_mut().zip(rows) {
-        for (pad, value) in target.iter_mut().zip(row) { *pad = value; }
+        *target = appearance_from_row(row)?;
     }
     Ok(result)
 }
 
+fn deserialize_appearance_row<'de, D: serde::Deserializer<'de>>(deserializer: D)
+    -> Result<[PadAppearanceSetting; NUMPAD_KEYS], D::Error>
+{
+    use serde::Deserialize;
+    appearance_from_row(Vec::deserialize(deserializer)?).map_err(serde::de::Error::custom)
+}
+
+fn appearance_from_row(row: Vec<PadAppearanceSetting>) -> Result<[PadAppearanceSetting; NUMPAD_KEYS], String> {
+    if ![12, 17, NUMPAD_KEYS].contains(&row.len()) {
+        return Err("expected a keypad appearance array of 12, 17 or 19 keys".into());
+    }
+    let mut result: [PadAppearanceSetting; NUMPAD_KEYS] = Default::default();
+    for (pad, value) in result.iter_mut().zip(row) { *pad = value; }
+    Ok(result)
+}
 impl Settings {
     pub(crate) fn deck(&self) -> NumpadDeck {
         self.numpad_deck.clone().unwrap_or_else(|| NumpadDeck::from_legacy(
@@ -206,6 +224,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             touchpad: TouchpadSettings::default(),
+            multitouch_enabled: [true; 2],
             expression_hz: DEFAULT_EXPRESSION_HZ,
             pfp_mappings: [PfpConfig::default(); 4],
             output_mappings: [OutputMapping::default(); 8],
@@ -259,6 +278,7 @@ pub fn load(path: &Path) -> Result<Option<Settings>, String> {
         let mut smoothing_ms = None;
         let mut border_deadzone_percent = None;
         let mut multitouch_guard_ms = None;
+        let mut multitouch_enabled = [None; 2];
         let mut expression_hz = None;
         let mut mappings = [None; 4];
         let mut output_mappings = [None; 8];
@@ -308,6 +328,14 @@ pub fn load(path: &Path) -> Result<Option<Settings>, String> {
                 }
                 "multitouch_guard_ms" if multitouch_guard_ms.is_none() => {
                     multitouch_guard_ms = Some(value.trim().parse().map_err(|_| "Invalid multitouch guard")?);
+                }
+                "multitouch_player1" | "multitouch_player2" => {
+                    let index = usize::from(key.trim() == "multitouch_player2");
+                    if multitouch_enabled[index].is_some() {
+                        return Err(format!("Duplicate setting: {}", key.trim()));
+                    }
+                    multitouch_enabled[index] = Some(value.trim().parse::<bool>()
+                        .map_err(|_| "Invalid multitouch selection")?);
                 }
                 "expression_hz" if expression_hz.is_none() => {
                     expression_hz = Some(value.trim().parse().map_err(|_| "Invalid expression rate")?);
@@ -512,6 +540,7 @@ pub fn load(path: &Path) -> Result<Option<Settings>, String> {
         let output_mappings = output_mappings.map(|mapping| mapping.unwrap_or_default());
         let result = Settings {
             touchpad: settings, expression_hz: hz,
+            multitouch_enabled: multitouch_enabled.map(|enabled| enabled.unwrap_or(true)),
             pfp_mappings: mappings.map(|mapping| mapping.unwrap_or_default()),
             output_mappings,
             axis_inversions,
@@ -632,6 +661,8 @@ pub fn save(path: &Path, settings: Settings) -> Result<(), String> {
                 settings.touchpad.sensitivity, settings.touchpad.smoothing_ms, settings.expression_hz)?;
             writeln!(file, "border_deadzone_percent={}", settings.touchpad.border_deadzone_percent)?;
             writeln!(file, "multitouch_guard_ms={}", settings.touchpad.multitouch_guard_ms)?;
+            writeln!(file, "multitouch_player1={}\nmultitouch_player2={}",
+                settings.multitouch_enabled[0], settings.multitouch_enabled[1])?;
             for (key, config) in MAPPING_KEYS.iter().zip(settings.pfp_mappings) {
                 writeln!(file, "{key}={},{},{}", config.channel, config.x_cc, config.y_cc)?;
             }
@@ -727,10 +758,35 @@ mod tests {
         assert_eq!(loaded[0][12], PadAppearanceSetting::default());
         let deck = NumpadDeck::from_legacy(Default::default(), loaded.map(|row| row.map(Into::into)));
         assert_eq!(deck.fixed_appearance[0][11].name, "Divide");
-        let mut modern = vec![vec![PadAppearanceSetting::default(); NUMPAD_KEYS]; 2];
-        modern[1][16].name = "End".into();
-        assert_eq!(appearance_from_rows(modern).unwrap()[1][16].name, "End");
+        let mut legacy = vec![vec![PadAppearanceSetting::default(); 17]; 2];
+        legacy[1][16].name = "End".into();
+        let loaded = appearance_from_rows(legacy).unwrap();
+        assert_eq!(loaded[1][16].name, "End");
+        assert_eq!(loaded[1][17], Default::default());
+        assert_eq!(loaded[1][18], Default::default());
         assert!(appearance_from_rows(vec![vec![PadAppearanceSetting::default(); 11]; 2]).is_err());
+    }
+
+    #[test]
+    fn old_deck_arrays_and_bindings_are_padded_without_losing_fixed_keys() {
+        let mut deck = NumpadDeck::default();
+        deck.fixed[1].keys[16] = NumpadBinding::Note { note: 77, velocity: 99, toggle: true };
+        deck.fixed_appearance[1][16] = PadAppearance { name: "End".into(), color: Some([1, 2, 3]) };
+        deck.cards[0].appearance[10].name = "Dot".into();
+        let mut json = serde_json::to_value(DeckSetting::from(&deck)).unwrap();
+        for field in json["fixed"].as_array_mut().unwrap() {
+            *field = field.as_str().unwrap().split(';').take(18).collect::<Vec<_>>().join(";").into();
+        }
+        for row in json["fixed_appearance"].as_array_mut().unwrap() {
+            row.as_array_mut().unwrap().truncate(17);
+        }
+        for card in json["cards"].as_array_mut().unwrap() {
+            let config = card["config"].as_str().unwrap().split(';').take(18).collect::<Vec<_>>().join(";");
+            card["config"] = config.into();
+            card["appearance"].as_array_mut().unwrap().truncate(17);
+        }
+        let loaded: NumpadDeck = serde_json::from_value::<DeckSetting>(json).unwrap().try_into().unwrap();
+        assert_eq!(loaded, deck);
     }
 
     #[cfg(target_os = "linux")]
@@ -764,6 +820,7 @@ mod tests {
         numpads[1].cc_events[2].off = false;
         let settings = Settings {
             numpads,
+            multitouch_enabled: [false, true],
             numpad_appearance: {
                 let mut pads: [[PadAppearanceSetting; NUMPAD_KEYS]; 2] = Default::default();
                 pads[1][2] = PadAppearanceSetting { name: "Record".into(), color: Some([10, 20, 200]) };
@@ -825,6 +882,7 @@ mod tests {
         let loaded = load(&path).unwrap().unwrap();
         assert_eq!(loaded.numpad_routes, settings.numpad_routes);
         assert_eq!(loaded.touchpad, settings.touchpad);
+        assert_eq!(loaded.multitouch_enabled, [false, true]);
         assert_eq!(loaded.expression_hz, 20);
         assert_eq!(loaded.guitar_voicing, GuitarVoicing::FullPolyphony);
         assert_eq!(loaded.keyboard_display, settings.keyboard_display);
@@ -865,6 +923,7 @@ mod tests {
         let loaded = load(&path).unwrap().unwrap();
         assert_eq!(loaded.touchpad, updated);
         assert_eq!(loaded.expression_hz, DEFAULT_EXPRESSION_HZ);
+        assert_eq!(loaded.multitouch_enabled, [true; 2]);
         assert_eq!(loaded.guitar_voicing, GuitarVoicing::RowMonophony);
         assert_eq!(loaded.keyboard_display, KeyboardDisplay::default());
         assert_eq!(loaded.output_mappings, [OutputMapping::default(); 8]);

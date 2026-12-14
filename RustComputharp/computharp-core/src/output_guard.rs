@@ -531,6 +531,52 @@ mod tests {
     }
 
     #[test]
+    fn retrigger_respects_keypad_owner_and_isolates_routes_and_channels() {
+        let messages = Arc::new(Mutex::new(Vec::new()));
+        let port = RouteRecorder { source: ControlSource::Touchpad, channel: 1, separated: false,
+            reject_channel: None, messages: messages.clone() };
+        let mut midi = crate::owned_midi::OwnedMidi::new(Box::new(OutputGuard::new(Box::new(port))));
+        midi.set_multiplayer_outputs(true).unwrap();
+        midi.note_on(60, 90);
+        midi.numpad_note_on(0, 60, 100, 1, false);
+        messages.lock().unwrap().clear();
+        midi.retrigger_note(60, 70);
+        assert!(messages.lock().unwrap().is_empty());
+        midi.set_control_source(ControlSource::Pmp);
+        midi.set_output_channel(2).unwrap();
+        midi.note_on(60, 90);
+        messages.lock().unwrap().clear();
+        midi.retrigger_note(60, 70);
+        assert_eq!(*messages.lock().unwrap(), [
+            (Some(ControlSource::Pmp), vec![0x91, 60, 0]),
+            (Some(ControlSource::Pmp), vec![0x91, 60, 70]),
+        ]);
+        midi.set_control_source(ControlSource::Touchpad);
+        messages.lock().unwrap().clear();
+        midi.note_off(60);
+        assert!(messages.lock().unwrap().is_empty());
+        midi.numpad_note_off(0, 60, 1, false);
+        assert_eq!(*messages.lock().unwrap(), [(Some(ControlSource::Touchpad), vec![0x90, 60, 0])]);
+    }
+
+    #[test]
+    fn resetting_multitouch_discards_pending_values() {
+        let messages = Arc::new(Mutex::new(Vec::new()));
+        let port = RouteRecorder { source: ControlSource::Touchpad, channel: 1, separated: false,
+            reject_channel: None, messages: messages.clone() };
+        let mut guard = OutputGuard::new(Box::new(port));
+        guard.set_output_mapping(OutputMapping { multitouch_distance: OutputDestination::Cc(20),
+            ..OutputMapping::default() }).unwrap();
+        let now = guard.clock.elapsed();
+        guard.set_control_touch(Some(now));
+        guard.last_sent = Some(now);
+        guard.set_multitouch_distance(99);
+        guard.reset_multitouch_distance();
+        guard.flush_at(now + Duration::from_secs(1));
+        assert!(!messages.lock().unwrap().iter().any(|(_, message)| message == &[0xB0, 20, 99]));
+    }
+
+    #[test]
     fn numpad_routes_use_independent_destinations_channels_and_release_old_routes() {
             use crate::keyboard::KeyPressState::{Down, Up};
             use crate::midi::NumpadRoute;
@@ -652,6 +698,43 @@ mod tests {
             guard.cancel_numpad_cc_live(crate::numpad::NUMPAD_KEYS as u8);
             guard.flush_at(start + Duration::from_secs(2));
             assert_eq!(messages.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn shared_cc_pad_events_and_pending_updates_remain_independent() {
+        use crate::keyboard::KeyPressState::{Down, Up};
+        use crate::numpad::{NumpadBinding, NumpadConfig};
+        let messages = Arc::new(Mutex::new(Vec::new()));
+        let port = RouteRecorder { source: ControlSource::Touchpad, channel: 1, separated: false,
+            reject_channel: None, messages: messages.clone() };
+        let mut instrument = crate::Instrument::new(Box::new(OutputGuard::new(Box::new(port))));
+        instrument.set_primary_device("first".into());
+        let mut configs = [NumpadConfig::default(); 2];
+        configs[0].keys[0] = NumpadBinding::Cc { controller: 30, on: 100, off: 10, toggle: false };
+        configs[0].keys[1] = NumpadBinding::Cc { controller: 30, on: 110, off: 20, toggle: false };
+        configs[0].cc_events[0].off = true;
+        configs[0].cc_events[1].off = true;
+        instrument.set_numpad_configs(configs).unwrap();
+        messages.lock().unwrap().clear();
+        for (code, state) in [(0x60, Down), (0x61, Down), (0x60, Up), (0x61, Up)] {
+            instrument.process_key_event("first", code, state);
+        }
+        assert_eq!(*messages.lock().unwrap(), [
+            (None, vec![0xB0, 30, 100]), (None, vec![0xB0, 30, 110]),
+            (None, vec![0xB0, 30, 10]), (None, vec![0xB0, 30, 20]),
+        ]);
+
+        messages.lock().unwrap().clear();
+        let port = RouteRecorder { source: ControlSource::Touchpad, channel: 1, separated: false,
+            reject_channel: None, messages: messages.clone() };
+        let mut guard = OutputGuard::new(Box::new(port));
+        let start = guard.clock.elapsed();
+        guard.last_sent = Some(start);
+        guard.numpad_cc_live(0, 30, 40, 1, false);
+        guard.numpad_cc_live(1, 30, 80, 1, false);
+        guard.cancel_numpad_cc_live(0);
+        guard.flush_at(start + Duration::from_secs(1));
+        assert_eq!(*messages.lock().unwrap(), [(None, vec![0xB0, 30, 80])]);
     }
 
     impl MidiPort for RouteRecorder {
@@ -808,7 +891,7 @@ mod tests {
         instrument.process_key_event("second", 0x5A, Down);
         instrument.process_key_event("first", 0x61, Down);
         instrument.process_key_event("second", 0x61, Down);
-        instrument.process_touchpad(TouchpadFrame {
+        instrument.process_touchpad(TouchpadFrame { contact_ids: Vec::new(),
             position: Some((0.5, 0.5)), contacts: vec![(0.5, 0.5)], at: Duration::from_secs(1),
         }).unwrap();
         instrument.process_pfp_midi(&[0x90, 36, 100], Duration::from_secs(1));
@@ -842,7 +925,7 @@ mod tests {
                 let status = 0x90 | player as u8;
                 messages.lock().unwrap().clear();
                 if player == 0 {
-                    instrument.process_touchpad(TouchpadFrame {
+                    instrument.process_touchpad(TouchpadFrame { contact_ids: Vec::new(),
                         position: Some((0.5, 0.5)), contacts: vec![(0.5, 0.5)],
                         at: Duration::from_secs(1),
                     }).unwrap();
@@ -893,11 +976,11 @@ mod tests {
             instrument.process_key_event(device, 0x61, Up);
             assert!(messages.lock().unwrap().is_empty());
             if player == 0 {
-                instrument.process_touchpad(TouchpadFrame {
+                instrument.process_touchpad(TouchpadFrame { contact_ids: Vec::new(),
                     position: Some((0.25, 0.75)), contacts: vec![(0.25, 0.75)],
                     at: Duration::from_secs(1),
                 }).unwrap();
-                instrument.process_touchpad(TouchpadFrame {
+                instrument.process_touchpad(TouchpadFrame { contact_ids: Vec::new(),
                     position: None, contacts: vec![], at: Duration::from_millis(1010),
                 }).unwrap();
             } else {
@@ -932,14 +1015,14 @@ mod tests {
         instrument.set_player_mode(1, BowModeView::PadHold).unwrap();
         instrument.process_key_event("first", 0x5A, Down);
         instrument.process_key_event("second", 0x5A, Down);
-        instrument.process_touchpad(TouchpadFrame {
+        instrument.process_touchpad(TouchpadFrame { contact_ids: Vec::new(),
             position: Some((0.5, 0.5)), contacts: vec![(0.5, 0.5)], at: Duration::from_secs(1),
         }).unwrap();
         instrument.process_pfp_midi(&[0x90, 36, 100], Duration::from_secs(1));
         instrument.process_pfp_midi(&[0xB0, 40, 50], Duration::from_millis(1001));
         instrument.process_pfp_midi(&[0xB0, 41, 90], Duration::from_millis(1002));
         messages.lock().unwrap().clear();
-        instrument.process_touchpad(TouchpadFrame {
+        instrument.process_touchpad(TouchpadFrame { contact_ids: Vec::new(),
             position: None, contacts: vec![], at: Duration::from_millis(1010),
         }).unwrap();
         instrument.process_pfp_midi(&[0x80, 36, 0], Duration::from_millis(1011));
@@ -1105,14 +1188,14 @@ mod tests {
             instrument.process_key_event("first", 0x5A, Down);
             messages.lock().unwrap().clear();
             let (x, y) = if source == ControlSource::Touchpad {
-                instrument.process_touchpad(TouchpadFrame {
+                instrument.process_touchpad(TouchpadFrame { contact_ids: Vec::new(),
                     position: Some((0.25, 0.25)), contacts: vec![(0.25, 0.25)],
                     at: Duration::from_secs(1),
                 }).unwrap();
-                instrument.process_touchpad(TouchpadFrame {
+                instrument.process_touchpad(TouchpadFrame { contact_ids: Vec::new(),
                     position: None, contacts: vec![], at: Duration::from_millis(1010),
                 }).unwrap();
-                instrument.process_touchpad(TouchpadFrame {
+                instrument.process_touchpad(TouchpadFrame { contact_ids: Vec::new(),
                     position: None, contacts: vec![], at: Duration::from_millis(1020),
                 }).unwrap();
                 (32, 95)
@@ -1262,7 +1345,7 @@ mod tests {
         messages.lock().unwrap().clear();
         instrument.process_key_event("first", 0x5A, KeyPressState::Down);
         instrument.process_key_event("second", 0x5A, KeyPressState::Down);
-        instrument.process_touchpad(TouchpadFrame {
+        instrument.process_touchpad(TouchpadFrame { contact_ids: Vec::new(),
             position: Some((0.5, 0.5)), contacts: vec![(0.5, 0.5)], at: Duration::from_secs(1),
         }).unwrap();
         let wire = messages.lock().unwrap().clone();
@@ -1272,7 +1355,7 @@ mod tests {
         instrument.process_key_event("second", 0x5A, KeyPressState::Up);
         assert_eq!(*messages.lock().unwrap(), [vec![0x91, 60, 0]]);
         messages.lock().unwrap().clear();
-        instrument.process_touchpad(TouchpadFrame {
+        instrument.process_touchpad(TouchpadFrame { contact_ids: Vec::new(),
             position: None, contacts: vec![], at: Duration::from_secs(2),
         }).unwrap();
         assert!(messages.lock().unwrap().contains(&vec![0x90, 60, 0]));
@@ -1397,7 +1480,7 @@ mod tests {
         instrument.set_numpad_configs(configs).unwrap();
         messages.lock().unwrap().clear();
         instrument.process_key_event("first", 0x61, Down);
-        instrument.process_touchpad(TouchpadFrame { position: Some((0.5, 0.5)), contacts: vec![],
+        instrument.process_touchpad(TouchpadFrame { contact_ids: Vec::new(), position: Some((0.5, 0.5)), contacts: vec![],
             at: Duration::from_secs(1) }).unwrap();
         instrument.process_key_event("first", 0x61, Up);
         let cc: Vec<_> = messages.lock().unwrap().iter().filter(|m| m.len() == 3 && m[1] == 30).cloned().collect();
@@ -1441,7 +1524,7 @@ mod tests {
         instrument.set_numpad_configs(configs).unwrap();
         messages.lock().unwrap().clear();
         instrument.process_key_event("first", 0x62, Down);
-        instrument.process_touchpad(TouchpadFrame { position: Some((0.25, 1.0)), contacts: vec![],
+        instrument.process_touchpad(TouchpadFrame { contact_ids: Vec::new(), position: Some((0.25, 1.0)), contacts: vec![],
             at: Duration::from_secs(1) }).unwrap();
         instrument.process_key_event("first", 0x62, Up);
         assert!(!messages.lock().unwrap().iter().any(|m| m.len() == 3 && m[1] == 30));
@@ -1449,7 +1532,7 @@ mod tests {
         instrument.process_key_event("first", 0x61, Up);
         assert!(messages.lock().unwrap().contains(&vec![0x90, 98, 1]));
         instrument.process_key_event("first", 0x62, Down);
-        instrument.process_touchpad(TouchpadFrame { position: Some((0.75, 0.5)), contacts: vec![],
+        instrument.process_touchpad(TouchpadFrame { contact_ids: Vec::new(), position: Some((0.75, 0.5)), contacts: vec![],
             at: Duration::from_secs(2) }).unwrap();
         instrument.process_key_event("first", 0x62, Up);
         let wire = messages.lock().unwrap().clone();
@@ -1457,7 +1540,7 @@ mod tests {
         assert!(wire.contains(&vec![0xB0, 30, 95]), "{wire:?}");
         assert!(wire.contains(&vec![0xB0, 30, 64]), "{wire:?}");
         instrument.set_axis_inversion(ControlSource::Touchpad, AxisInversion { invert_x: false, invert_y: true });
-        instrument.process_touchpad(TouchpadFrame { position: Some((0.0, 1.0)), contacts: vec![],
+        instrument.process_touchpad(TouchpadFrame { contact_ids: Vec::new(), position: Some((0.0, 1.0)), contacts: vec![],
             at: Duration::from_secs(3) }).unwrap();
         instrument.process_key_event("first", 0x61, Down);
         assert!(messages.lock().unwrap().contains(&vec![0x90, 98, 127]));
@@ -1484,12 +1567,12 @@ mod tests {
         instrument.process_key_event("first", 0x61, Up);
         assert_eq!(*messages.lock().unwrap(), [vec![0xB0, 30, 127], vec![0xB0, 30, 0]]);
         instrument.set_bow_mode(BowModeView::Pad);
-        instrument.process_touchpad(TouchpadFrame { position: Some((0.5, 0.25)), contacts: vec![],
+        instrument.process_touchpad(TouchpadFrame { contact_ids: Vec::new(), position: Some((0.5, 0.25)), contacts: vec![],
             at: Duration::from_secs(1) }).unwrap();
         messages.lock().unwrap().clear();
         instrument.process_key_event("first", 0x61, Down);
         instrument.process_key_event("first", 0x61, Up);
-        instrument.process_touchpad(TouchpadFrame { position: None, contacts: vec![],
+        instrument.process_touchpad(TouchpadFrame { contact_ids: Vec::new(), position: None, contacts: vec![],
             at: Duration::from_secs(2) }).unwrap();
         assert_eq!(messages.lock().unwrap().iter().filter(|m| m.len() == 3 && m[1] == 30).cloned().collect::<Vec<_>>(),
             [vec![0xB0, 30, 95]]);
@@ -1542,7 +1625,7 @@ mod tests {
             config.sources[1].on = ValueSource::Y;
         }
         instrument.set_numpad_configs(configs).unwrap();
-        instrument.process_touchpad(TouchpadFrame { position: Some((0.5, 0.75)), contacts: vec![],
+        instrument.process_touchpad(TouchpadFrame { contact_ids: Vec::new(), position: Some((0.5, 0.75)), contacts: vec![],
             at: Duration::from_secs(1) }).unwrap();
         instrument.process_pfp_midi(&[0x90, 36, 100], Duration::from_secs(1));
         instrument.process_pfp_midi(&[0xB0, 41, 100], Duration::from_millis(1001));
@@ -1604,10 +1687,10 @@ mod tests {
         configs[0].sources[1] = PadSources { on: ValueSource::X, off: ValueSource::Y };
         configs[0].cc_events[1].off = true;
         instrument.set_numpad_configs(configs).unwrap();
-        instrument.process_touchpad(TouchpadFrame { position: Some((0.5, 0.5)), contacts: vec![],
+        instrument.process_touchpad(TouchpadFrame { contact_ids: Vec::new(), position: Some((0.5, 0.5)), contacts: vec![],
             at: Duration::from_secs(1) }).unwrap();
         instrument.process_key_event("first", 0x61, Down);
-        assert!(instrument.process_touchpad(TouchpadFrame { position: Some((2.0, 0.5)), contacts: vec![],
+        assert!(instrument.process_touchpad(TouchpadFrame { contact_ids: Vec::new(), position: Some((2.0, 0.5)), contacts: vec![],
             at: Duration::from_secs(2) }).is_err());
         assert!(messages.lock().unwrap().contains(&vec![0xB0, 30, 0]));
         messages.lock().unwrap().clear();
@@ -1722,13 +1805,13 @@ mod tests {
         let cc = NumpadBinding::Cc { controller: 30, on: 127, off: 0, toggle: false };
         configs[0].keys[0] = cc;
         configs[1].keys[0] = cc;
-        assert!(validate_numpad_configurations(configs, [OutputMapping::default(); 8], false).is_err());
+        assert!(validate_numpad_configurations(configs, [OutputMapping::default(); 8], false).is_ok());
         assert!(validate_numpad_configurations(configs, [OutputMapping::default(); 8], true).is_ok());
         configs[0].keys[1] = cc;
-        assert!(validate_numpad_configurations(configs, [OutputMapping::default(); 8], true).is_err());
+        assert!(validate_numpad_configurations(configs, [OutputMapping::default(); 8], true).is_ok());
         configs[0].keys[1] = NumpadBinding::Disabled;
         configs[0].keys[11] = cc;
-        assert!(validate_numpad_configurations(configs, [OutputMapping::default(); 8], true).is_err());
+        assert!(validate_numpad_configurations(configs, [OutputMapping::default(); 8], true).is_ok());
         configs[0].keys[11] = NumpadBinding::Disabled;
         let mut mappings = [OutputMapping::default(); 8];
         mappings[3].expression = OutputDestination::Cc(30);
@@ -1929,7 +2012,7 @@ mod tests {
         instrument.set_numpad_configs(configs).unwrap();
         let second = instrument.create_numpad_card("Next".into(), 0, None).unwrap();
         instrument.select_numpad_card(first).unwrap();
-        let frame = |y, ms| TouchpadFrame { position: Some((0.5, y)), contacts: vec![], at: Duration::from_millis(ms) };
+        let frame = |y, ms| TouchpadFrame { contact_ids: Vec::new(), position: Some((0.5, y)), contacts: vec![], at: Duration::from_millis(ms) };
         instrument.process_touchpad(frame(0.5, 0)).unwrap();
         for key in [0x60, 0x6F] {
             instrument.process_key_event("keyboard", key, Down);
@@ -1950,7 +2033,7 @@ mod tests {
     #[test]
     fn keyboard_and_last_fixed_key_use_independent_owners_without_multiplayer() {
         use crate::keyboard::KeyPressState::{Down, Up};
-        use crate::numpad::{NumpadBinding, NUMPAD_KEYS};
+        use crate::numpad::NumpadBinding;
         use crate::Instrument;
         let messages = Arc::new(Mutex::new(Vec::new()));
         let port = RouteRecorder { source: ControlSource::Touchpad, channel: 1, separated: true,
@@ -1959,7 +2042,7 @@ mod tests {
         instrument.set_primary_device("first".into());
         instrument.set_secondary_device("second".into());
         let mut configs = instrument.numpad_configs();
-        configs[1].keys[NUMPAD_KEYS - 1] = NumpadBinding::Note { note: 60, velocity: 100, toggle: false };
+        configs[1].keys[16] = NumpadBinding::Note { note: 60, velocity: 100, toggle: false };
         instrument.set_numpad_configs(configs).unwrap();
         messages.lock().unwrap().clear();
         instrument.process_key_event("first", 0x5A, Down);
@@ -1993,7 +2076,7 @@ mod tests {
                 instrument.set_bow_mode(mode);
                 instrument.process_key_event("keyboard", 0x5A, KeyPressState::Down);
                 if source == ControlSource::Touchpad {
-                    instrument.process_touchpad(TouchpadFrame {
+                    instrument.process_touchpad(TouchpadFrame { contact_ids: Vec::new(),
                         position: Some((0.0, 1.0)), contacts: vec![], at: Duration::ZERO,
                     }).unwrap();
                 } else {
@@ -2228,7 +2311,7 @@ mod tests {
         }).unwrap();
         instrument.set_bow_mode(mode);
         out.1.lock().unwrap().clear();
-        instrument.process_touchpad(TouchpadFrame {
+        instrument.process_touchpad(TouchpadFrame { contact_ids: Vec::new(),
             position: Some((0.0, 0.0)), contacts: Vec::new(), at: Duration::ZERO,
         }).unwrap();
         std::thread::sleep(Duration::from_millis(75));
@@ -2239,20 +2322,20 @@ mod tests {
         assert!(out.1.lock().unwrap().contains(&vec![0xE0, 0, 0]), "X=0 must bend down, not remain neutral after reset");
         instrument.set_pfp_vibrato(false);
         assert_eq!(out.1.lock().unwrap().last(), Some(&vec![0xE0, 0, 64]));
-        instrument.process_touchpad(TouchpadFrame { position: None, contacts: Vec::new(), at: Duration::from_millis(130) }).unwrap();
+        instrument.process_touchpad(TouchpadFrame { contact_ids: Vec::new(), position: None, contacts: Vec::new(), at: Duration::from_millis(130) }).unwrap();
         assert!(out.1.lock().unwrap().contains(&vec![0xD0, 0]));
         instrument.configure_output_mapping(mode, OutputMapping {
             expression: OutputDestination::PitchBend, modulation: OutputDestination::Disabled,
             ..Default::default()
         }).unwrap();
         out.1.lock().unwrap().clear();
-        instrument.process_touchpad(TouchpadFrame {
+        instrument.process_touchpad(TouchpadFrame { contact_ids: Vec::new(),
             position: Some((0.0, 1.0)), contacts: Vec::new(), at: Duration::from_millis(140),
         }).unwrap();
         std::thread::sleep(Duration::from_millis(40));
         instrument.midi_port.flush_expression();
         assert_eq!(out.1.lock().unwrap().last(), Some(&vec![0xE0, 0, 0]));
-        instrument.process_touchpad(TouchpadFrame { position: None, contacts: Vec::new(), at: Duration::from_millis(150) }).unwrap();
+        instrument.process_touchpad(TouchpadFrame { contact_ids: Vec::new(), position: None, contacts: Vec::new(), at: Duration::from_millis(150) }).unwrap();
         assert_eq!(out.1.lock().unwrap().last(), Some(&vec![0xE0, 0, 64]));
         out.1.lock().unwrap().clear();
         instrument.set_bow_mode(BowModeView::Off);
@@ -2355,13 +2438,13 @@ mod tests {
             (vec![(0.0, 0.0), (1.0, 0.0), (0.0, 1.0)], 50),
             (vec![(0.0, 0.0), (1.0, 1.0)], 100),
         ] {
-            instrument.process_touchpad(TouchpadFrame {
+            instrument.process_touchpad(TouchpadFrame { contact_ids: Vec::new(),
                 position: Some((0.0, 0.0)), contacts, at: Duration::from_millis(at),
             }).unwrap();
             std::thread::sleep(Duration::from_millis(40));
             instrument.midi_port.flush_expression();
         }
-        instrument.process_touchpad(TouchpadFrame {
+        instrument.process_touchpad(TouchpadFrame { contact_ids: Vec::new(),
             position: None, contacts: Vec::new(), at: Duration::from_millis(150),
         }).unwrap();
         assert_eq!(*out.1.lock().unwrap(), [
