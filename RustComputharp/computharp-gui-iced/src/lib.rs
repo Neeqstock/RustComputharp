@@ -885,6 +885,7 @@ fn key_legend(
 
 fn selector_shortcut(code: u16) -> Option<&'static str> {
     match code {
+        0x1B => Some("TRANS\nPARENCY"),
         0x6A => Some("PANIC"),
         0x6B => Some("SCL+"),
         0x6D => Some("SCL-"),
@@ -1105,9 +1106,11 @@ fn render_key(
     let chars = legend.lines().map(|line| line.chars().count()).max().unwrap_or(0);
     let custom_numpad = key.code.and_then(computharp_core::numpad::numpad_index).is_some_and(|index|
         !primary.numpad_appearance[index].name.is_empty() || !secondary.numpad_appearance[index].name.is_empty());
-    let label_size = if legend.contains('\n') {
+    let lines = legend.lines().count();
+    let label_size = if lines > 1 {
         let size = if custom_numpad { numpad_label_px(key_h, key.width, chars) } else { label_px(key_h, key.width, chars) };
-        size.min(((height - 6.0) / 2.4).max(8.0))
+        let minimum = if lines > 2 { 1.0 } else { 8.0 };
+        size.min(((height - 6.0) / (lines as f32 * 1.2)).max(minimum))
     } else {
         label_px(key_h, key.width, chars)
     };
@@ -1574,6 +1577,8 @@ mod tests {
             &primary, &secondary, display), "CARD-\nMIDI+");
         assert_eq!(selector_aware_legend(KeySpec::fun("AltGr", 0xA5, 4), None, None,
             &primary, &secondary, display), "AltGr\nMULTI");
+        assert_eq!(selector_aware_legend(KeySpec::fun("Esc", 0x1B, 4), None, None,
+            &primary, &secondary, display), "Esc\nTRANS\nPARENCY");
         assert_eq!(numpad_legend(0x6B, &primary, &secondary).as_deref(), Some("\nSCL+"));
         assert_eq!(numpad_legend(0x6D, &primary, &secondary).as_deref(), Some("\nSCL-"));
         assert_eq!(numpad_legend(0x6A, &primary, &secondary).as_deref(), Some("\nPANIC"));
@@ -1582,11 +1587,15 @@ mod tests {
         primary.selector_active = true;
         assert_eq!(selector_aware_legend(KeySpec::fun("AltGr", 0xA5, 4), None, None,
             &primary, &secondary, display), "MULTI");
+        assert_eq!(selector_aware_legend(KeySpec::fun("Esc", 0x1B, 4), None, None,
+            &primary, &secondary, display), "TRANS\nPARENCY");
         let notes = KeyboardDisplay { labels: computharp_core::view_model::KeyLabels::Notes, ..display };
         assert_eq!(selector_aware_legend(spec, Some(&first), None, &primary, &secondary, notes), "C");
         primary.selector_active = false;
         assert_eq!(selector_aware_legend(KeySpec::fun("AltGr", 0xA5, 4), None, None,
             &primary, &secondary, display), "AltGr");
+        assert_eq!(selector_aware_legend(KeySpec::fun("Esc", 0x1B, 4), None, None,
+            &primary, &secondary, display), "Esc");
         assert_eq!(selector_aware_legend(spec, Some(&first), None, &primary, &secondary, display), "Z");
     }
 

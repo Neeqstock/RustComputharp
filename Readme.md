@@ -67,7 +67,9 @@ instrument, with touchpad and **PMP ([Poor Man's Pedal](https://github.com/Neeqs
 - 24 scales/modes, interval presets, keyboard profiles and customizable display.
 - Adjustable background, screen, black-key and colored-key transparency.
 - Key labels: physical key names, effective note names, or chromatic scale degrees.
-- Touchpad distance and area controls, live levels and contextual menu previews.
+- Touchpad distance and area controls retain their last values after release in all touchpad-enabled
+  play modes; explicit resets, mode changes and disabling multitouch clear them.
+- Live levels and contextual menu previews.
 - Independent keyboard assignments, octave and transpose; one device cannot
   occupy both KB1 and KB2.
 - Keyboard mode uses fixed velocity 127 and full Volume/Expression on entry.
@@ -86,8 +88,8 @@ Repeat the assignment key to unassign; use another keyboard to replace the slot.
 | Key | While playing |
 | --- | --- |
 | Esc | Toggle terminal focus / playing |
-| Left Ctrl + Esc | Toggle transparency without changing its levels |
-| SEL + Esc | Toggle keyboard background capture (off by default) |
+| SEL + Esc | Toggle transparency without changing its levels |
+| SEL + Shift + Esc | Toggle keyboard background capture (off by default) |
 | SEL + AltGr | Toggle multitouch for this player |
 | SEL + Menu | Toggle window decorations (borderless) |
 | Left / Right | Transpose the originating keyboard |
@@ -118,7 +120,7 @@ cancels a text prompt. In text prompts, Left/Right move the cursor and Backspace
 deletes before it. While playing, the terminal stays visible in grey and
 retains its submenu, selected row and unapplied edits. Esc focuses it again.
 Keyboard input stops on window focus loss by default, releasing notes and
-modifiers. While focused, **SEL + Esc** enables/disables background keyboard
+modifiers. While focused, **SEL + Shift + Esc** enables/disables background keyboard
 capture without changing terminal focus. This opt-in lasts only for the current
 session; touchpad capture still requires window focus.
 Panic stops notes/drone, clears sustain and resets controllers without changing

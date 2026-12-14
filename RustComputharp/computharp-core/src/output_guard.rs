@@ -2419,7 +2419,7 @@ mod tests {
     }
 
     #[test]
-    fn contact_count_switches_emit_mapped_midi_and_neutralize_the_previous_control() {
+    fn contact_count_switches_keep_the_last_mapped_midi_values() {
         use crate::input::TouchpadFrame;
         use crate::view_model::BowModeView;
         use crate::Instrument;
@@ -2448,8 +2448,56 @@ mod tests {
             position: None, contacts: Vec::new(), at: Duration::from_millis(150),
         }).unwrap();
         assert_eq!(*out.1.lock().unwrap(), [
-            vec![0xB0, 74, 64], vec![0xB0, 74, 0], vec![0xD0, 64],
-            vec![0xD0, 0], vec![0xB0, 74, 127], vec![0xB0, 74, 0],
+            vec![0xB0, 74, 64], vec![0xD0, 64], vec![0xB0, 74, 127],
         ]);
+    }
+
+    #[test]
+    fn lifting_flushes_queued_multitouch_values_and_rearms_identical_gestures() {
+        use crate::input::TouchpadFrame;
+        use crate::view_model::BowModeView;
+        use crate::Instrument;
+
+        for mode in [BowModeView::Bow, BowModeView::Pad, BowModeView::Guitar, BowModeView::PadHold] {
+            let out = Recorder::default();
+            let mut instrument = Instrument::new(Box::new(OutputGuard::new(Box::new(out.clone()))));
+            instrument.configure_output_mapping(mode, OutputMapping {
+                expression: OutputDestination::Disabled, modulation: OutputDestination::Disabled,
+                multitouch_distance: OutputDestination::Cc(74), multitouch_area: OutputDestination::ChannelPressure,
+            }).unwrap();
+            instrument.set_bow_mode(mode);
+            instrument.set_multitouch_guard(0).unwrap();
+            instrument.midi_port.set_expression_rate(10).unwrap();
+            out.1.lock().unwrap().clear();
+            for (contacts, at) in [
+                (vec![(0.0, 0.0), (0.3, 0.4)], 0),
+                (vec![(0.0, 0.0), (1.0, 0.0), (0.0, 1.0)], 1),
+                (vec![(0.0, 0.0), (1.0, 0.0)], 2),
+            ] {
+                instrument.process_touchpad(TouchpadFrame { contact_ids: Vec::new(),
+                    position: Some((0.0, 0.0)), contacts, at: Duration::from_millis(at),
+                }).unwrap();
+            }
+            instrument.process_touchpad(TouchpadFrame { contact_ids: Vec::new(),
+                position: None, contacts: Vec::new(), at: Duration::from_millis(3),
+            }).unwrap();
+            let messages = out.1.lock().unwrap().clone();
+            assert_eq!(messages.iter().rev().find(|msg| msg.starts_with(&[0xB0, 74])), Some(&vec![0xB0, 74, 127]), "{mode:?}");
+            assert_eq!(messages.iter().rev().find(|msg| msg.starts_with(&[0xD0])), Some(&vec![0xD0, 64]), "{mode:?}");
+            assert!(!messages.contains(&vec![0xB0, 74, 0]) && !messages.contains(&vec![0xD0, 0]), "{mode:?}");
+            out.1.lock().unwrap().clear();
+            instrument.process_touchpad(TouchpadFrame { contact_ids: Vec::new(),
+                position: Some((0.0, 0.0)), contacts: vec![(0.0, 0.0), (1.0, 0.0)],
+                at: Duration::from_millis(4),
+            }).unwrap();
+            instrument.process_touchpad(TouchpadFrame { contact_ids: Vec::new(),
+                position: None, contacts: Vec::new(), at: Duration::from_millis(5),
+            }).unwrap();
+            assert!(out.1.lock().unwrap().contains(&vec![0xB0, 74, 127]), "{mode:?}");
+            out.1.lock().unwrap().clear();
+            instrument.reset_touchpad_touch();
+            let messages = out.1.lock().unwrap();
+            assert!(messages.contains(&vec![0xB0, 74, 0]) && messages.contains(&vec![0xD0, 0]), "{mode:?}");
+        }
     }
 }

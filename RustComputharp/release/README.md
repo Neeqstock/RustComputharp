@@ -124,11 +124,13 @@ text entry, terminal exit or focus loss.
 Keyboard assignments and the current musical scale/root are restored on the
 next launch and are included in configuration presets.
 Keyboard input is ignored while the window is unfocused by default; focus loss
-stops notes and clears held keyboard state. While focused, **SEL + Esc** toggles
+stops notes and clears held keyboard state. While focused, **SEL + Shift + Esc** toggles
 background keyboard capture without changing terminal focus. The terminal
 reports whether it is on or off. It starts off on every launch and does not
 override touchpad focus restrictions. Keys held while capture is disabled must
 be released and pressed again.
+
+**SEL + Esc** toggles transparency without changing the configured levels.
 
 While playing, **Right Ctrl (SEL) + note key** changes only
 the scale root, preserving the chosen scale type even when the same root is

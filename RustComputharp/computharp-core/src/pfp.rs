@@ -157,6 +157,7 @@ struct SurfaceState {
     multitouch_area: Option<u8>,
     multitouch_candidate: Option<(u8, Duration)>,
     multitouch_values: [Option<u8>; 2],
+    multitouch_emitted: [bool; 2],
     held_position: Option<(f64, f64)>,
     bow_seeded_at: Option<Duration>,
     expression_reset: bool,
@@ -182,6 +183,7 @@ impl Default for SurfaceState {
             multitouch_area: None,
             multitouch_candidate: None,
             multitouch_values: [None; 2],
+            multitouch_emitted: [false; 2],
             held_position: None,
             bow_seeded_at: None,
             expression_reset: true,
@@ -516,16 +518,16 @@ impl Instrument {
         }
     }
 
-    // A normal lift silences output but retains the explicitly latched drone pitches.
     fn end_pfp_touch(&mut self) {
-        self.end_surface(false, false);
+        self.end_surface(false, false, false);
     }
 
     fn lift_pfp_touch(&mut self, keep_contacts: bool) {
-        self.end_surface(keep_contacts, self.bow_mode == BowModeView::PadHold);
+        let hold_values = self.bow_mode == BowModeView::PadHold;
+        self.end_surface(keep_contacts, hold_values, hold_values || self.pfp.source == ControlSource::Touchpad);
     }
 
-    fn end_surface(&mut self, keep_contacts: bool, hold_values: bool) {
+    fn end_surface(&mut self, keep_contacts: bool, hold_values: bool, hold_multitouch: bool) {
         if !hold_values && self.pfp.held_source == Some(self.pfp.source) {
             self.pfp.held_source = None;
         } else if hold_values && self.pfp.surface.started_at.is_some() {
@@ -554,6 +556,8 @@ impl Instrument {
                 else { self.pfp.other_surface.pressure };
             if !hold_values {
                 self.midi_port.reset_modulation();
+            }
+            if !hold_multitouch {
                 let player = self.multiplayer.active_player.unwrap_or(0);
                 if self.pfp.multitouch_enabled[player] {
                     self.midi_port.reset_multitouch_distance();
@@ -567,6 +571,7 @@ impl Instrument {
         self.pfp.surface.active = false;
         self.pfp.surface.multitouch_candidate = None;
         self.pfp.surface.multitouch_values = [None; 2];
+        self.pfp.surface.multitouch_emitted = [false; 2];
         let x = hold_values.then_some(self.pfp.surface.x.sample).flatten();
         let y = hold_values.then_some(self.pfp.surface.y.sample).flatten();
         self.pfp.surface.x = Axis { sample: x, ..Axis::default() };
@@ -577,16 +582,18 @@ impl Instrument {
         self.pfp.surface.last_tick = None;
         if !hold_values {
             self.pfp.surface.modulation = 0;
+            self.pfp.surface.held_position = None;
+        }
+        if !hold_multitouch {
             self.pfp.surface.multitouch_distance = None;
             self.pfp.surface.multitouch_area = None;
-            self.pfp.surface.held_position = None;
         }
         self.pfp.surface.expression_reset = true;
         self.pfp.surface.modulation_reset = true;
         if !keep_contacts {
             self.pfp.surface.started_at = None;
             if self.bow_mode.is_touch_gated() {
-                if hold_values { self.midi_port.end_control_touch_hold(); }
+                if hold_multitouch { self.midi_port.end_control_touch_hold(); }
                 else { self.midi_port.set_control_touch(None); }
             }
         }
@@ -1078,14 +1085,12 @@ impl Instrument {
             if enabled { self.update_multitouch_controls(&frame.contacts, frame.at); }
             if frame.contacts.is_empty() {
                 self.pfp.surface.started_at = None;
-                if self.bow_mode == BowModeView::PadHold { self.midi_port.end_control_touch_hold(); }
-                else { self.midi_port.set_control_touch(None); }
+                self.midi_port.end_control_touch_hold();
             }
             return Ok(());
         };
         if !self.pfp.surface.active {
-            if self.bow_mode == BowModeView::PadHold { self.lift_pfp_touch(false); }
-            else { self.end_pfp_touch(); }
+            self.lift_pfp_touch(false);
             self.pfp.surface.started_at = Some(frame.at);
             self.midi_port.set_control_touch(Some(frame.at));
         }
@@ -1152,24 +1157,18 @@ impl Instrument {
             return;
         }
         let [distance, area] = self.pfp.surface.multitouch_values;
-        if self.bow_mode != BowModeView::PadHold
-            && distance.is_none() && self.pfp.surface.multitouch_distance.is_some() {
-            self.midi_port.reset_multitouch_distance();
-        }
-        if self.bow_mode != BowModeView::PadHold
-            && area.is_none() && self.pfp.surface.multitouch_area.is_some() {
-            self.midi_port.reset_multitouch_area();
-        }
-        if distance != self.pfp.surface.multitouch_distance {
-            if let Some(value) = distance { self.midi_port.set_multitouch_distance(value); }
-            if distance.is_some() || self.bow_mode != BowModeView::PadHold {
-                self.pfp.surface.multitouch_distance = distance;
+        if let Some(value) = distance {
+            if distance != self.pfp.surface.multitouch_distance || !self.pfp.surface.multitouch_emitted[0] {
+                self.midi_port.set_multitouch_distance(value);
+                self.pfp.surface.multitouch_distance = Some(value);
+                self.pfp.surface.multitouch_emitted[0] = true;
             }
         }
-        if area != self.pfp.surface.multitouch_area {
-            if let Some(value) = area { self.midi_port.set_multitouch_area(value); }
-            if area.is_some() || self.bow_mode != BowModeView::PadHold {
-                self.pfp.surface.multitouch_area = area;
+        if let Some(value) = area {
+            if area != self.pfp.surface.multitouch_area || !self.pfp.surface.multitouch_emitted[1] {
+                self.midi_port.set_multitouch_area(value);
+                self.pfp.surface.multitouch_area = Some(value);
+                self.pfp.surface.multitouch_emitted[1] = true;
             }
         }
     }
@@ -1838,31 +1837,37 @@ mod tests {
     }
 
     #[test]
-    fn pad_hold_retains_multitouch_values_when_contact_count_changes() {
-        let (mut instrument, out) = setup(BowModeView::PadHold);
-        instrument.set_multitouch_guard(0).unwrap();
-        for (ms, contacts) in [
-            (0, vec![(0.0, 0.0), (1.0, 0.0), (0.0, 1.0)]),
-            (1, vec![(0.0, 0.0), (1.0, 0.0)]),
-            (2, vec![(0.0, 0.0)]),
-        ] {
-            instrument.process_touchpad(TouchpadFrame { contact_ids: Vec::new(),
-                position: Some((0.5, 0.5)), contacts, at: Duration::from_millis(ms),
-            }).unwrap();
+    fn all_touch_modes_retain_multitouch_values_when_contact_count_changes() {
+        for mode in [BowModeView::Bow, BowModeView::Pad, BowModeView::Guitar, BowModeView::PadHold] {
+            let (mut instrument, out) = setup(mode);
+            instrument.set_multitouch_guard(0).unwrap();
+            for (ms, contacts) in [
+                (0, vec![(0.0, 0.0), (1.0, 0.0), (0.0, 1.0)]),
+                (1, vec![(0.0, 0.0), (1.0, 0.0)]),
+                (2, vec![(0.0, 0.0)]),
+            ] {
+                instrument.process_touchpad(TouchpadFrame { contact_ids: Vec::new(),
+                    position: Some((0.5, 0.5)), contacts, at: Duration::from_millis(ms),
+                }).unwrap();
+            }
+            pad(&mut instrument, None, 3);
+            let events = out.multitouch();
+            assert!(events.iter().any(|event| matches!(event, MultitouchOutput::Area(_))));
+            assert!(events.iter().any(|event| matches!(event, MultitouchOutput::Distance(_))));
+            assert!(!events.iter().any(|event| matches!(event,
+                MultitouchOutput::ResetDistance | MultitouchOutput::ResetArea)), "{mode:?}");
+            let view = instrument.view_model();
+            assert_eq!(view.multitouch_distance, Some(127));
+            assert_eq!(view.multitouch_area, Some(64));
+            pad(&mut instrument, Some((0.2, 0.3)), 4);
+            pad(&mut instrument, None, 5);
+            assert!(out.multitouch().is_empty(), "{mode:?}");
+            assert_eq!((instrument.multitouch_distance(), instrument.multitouch_area()), (Some(127), Some(64)));
+            instrument.reset_touchpad_touch();
+            assert_eq!(out.multitouch(), [MultitouchOutput::ResetDistance, MultitouchOutput::ResetArea]);
+            let view = instrument.view_model();
+            assert_eq!((view.multitouch_distance, view.multitouch_area), (None, None));
         }
-        pad(&mut instrument, None, 3);
-        let events = out.multitouch();
-        assert!(events.iter().any(|event| matches!(event, MultitouchOutput::Area(_))));
-        assert!(events.iter().any(|event| matches!(event, MultitouchOutput::Distance(_))));
-        assert!(!events.iter().any(|event| matches!(event,
-            MultitouchOutput::ResetDistance | MultitouchOutput::ResetArea)));
-        let view = instrument.view_model();
-        assert_eq!(view.multitouch_distance, Some(127));
-        assert_eq!(view.multitouch_area, Some(64));
-        instrument.reset_touchpad_touch();
-        assert_eq!(out.multitouch(), [MultitouchOutput::ResetDistance, MultitouchOutput::ResetArea]);
-        let view = instrument.view_model();
-        assert_eq!((view.multitouch_distance, view.multitouch_area), (None, None));
     }
 
     #[test]
@@ -1891,11 +1896,7 @@ mod tests {
             instrument.tick_pfp(Duration::from_millis(359));
             assert!(out.multitouch().is_empty());
             instrument.tick_pfp(Duration::from_millis(360));
-            assert_eq!(out.multitouch(), if mode == BowModeView::PadHold {
-                vec![MultitouchOutput::Area(127)]
-            } else {
-                vec![MultitouchOutput::ResetDistance, MultitouchOutput::Area(127)]
-            });
+            assert_eq!(out.multitouch(), [MultitouchOutput::Area(127)]);
             instrument.process_touchpad(frame(vec![(0.0, 0.0), (1.0, 0.0), (0.0, 1.0)], 361)).unwrap();
             assert_eq!(out.multitouch(), [MultitouchOutput::Area(64)]);
             assert!(out.notes().is_empty());
@@ -2195,8 +2196,8 @@ mod tests {
             instrument.process_touchpad(frame(vec![(0.0, 0.0), (1.0, 1.0)], 10)).unwrap();
             assert_eq!(out.multitouch(), [Distance(127)], "Distances above 1 are clipped");
             instrument.process_touchpad(frame(vec![(0.0, 0.0), (1.0, 1.0), (0.0, 1.0), (1.0, 0.0), (0.5, 0.5)], 20)).unwrap();
-            assert_eq!(out.multitouch(), [ResetDistance, Area(127)]);
-            assert_eq!((instrument.view_model().multitouch_distance, instrument.view_model().multitouch_area), (None, Some(127)));
+            assert_eq!(out.multitouch(), [Area(127)]);
+            assert_eq!((instrument.view_model().multitouch_distance, instrument.view_model().multitouch_area), (Some(127), Some(127)));
             instrument.process_touchpad(frame(vec![(0.0, 0.0), (1.0, 0.0), (0.0, 1.0)], 30)).unwrap();
             assert_eq!(out.multitouch(), [Area(64)]);
             instrument.process_touchpad(frame(vec![(0.0, 0.0), (0.5, 0.5), (1.0, 1.0)], 40)).unwrap();
@@ -2206,13 +2207,13 @@ mod tests {
             instrument.process_touchpad(TouchpadFrame { contact_ids: Vec::new(),
                 position: None, contacts: vec![(0.0, 0.0), (0.3, 0.4)], at: Duration::from_millis(50),
             }).unwrap();
-            assert_eq!(out.multitouch(), [ResetDistance, ResetArea, Distance(64)]);
+            assert_eq!(out.multitouch(), [Distance(64)]);
             assert_eq!(out.notes(), [(60, 0)], "Losing the musical contact does not transfer note ownership");
             instrument.process_touchpad(TouchpadFrame { contact_ids: Vec::new(),
                 position: None, contacts: Vec::new(), at: Duration::from_millis(60),
             }).unwrap();
-            assert_eq!(out.multitouch(), [ResetDistance]);
-            assert_eq!((instrument.multitouch_distance(), instrument.multitouch_area()), (None, None));
+            assert!(out.multitouch().is_empty());
+            assert_eq!((instrument.multitouch_distance(), instrument.multitouch_area()), (Some(64), Some(0)));
             instrument.process_touchpad(frame(vec![(0.0, 0.0), (0.3, 0.4)], 70)).unwrap();
             out.take();
             out.multitouch();

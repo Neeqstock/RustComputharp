@@ -47,8 +47,10 @@ impl KeyboardCapture {
         let repeated = self.held.contains(&key);
         let selector_key = (event.device_name.clone(), 0xA3);
         let selector = self.held.contains(&selector_key) && !self.blocked.contains(&selector_key);
-        let control_key = (event.device_name.clone(), 0xA2);
-        let control = self.held.contains(&control_key) && !self.blocked.contains(&control_key);
+        let shift = [0xA0, 0xA1].into_iter().any(|code| {
+            let key = (event.device_name.clone(), code);
+            self.held.contains(&key) && !self.blocked.contains(&key)
+        });
         if down {
             if !repeated { self.held.push(key.clone()); }
         } else {
@@ -70,17 +72,16 @@ impl KeyboardCapture {
         }
         if event.key_code == 0x1B {
             if focused && down && !repeated {
-                if selector {
+                if selector && shift {
                     self.background = !self.background;
                     let message = if self.background {
-                        "Keyboard background capture ON (SEL + Esc to disable)"
+                        "Keyboard background capture ON (SEL + Shift + Esc to disable)"
                     } else {
                         "Keyboard background capture OFF"
                     };
                     eprintln!("{message}");
                     instrument.set_console_message(Some(message.into()));
-                } else if control {
-                    instrument.consume_drone_shortcut(&event.device_name);
+                } else if selector {
                     instrument.toggle_transparency();
                 } else if instrument.console_editing() {
                     instrument.console_edit_key(EditKey::Cancel);
@@ -1849,8 +1850,8 @@ mod tests {
     }
 
     #[test]
-    fn control_escape_toggles_and_saves_transparency_without_triggering_drone() {
-        let directory = std::env::temp_dir().join(format!("computharp-control-escape-{}", std::process::id()));
+    fn selector_escape_toggles_and_saves_transparency() {
+        let directory = std::env::temp_dir().join(format!("computharp-selector-escape-{}", std::process::id()));
         std::fs::create_dir(&directory).unwrap();
         let path = directory.join("settings.conf");
         let mut app = test_app(sounding_touchpad_mode(Arc::default(), BowModeView::Off));
@@ -1860,16 +1861,17 @@ mod tests {
         display.background_transparency = 35;
         instrument.set_keyboard_display(display);
         let events = vec![
-            event("keyboard", 0xA2, KeyPressState::Down),
+            event("keyboard", 0xA3, KeyPressState::Down),
             event("keyboard", 0x1B, KeyPressState::Down),
             event("keyboard", 0x1B, KeyPressState::Down),
-            event("keyboard", 0xA2, KeyPressState::Up),
+            event("keyboard", 0xA3, KeyPressState::Up),
             event("keyboard", 0x1B, KeyPressState::Up),
         ];
         process_input_with_capture(instrument, &mut FakeInput(events), &mut app.console_repeat,
             Duration::ZERO, Some((&mut app.keyboard_capture, true)));
         assert!(!instrument.console_active());
         assert!(instrument.drone_notes.is_empty());
+        assert!(!app.keyboard_capture.background);
         display.transparency_enabled = false;
         assert_eq!(instrument.keyboard_display(), display);
         app.apply_console_events();
@@ -1881,10 +1883,10 @@ mod tests {
         assert!(!instrument.drone_notes.is_empty(), "A later ordinary Ctrl release still activates the drone");
         instrument.set_console_active(true);
         let events = vec![
-            event("keyboard", 0xA2, KeyPressState::Down),
+            event("keyboard", 0xA3, KeyPressState::Down),
             event("keyboard", 0x1B, KeyPressState::Down),
             event("keyboard", 0x1B, KeyPressState::Up),
-            event("keyboard", 0xA2, KeyPressState::Up),
+            event("keyboard", 0xA3, KeyPressState::Up),
         ];
         process_input_with_capture(instrument, &mut FakeInput(events), &mut app.console_repeat,
             Duration::ZERO, Some((&mut app.keyboard_capture, true)));
@@ -1898,7 +1900,7 @@ mod tests {
     }
 
     #[test]
-    fn selector_escape_toggles_background_keyboard_capture_without_toggling_menu() {
+    fn selector_shift_escape_toggles_background_keyboard_capture_without_toggling_menu() {
         let messages = Arc::new(Mutex::new(Vec::new()));
         let mut instrument = sounding_touchpad_mode(messages.clone(), BowModeView::Off);
         instrument.release_keyboard_input();
@@ -1907,27 +1909,54 @@ mod tests {
         let menu = instrument.console_view();
         let mut capture = KeyboardCapture::default();
         let mut repeat = ConsoleRepeat::default();
-        for key in [0xA3, 0x1B, 0x1B] {
+        for key in [0xA3, 0xA0, 0x1B, 0x1B] {
             process_input_with_capture(&mut instrument, &mut FakeInput(vec![event("keyboard", key, KeyPressState::Down)]),
                 &mut repeat, Duration::ZERO, Some((&mut capture, true)));
         }
         assert!(capture.background);
+        assert!(instrument.keyboard_display().transparency_enabled);
         assert!(instrument.console_active());
         assert_eq!(instrument.console_view().breadcrumb, menu.breadcrumb);
         assert_eq!(instrument.console_view().cursor, menu.cursor);
         instrument.set_console_active(false);
         messages.lock().unwrap().clear();
         process_input_with_capture(&mut instrument, &mut FakeInput(vec![
-            event("keyboard", 0x1B, KeyPressState::Up), event("keyboard", 0xA3, KeyPressState::Up),
+            event("keyboard", 0x1B, KeyPressState::Up), event("keyboard", 0xA0, KeyPressState::Up),
+            event("keyboard", 0xA3, KeyPressState::Up),
             event("keyboard", 0x58, KeyPressState::Down), event("keyboard", 0x58, KeyPressState::Up),
         ]), &mut repeat, Duration::ZERO, Some((&mut capture, false)));
         assert_eq!(*messages.lock().unwrap(), [(61, 127), (61, 0)]);
-        for key in [0xA3, 0x1B] {
+        for key in [0xA3, 0xA1, 0x1B] {
             process_input_with_capture(&mut instrument, &mut FakeInput(vec![event("keyboard", key, KeyPressState::Down)]),
                 &mut repeat, Duration::ZERO, Some((&mut capture, true)));
         }
         assert!(!capture.background);
         assert!(!instrument.console_active());
+        assert!(instrument.keyboard_display().transparency_enabled);
+    }
+
+    #[test]
+    fn left_control_and_other_keyboards_do_not_trigger_selector_escape() {
+        let mut instrument = sounding_touchpad_mode(Arc::default(), BowModeView::Off);
+        let mut capture = KeyboardCapture::default();
+        let mut repeat = ConsoleRepeat::default();
+        process_input_with_capture(&mut instrument, &mut FakeInput(vec![
+            event("keyboard", 0xA2, KeyPressState::Down),
+            event("keyboard", 0x1B, KeyPressState::Down),
+            event("keyboard", 0x1B, KeyPressState::Up),
+            event("keyboard", 0xA2, KeyPressState::Up),
+        ]), &mut repeat, Duration::ZERO, Some((&mut capture, true)));
+        assert!(instrument.console_active());
+        assert!(instrument.keyboard_display().transparency_enabled);
+        process_input_with_capture(&mut instrument, &mut FakeInput(vec![
+            event("keyboard", 0xA3, KeyPressState::Down),
+            event("other", 0x1B, KeyPressState::Down),
+            event("other", 0x1B, KeyPressState::Up),
+            event("keyboard", 0xA3, KeyPressState::Up),
+        ]), &mut repeat, Duration::ZERO, Some((&mut capture, true)));
+        assert!(!instrument.console_active());
+        assert!(instrument.keyboard_display().transparency_enabled);
+        assert!(!capture.background);
     }
 
     #[test]
