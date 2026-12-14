@@ -294,6 +294,7 @@ pub fn load(path: &Path) -> Result<Option<Settings>, String> {
         let mut keyboard_profile = None;
         let mut keyboard_legends = None;
         let mut transparency = [None; 4];
+        let mut transparency_enabled = None;
         let mut scale_root = None;
         let mut scale_mode = None;
         let mut h_rule = None;
@@ -389,6 +390,9 @@ pub fn load(path: &Path) -> Result<Option<Settings>, String> {
                     let value = value.trim().parse::<u8>().map_err(|_| format!("Invalid {key}"))?;
                     if value > 100 { return Err(format!("Invalid {key}")); }
                     transparency[index] = Some(value);
+                }
+                "transparency_enabled" if transparency_enabled.is_none() => {
+                    transparency_enabled = Some(value.trim().parse::<bool>().map_err(|_| "Invalid transparency switch")?);
                 }
                 "scale_root" if scale_root.is_none() => {
                     let value = value.trim();
@@ -570,6 +574,7 @@ pub fn load(path: &Path) -> Result<Option<Settings>, String> {
                 screen_transparency: transparency[1].unwrap_or_default(),
                 key_transparency: transparency[2].unwrap_or_default(),
                 colored_key_transparency: transparency[3].unwrap_or(transparency[2].unwrap_or_default()),
+                transparency_enabled: transparency_enabled.unwrap_or(true),
             },
             scale_root: scale_root.unwrap_or(None),
             scale_mode: scale_mode.unwrap_or(ScaleCodes::Maj),
@@ -709,6 +714,7 @@ pub fn save(path: &Path, settings: Settings) -> Result<(), String> {
             writeln!(file, "background_transparency={}\nscreen_transparency={}\nkey_transparency={}\ncolored_key_transparency={}",
                 settings.keyboard_display.background_transparency, settings.keyboard_display.screen_transparency,
                 settings.keyboard_display.key_transparency, settings.keyboard_display.colored_key_transparency)?;
+            writeln!(file, "transparency_enabled={}", settings.keyboard_display.transparency_enabled)?;
             writeln!(file, "scale_root={}\nscale_mode={}",
                 settings.scale_root.map_or_else(|| "off".into(), |root| (root as u8).to_string()),
                 settings.scale_mode.key())?;
@@ -871,6 +877,7 @@ mod tests {
                 screen_transparency: 50,
                 key_transparency: 100,
                 colored_key_transparency: 35,
+                transparency_enabled: false,
             },
             touchpad: TouchpadSettings { sensitivity: 2.4, smoothing_ms: 300, border_deadzone_percent: 10, multitouch_guard_ms: 250 },
             expression_hz: 20,

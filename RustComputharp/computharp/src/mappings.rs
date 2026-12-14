@@ -69,6 +69,8 @@ struct Configuration {
     key_transparency: u8,
     #[serde(default, deserialize_with = "present_u8", skip_serializing_if = "Option::is_none")]
     colored_key_transparency: Option<u8>,
+    #[serde(default = "default_transparency_enabled")]
+    transparency_enabled: bool,
     scale_root: Option<u8>,
     scale_mode: String,
     h_rule: i32,
@@ -93,6 +95,7 @@ struct Surface {
 
 fn default_multitouch_guard_ms() -> u16 { TouchpadSettings::default().multitouch_guard_ms }
 fn default_multitouch_enabled() -> [bool; 2] { [true; 2] }
+fn default_transparency_enabled() -> bool { true }
 
 fn present_u8<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<u8>, D::Error> {
     u8::deserialize(deserializer).map(Some)
@@ -236,6 +239,7 @@ fn encode(name: &str, settings: &Settings, complete: bool) -> Result<String, Str
             screen_transparency: settings.keyboard_display.screen_transparency,
             key_transparency: settings.keyboard_display.key_transparency,
             colored_key_transparency: Some(settings.keyboard_display.colored_key_transparency),
+            transparency_enabled: settings.keyboard_display.transparency_enabled,
             scale_root: settings.scale_root.map(|root| root as u8),
             scale_mode: settings.scale_mode.key().into(),
             h_rule: settings.h_rule,
@@ -353,6 +357,7 @@ fn read_mapping(path: &Path) -> Result<(String, Settings, bool), String> {
             screen_transparency: config.screen_transparency,
             key_transparency: config.key_transparency,
             colored_key_transparency: config.colored_key_transparency.unwrap_or(config.key_transparency),
+            transparency_enabled: config.transparency_enabled,
         };
         settings.scale_root = match config.scale_root {
             Some(root) if root < AbsNotes::COUNT as u8 => Some(AbsNotes::from_index(root)),
@@ -546,7 +551,7 @@ mod tests {
                 color_saturation: 42, color_scheme: KeyColorScheme::Neutral,
                 profile: KeyboardProfile::Tkl, legends: KeyboardLegends::Us,
                 background_transparency: 25, screen_transparency: 50, key_transparency: 100,
-                colored_key_transparency: 30 },
+                colored_key_transparency: 30, transparency_enabled: false },
             guitar_voicing: GuitarVoicing::FullPolyphony,
             touchpad: TouchpadSettings { sensitivity: 2.4, smoothing_ms: 300, border_deadzone_percent: 10, multitouch_guard_ms: 250 },
             expression_hz: 45,

@@ -285,6 +285,7 @@ enum Row {
     ScreenTransparency,
     KeyTransparency,
     ColoredKeyTransparency,
+    TransparencyEnabled,
     MultiplayerMenu,
     MultiplayerEnabled,
     PlayerOneMode,
@@ -655,7 +656,7 @@ impl Instrument {
                 Row::NumpadCardsMenu,
             ],
             ConsoleScreen::Appearance => vec![Row::BackgroundTransparency, Row::ScreenTransparency,
-                Row::KeyTransparency, Row::ColoredKeyTransparency],
+                Row::KeyTransparency, Row::ColoredKeyTransparency, Row::TransparencyEnabled],
             ConsoleScreen::Multiplayer => vec![
                 Row::MultiplayerEnabled, Row::PlayerOneMode, Row::PlayerOneChannel,
                 Row::PlayerTwoMode, Row::PlayerTwoChannel,
@@ -911,7 +912,7 @@ impl Instrument {
                     self.console_adjust(1);
                 }
                 Some(Row::XOutput | Row::MappingSource | Row::InvertX | Row::InvertY | Row::Layout | Row::KeyLabels | Row::KeyAlignment
-                    | Row::KeyProfile | Row::KeyLegends | Row::KeySaturation | Row::KeyColors) => {
+                    | Row::KeyProfile | Row::KeyLegends | Row::KeySaturation | Row::KeyColors | Row::TransparencyEnabled) => {
                     self.console_adjust(1);
                 }
                 Some(Row::Input) => {
@@ -1262,6 +1263,11 @@ impl Instrument {
                 }
                 true
             }
+            Row::TransparencyEnabled => {
+                self.keyboard_display.transparency_enabled = !self.keyboard_display.transparency_enabled;
+                self.console.events.push(ConsoleEvent::SettingsChanged);
+                true
+            }
             Row::KeyColors => {
                 let schemes = crate::view_model::KeyColorScheme::ALL;
                 let current = schemes.iter().position(|scheme| *scheme == self.keyboard_display.color_scheme).unwrap_or(0);
@@ -1544,6 +1550,7 @@ impl Instrument {
                     Row::ScreenTransparency => entry("Screens", Some(format!("{}%", self.keyboard_display.screen_transparency)), true, false),
                     Row::KeyTransparency => entry("Black keys", Some(format!("{}%", self.keyboard_display.key_transparency)), true, false),
                     Row::ColoredKeyTransparency => entry("Colored keys", Some(format!("{}%", self.keyboard_display.colored_key_transparency)), true, false),
+                    Row::TransparencyEnabled => entry("Transparency", Some(if self.keyboard_display.transparency_enabled { "on" } else { "off" }.into()), true, false),
                     Row::MultiplayerMenu => entry("Multiplayer", None, false, false),
                     Row::NumpadMenu => entry("Numpad MIDI", None, false, false),
                     Row::NumpadCardsMenu => entry("Keypad cards", None, false, false),
@@ -1909,6 +1916,7 @@ impl Row {
             Self::ScreenTransparency => "Screen transparency",
             Self::KeyTransparency => "Key transparency",
             Self::ColoredKeyTransparency => "Colored key transparency",
+            Self::TransparencyEnabled => "Transparency",
             Self::MultiplayerMenu | Self::MultiplayerEnabled => "Multiplayer",
             Self::NumpadMenu => "Numpad MIDI", Self::NumpadPlayer => "Keyboard",
             Self::NumpadRoutingMenu => "Numpad routing & look",
