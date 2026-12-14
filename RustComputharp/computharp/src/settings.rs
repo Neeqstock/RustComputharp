@@ -46,6 +46,7 @@ pub struct Settings {
     pub h_rule: i32,
     pub v_rule: i32,
     pub row_offsets: [i32; ROW_COUNT],
+    pub saved_layouts: Vec<SavedLayoutSetting>,
     pub primary_keyboard_device: Option<String>,
     pub secondary_keyboard_device: Option<String>,
     pub multiplayer_enabled: bool,
@@ -60,6 +61,25 @@ pub struct Settings {
     pub keyboard_transposes: [i32; 2],
     pub midi_input: MidiInputSetting,
     pub midi_outputs: Option<MidiOutputs>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SavedLayoutSetting {
+    pub name: String,
+    pub h_rule: i32,
+    pub v_rule: i32,
+}
+
+impl From<computharp_core::layout::SavedLayout> for SavedLayoutSetting {
+    fn from(layout: computharp_core::layout::SavedLayout) -> Self {
+        Self { name: layout.name, h_rule: layout.h_rule, v_rule: layout.v_rule }
+    }
+}
+
+impl From<SavedLayoutSetting> for computharp_core::layout::SavedLayout {
+    fn from(layout: SavedLayoutSetting) -> Self {
+        Self { name: layout.name, h_rule: layout.h_rule, v_rule: layout.v_rule }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -256,6 +276,7 @@ impl Default for Settings {
             h_rule: 1,
             v_rule: 3,
             row_offsets: [0; ROW_COUNT],
+            saved_layouts: Vec::new(),
             primary_keyboard_device: None,
             secondary_keyboard_device: None,
             multiplayer_enabled: false,
@@ -321,6 +342,7 @@ pub fn load(path: &Path) -> Result<Option<Settings>, String> {
         let mut h_rule = None;
         let mut v_rule = None;
         let mut row_offsets = None;
+        let mut saved_layouts = None;
         let mut primary_keyboard_device = None;
         let mut secondary_keyboard_device = None;
         let mut primary_keyboard_device_seen = false;
@@ -446,6 +468,10 @@ pub fn load(path: &Path) -> Result<Option<Settings>, String> {
                 "row_offsets" if row_offsets.is_none() => {
                     row_offsets = Some(serde_json::from_str::<[i32; ROW_COUNT]>(value.trim())
                         .map_err(|error| format!("Invalid row offsets: {error}"))?);
+                }
+                "saved_layouts" if saved_layouts.is_none() => {
+                    saved_layouts = Some(serde_json::from_str::<Vec<SavedLayoutSetting>>(value.trim())
+                        .map_err(|error| format!("Invalid saved layouts: {error}"))?);
                 }
                 "keyboard_primary_device" if !primary_keyboard_device_seen => {
                     primary_keyboard_device_seen = true;
@@ -614,6 +640,7 @@ pub fn load(path: &Path) -> Result<Option<Settings>, String> {
             h_rule,
             v_rule,
             row_offsets,
+            saved_layouts: saved_layouts.unwrap_or_default(),
             primary_keyboard_device,
             secondary_keyboard_device,
             multiplayer_enabled: multiplayer_enabled.unwrap_or(false),
@@ -646,6 +673,8 @@ pub(crate) fn validate(settings: &Settings) -> Result<(), String> {
     validate_rate(settings.expression_hz)?;
     validate_rules(settings.h_rule, settings.v_rule)?;
     validate_row_offsets(settings.row_offsets)?;
+    computharp_core::layout::validate_saved_layouts(
+        &settings.saved_layouts.iter().cloned().map(Into::into).collect::<Vec<_>>())?;
     validate_deck_routing(&settings.deck(), settings.output_mappings, settings.multiplayer_enabled || cfg!(target_os = "linux"),
         if settings.multiplayer_enabled { settings.player_channels } else { [1, 1] }, &settings.numpad_routes.clone().map(Into::into))?;
     for route in &settings.numpad_routes {
@@ -759,6 +788,8 @@ pub fn save(path: &Path, settings: Settings) -> Result<(), String> {
                 settings.scale_mode.key())?;
             writeln!(file, "h_rule={}\nv_rule={}", settings.h_rule, settings.v_rule)?;
             writeln!(file, "row_offsets={}", serde_json::to_string(&settings.row_offsets)
+                .map_err(io::Error::other)?)?;
+            writeln!(file, "saved_layouts={}", serde_json::to_string(&settings.saved_layouts)
                 .map_err(io::Error::other)?)?;
             writeln!(file, "keyboard_primary_device={}\nkeyboard_secondary_device={}",
                 settings.primary_keyboard_device.as_deref().unwrap_or(""),
@@ -966,6 +997,7 @@ mod tests {
             h_rule: -2,
             v_rule: -5,
             row_offsets: [-12, -1, 0, 1, 12],
+            saved_layouts: vec![SavedLayoutSetting { name: "My thirds".into(), h_rule: 2, v_rule: 3 }],
             primary_keyboard_device: Some("/dev/input/by-id/keyboard-primary".into()),
             secondary_keyboard_device: Some("/dev/input/by-id/keyboard-secondary".into()),
             ..Settings::default()
@@ -1002,6 +1034,7 @@ mod tests {
         assert_eq!(loaded.scale_mode, settings.scale_mode);
         assert_eq!((loaded.h_rule, loaded.v_rule), (-2, -5));
         assert_eq!(loaded.row_offsets, settings.row_offsets);
+        assert_eq!(loaded.saved_layouts, settings.saved_layouts);
         assert_eq!(loaded.primary_keyboard_device, settings.primary_keyboard_device);
         assert_eq!(loaded.secondary_keyboard_device, settings.secondary_keyboard_device);
         for mode in ScaleCodes::ALL {
@@ -1118,6 +1151,8 @@ mod tests {
             "sensitivity=2\nsmoothing_ms=80\nrow_offsets=[0,0]",
             "sensitivity=2\nsmoothing_ms=80\nrow_offsets=[0,0,0,0,0]\nrow_offsets=[0,0,0,0,0]",
             "sensitivity=2\nsmoothing_ms=80\nh_rule=1\nh_rule=2",
+            "sensitivity=2\nsmoothing_ms=80\nsaved_layouts=[{\"name\":\"bad\",\"h_rule\":0,\"v_rule\":3}]",
+            "sensitivity=2\nsmoothing_ms=80\nsaved_layouts=[{\"name\":\"Computharp\",\"h_rule\":2,\"v_rule\":3}]",
             "sensitivity=2\nsmoothing_ms=80\nscale_root=0\nscale_root=1",
             "sensitivity=2\nsmoothing_ms=80\nkeyboard_primary_device=keyboard\nkeyboard_secondary_device=keyboard",
         ] {

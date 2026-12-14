@@ -32,6 +32,7 @@ pub struct Instrument {
     pub h_rule: i32,
     pub v_rule: i32,
     pub row_offsets: [i32; ROW_COUNT],
+    saved_layouts: Vec<layout::SavedLayout>,
     pub scale: Option<Scale>,
     pub last_note: Option<MidiNotes>,
     pub bow_mode: BowModeView,
@@ -118,6 +119,7 @@ impl Instrument {
             h_rule: 1,
             v_rule: 3,
             row_offsets: [0; ROW_COUNT],
+            saved_layouts: Vec::new(),
             scale: None,
             last_note: None,
             bow_mode: BowModeView::Off,
@@ -353,6 +355,28 @@ impl Instrument {
         if self.shortcut_keys.contains(&shortcut) {
             self.set_key_state(id, key_code, state);
             if state == KeyPressState::Up { self.shortcut_keys.retain(|key| *key != shortcut); }
+            return true;
+        }
+        if state == KeyPressState::Down && matches!(key_code, 0x6B | 0x6D)
+            && id != KeyboardId::NaK && !self.console.active
+            && self.find_key(id, key_code).is_some_and(|(_, _, previous)| previous == KeyPressState::Up)
+            && [0xA2, 0xA3].iter().any(|&code| self.find_key(id, code).is_some_and(|(_, _, state)| state == KeyPressState::Down))
+            && [0xA0, 0xA1].iter().any(|&code| self.find_key(id, code).is_some_and(|(_, _, state)| state == KeyPressState::Down))
+        {
+            self.shortcut_keys.push(shortcut);
+            if self.find_key(id, 0xA2).is_some_and(|(_, _, state)| state == KeyPressState::Down)
+                && !self.shortcut_keys.contains(&(id, 0xA2))
+            {
+                self.shortcut_keys.push((id, 0xA2));
+            }
+            self.set_key_state(id, key_code, state);
+            match self.cycle_layout(if key_code == 0x6B { 1 } else { -1 }) {
+                Ok(()) => self.console.events.push(console::ConsoleEvent::SettingsChanged),
+                Err(error) => {
+                    eprintln!("{error}");
+                    self.set_console_message(Some(error));
+                }
+            }
             return true;
         }
         if key_code == 0xA5 && state == KeyPressState::Down && selector
@@ -917,6 +941,43 @@ fn rebuild_note_keys(keyboard: &mut Keyboard, master_pitch: i32, h: i32, v: i32,
 }
 
 impl Instrument {
+    pub fn saved_layouts(&self) -> &[layout::SavedLayout] { &self.saved_layouts }
+
+    pub fn set_saved_layouts(&mut self, layouts: Vec<layout::SavedLayout>) -> Result<(), String> {
+        layout::validate_saved_layouts(&layouts)?;
+        self.saved_layouts = layouts;
+        Ok(())
+    }
+
+    pub fn layouts(&self) -> Vec<layout::SavedLayout> {
+        let mut layouts = layout::builtin_layouts();
+        layouts.extend_from_slice(&self.saved_layouts);
+        layouts
+    }
+
+    pub fn save_layout(&mut self, name: String) -> Result<(), String> {
+        let mut layouts = self.saved_layouts.clone();
+        layouts.push(layout::SavedLayout { name, h_rule: self.h_rule, v_rule: self.v_rule });
+        self.set_saved_layouts(layouts)
+    }
+
+    pub(crate) fn next_layout(&self, direction: i32) -> layout::SavedLayout {
+        let layouts = self.layouts();
+        let current = layouts.iter().position(|layout| (layout.h_rule, layout.v_rule) == (self.h_rule, self.v_rule))
+            .map_or(if direction > 0 { -1 } else { layouts.len() as i32 }, |index| index as i32);
+        layouts[(current + direction.signum()).rem_euclid(layouts.len() as i32) as usize].clone()
+    }
+
+    pub fn cycle_layout(&mut self, direction: i32) -> Result<(), String> {
+        let selected = self.next_layout(direction);
+        self.set_rules(selected.h_rule, selected.v_rule)
+    }
+
+    pub fn layout_name(&self) -> String {
+        self.saved_layouts.iter().find(|layout| (layout.h_rule, layout.v_rule) == (self.h_rule, self.v_rule))
+            .map_or_else(|| self.layout_preset().name().into(), |layout| layout.name.clone())
+    }
+
     pub fn layout_preset(&self) -> LayoutPreset {
         if self.row_offsets == [0; ROW_COUNT] {
             LayoutPreset::from_rules(self.h_rule, self.v_rule)
@@ -1064,7 +1125,7 @@ impl Instrument {
                 }).collect(),
             },
             layout_preset: self.layout_preset(),
-            layout_name: self.layout_preset().name().to_string(),
+            layout_name: self.layout_name(),
             last_note: self.last_note,
             scale: self.scale.map(|s| ScaleView {
                 root: s.root,
@@ -1087,6 +1148,7 @@ impl Instrument {
                 self.midi_port.get_device_name_for_source(ControlSource::Pmp),
             ]),
             master_pitch: self.master_pitch,
+            numpad_programs: self.numpad_programs(),
             h_rule: self.h_rule,
             v_rule: self.v_rule,
         }

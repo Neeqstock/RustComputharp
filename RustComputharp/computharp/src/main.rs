@@ -399,6 +399,7 @@ impl ComputharpApp {
             instrument.secondary_keyboard.transp = settings.keyboard_transposes[1];
             instrument.set_scale_selection(settings.scale_root, settings.scale_mode);
             instrument.set_layout(settings.h_rule, settings.v_rule, settings.row_offsets)?;
+            instrument.set_saved_layouts(settings.saved_layouts.clone().into_iter().map(Into::into).collect())?;
             instrument.configure_touchpad(settings.touchpad)?;
             instrument.set_expression_rate(settings.expression_hz)?;
             for ((mode, source), mapping) in Mode::MAPPING_SLOTS.into_iter().zip(settings.output_mappings) {
@@ -456,6 +457,7 @@ impl ComputharpApp {
             h_rule: instrument.h_rule,
             v_rule: instrument.v_rule,
             row_offsets: instrument.row_offsets,
+            saved_layouts: instrument.saved_layouts().iter().cloned().map(Into::into).collect(),
             primary_keyboard_device: instrument.primary_keyboard.raw_device_name.clone(),
             secondary_keyboard_device: instrument.secondary_keyboard.raw_device_name.clone(),
             touchpad: instrument.touchpad_settings(),
@@ -506,6 +508,7 @@ impl ComputharpApp {
                         settings.h_rule = current.h_rule;
                         settings.v_rule = current.v_rule;
                         settings.row_offsets = current.row_offsets;
+                        settings.saved_layouts = current.saved_layouts;
                         settings.primary_keyboard_device = current.primary_keyboard_device;
                         settings.secondary_keyboard_device = current.secondary_keyboard_device;
                         settings.multiplayer_enabled = current.multiplayer_enabled;
@@ -843,7 +846,11 @@ impl ComputharpApp {
             }
         }
         if reset {
-            if let Err(error) = self.apply_settings(settings::Settings::default()) {
+            let mut defaults = settings::Settings::default();
+            if let Some(instrument) = &self.instrument {
+                defaults.saved_layouts = instrument.saved_layouts().iter().cloned().map(Into::into).collect();
+            }
+            if let Err(error) = self.apply_settings(defaults) {
                 self.settings_error(error);
             } else {
                 let pfp_error = self.instrument.as_mut()
@@ -3338,6 +3345,51 @@ mod tests {
         assert_eq!(notes(&instrument), (MidiNotes::from_pitch_value(60), MidiNotes::from_pitch_value(74)));
         instrument.secondary_keyboard.octave = 10;
         assert_eq!(notes(&instrument).1, None);
+    }
+
+    #[test]
+    fn saved_hv_layouts_survive_reopening_shortcuts_and_general_reset() {
+        use computharp_core::console::{ConsoleKey, EditKey};
+        let directory = std::env::temp_dir().join(format!("computharp-saved-layouts-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("touchpad.conf");
+        let mut app = test_app(sounding_touchpad(Arc::default()));
+        app.restore_settings(path.clone());
+        let instrument = app.instrument.as_mut().unwrap();
+        instrument.set_rules(2, 3).unwrap();
+        instrument.set_console_active(true);
+        instrument.console_input(ConsoleKey::Digit(6));
+        instrument.console_input(ConsoleKey::Digit(7));
+        for c in "My thirds".chars() { instrument.console_edit_key(EditKey::Char(c)); }
+        instrument.console_edit_key(EditKey::Enter);
+        app.apply_console_events();
+        assert_eq!(settings::load(&path).unwrap().unwrap().saved_layouts[0].name, "My thirds");
+
+        let mut reopened = test_app(sounding_touchpad(Arc::default()));
+        reopened.restore_settings(path.clone());
+        let instrument = reopened.instrument.as_mut().unwrap();
+        assert_eq!(instrument.layout_name(), "My thirds");
+        instrument.set_rules(4, -1).unwrap();
+        for code in [0xA2, 0xA0, 0x6B] {
+            instrument.process_key_event("keyboard", code, KeyPressState::Down);
+        }
+        for code in [0x6B, 0xA0, 0xA2] {
+            instrument.process_key_event("keyboard", code, KeyPressState::Up);
+        }
+        reopened.apply_console_events();
+        let saved = settings::load(&path).unwrap().unwrap();
+        assert_eq!((saved.h_rule, saved.v_rule), (2, 3));
+        assert_eq!(saved.saved_layouts.len(), 1);
+        let instrument = reopened.instrument.as_mut().unwrap();
+        instrument.set_console_active(true);
+        instrument.console_input(ConsoleKey::Digit(9));
+        instrument.console_input(ConsoleKey::Digit(2));
+        reopened.apply_console_events();
+        let saved = settings::load(&path).unwrap().unwrap();
+        assert_eq!((saved.h_rule, saved.v_rule), (1, 3));
+        assert_eq!(saved.saved_layouts[0].name, "My thirds");
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(directory).unwrap();
     }
 
     #[test]

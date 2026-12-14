@@ -659,6 +659,8 @@ mod tests {
             instrument.process_key_event("first", code, Down);
             instrument.process_key_event("first", code, Down);
             instrument.process_key_event("first", code, Up);
+            assert_eq!(instrument.view_model().numpad_programs,
+                [if matches!(code, 0x61 | 0x6F) { 127 } else { 0 }, 0]);
         }
         let actual: Vec<_> = messages.lock().unwrap().iter().map(|(_, message)| message.clone()).collect();
         assert_eq!(actual, [

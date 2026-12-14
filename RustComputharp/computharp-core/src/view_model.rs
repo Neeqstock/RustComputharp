@@ -33,6 +33,7 @@ pub struct ViewModel {
     pub midi_output: Option<String>,
     pub player_outputs: Option<[Option<String>; 2]>,
     pub master_pitch: i32,
+    pub numpad_programs: [u8; 2],
     pub h_rule: i32,
     pub v_rule: i32,
 }
@@ -416,6 +417,7 @@ impl ViewModel {
             midi_output: None,
             player_outputs: None,
             master_pitch: 60,
+            numpad_programs: [0; 2],
             h_rule: 1,
             v_rule: 3,
         }

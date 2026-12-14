@@ -430,14 +430,13 @@ fn keyboard_screen(title: &'static str, vm: &ViewModel, keyboard: &KeyboardView,
 
 fn midi_status_lines(vm: &ViewModel) -> Vec<(&'static str, String)> {
     #[cfg(target_os = "linux")]
-    {
+    let mut lines = {
         let mut lines = vec![("KB1 out", "Computharp:KB1".into()), ("KB2 out", "Computharp:KB2".into())];
         if let Some(output) = vm.midi_output.as_deref().filter(|name| *name != "Computharp: MIDI output" && !name.starts_with("Computharp:KB")) {
             lines.push(("direct", output.to_string()));
         }
-        lines.push(("master", vm.master_pitch.to_string()));
-        return lines;
-    }
+        lines
+    };
     #[cfg(not(target_os = "linux"))]
     let mut lines = if let Some(outputs) = &vm.player_outputs {
         vec![
@@ -447,8 +446,9 @@ fn midi_status_lines(vm: &ViewModel) -> Vec<(&'static str, String)> {
     } else {
         vec![("out", vm.midi_output.clone().unwrap_or_else(|| "-".into()))]
     };
-    #[cfg(not(target_os = "linux"))]
-    { lines.push(("master", vm.master_pitch.to_string())); lines }
+    lines.push(("master", vm.master_pitch.to_string()));
+    lines.push(("program", format!("KB1 {} / KB2 {}", vm.numpad_programs[0], vm.numpad_programs[1])));
+    lines
 }
 
 fn music_status_lines(vm: &ViewModel) -> Vec<(&'static str, String)> {
@@ -1305,6 +1305,17 @@ mod tests {
             assert!(rows.iter().flatten().any(|key| key.code == Some(0xA3) && key.label == "SEL"), "{profile:?}");
             assert!(rows.iter().flatten().filter(|key| key.code == Some(0x0D)).all(|key| key.label.is_empty()), "{profile:?}");
         }
+    }
+
+    #[test]
+    fn midi_status_shows_current_programs_directly_below_master() {
+        let mut view = ViewModel::empty();
+        view.numpad_programs = [9, 127];
+        let lines = midi_status_lines(&view);
+        let master = lines.iter().position(|(label, _)| *label == "master").unwrap();
+        assert_eq!(lines[master + 1], ("program", "KB1 9 / KB2 127".into()));
+        view.numpad_programs = [10, 0];
+        assert_eq!(midi_status_lines(&view)[master + 1], ("program", "KB1 10 / KB2 0".into()));
     }
 
     #[test]

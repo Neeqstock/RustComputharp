@@ -3,6 +3,39 @@ pub const MAX_V_RULE: i32 = 12;
 pub const ROW_COUNT: usize = 5;
 pub const MAX_ROW_OFFSET: i32 = 12;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedLayout {
+    pub name: String,
+    pub h_rule: i32,
+    pub v_rule: i32,
+}
+
+pub fn validate_saved_layouts(layouts: &[SavedLayout]) -> Result<(), String> {
+    let builtins = builtin_layouts();
+    for (index, layout) in layouts.iter().enumerate() {
+        validate_rules(layout.h_rule, layout.v_rule)?;
+        if layout.name.trim().is_empty() || layout.name.trim() != layout.name
+            || layout.name.chars().count() > 40 || layout.name.chars().any(char::is_control)
+        {
+            return Err("Layout names must contain 1-40 characters without surrounding whitespace or control characters".into());
+        }
+        if builtins.iter().chain(&layouts[..index]).any(|other|
+            other.name.eq_ignore_ascii_case(&layout.name)
+            || (other.h_rule, other.v_rule) == (layout.h_rule, layout.v_rule))
+        {
+            return Err(format!("Layout '{}' duplicates an existing name or H/V rules", layout.name));
+        }
+    }
+    Ok(())
+}
+
+pub fn builtin_layouts() -> Vec<SavedLayout> {
+    LayoutPreset::ALL.into_iter().map(|preset| {
+        let (h_rule, v_rule) = preset.rules().expect("built-in layout has rules");
+        SavedLayout { name: preset.name().into(), h_rule, v_rule }
+    }).collect()
+}
+
 pub fn validate_row_offsets(offsets: [i32; ROW_COUNT]) -> Result<(), String> {
     if offsets.iter().any(|offset| !(-MAX_ROW_OFFSET..=MAX_ROW_OFFSET).contains(offset)) {
         return Err(format!("Row offsets must be between -{MAX_ROW_OFFSET} and {MAX_ROW_OFFSET}"));

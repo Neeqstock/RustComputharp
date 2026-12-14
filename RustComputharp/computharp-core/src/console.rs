@@ -86,6 +86,7 @@ pub enum ConsoleScreen {
     Sound,
     Surface,
     MidiOut,
+    MultitouchRelease,
     MidiIn,
     Music,
     RowOffsets,
@@ -112,6 +113,7 @@ impl ConsoleScreen {
             Self::NumpadSwap => Some((Self::NumpadRouting, 8)),
             Self::NumpadCards => Some((Self::Keyboard, 9)),
             Self::RowOffsets => Some((Self::Music, 5)),
+            Self::MultitouchRelease => Some((Self::MidiOut, 8)),
             _ => ROOT_ENTRIES.iter().position(|entry| entry.screen == self)
                 .map(|cursor| (Self::Root, cursor)),
         }
@@ -127,6 +129,7 @@ impl ConsoleScreen {
             Self::NumpadSwap => "Swap card keys",
             Self::NumpadCards => "Keypad cards",
             Self::RowOffsets => "Row offsets",
+            Self::MultitouchRelease => "Multitouch release",
             _ => ROOT_ENTRIES.iter().find(|entry| entry.screen == self)
                 .expect("root menu screen").label,
         }
@@ -142,6 +145,7 @@ impl ConsoleScreen {
             Self::NumpadSwap => "swap card keys",
             Self::NumpadCards => "keypad cards",
             Self::RowOffsets => "row offsets",
+            Self::MultitouchRelease => "multitouch release",
             _ => ROOT_ENTRIES.iter().find(|entry| entry.screen == self)
                 .expect("root menu screen").path,
         };
@@ -191,6 +195,7 @@ pub enum EditKey {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EditPurpose {
+    LayoutSave,
     SaveAs,
     Duplicate,
     Rename,
@@ -238,6 +243,7 @@ enum Row {
     Modulation,
     MultitouchDistance,
     MultitouchArea,
+    MultitouchReleaseMenu,
     DistanceRelease,
     DistanceDefault,
     AreaRelease,
@@ -267,6 +273,7 @@ enum Row {
     ScaleRoot,
     ScaleType,
     Layout,
+    LayoutSave,
     HRule,
     VRule,
     RowOffsetsMenu,
@@ -429,7 +436,7 @@ impl Instrument {
     pub fn set_output_source(&mut self, source: ControlSource) {
         self.console.mapping_source = source;
         self.console.message = None;
-        if self.console.screen == ConsoleScreen::MidiOut {
+        if matches!(self.console.screen, ConsoleScreen::MidiOut | ConsoleScreen::MultitouchRelease) {
             self.console.pending = self.editor_mode().is_touch_gated().then(|| self.output_mapping(self.editor_mode()));
             self.console.cursor = self.console.cursor.min(self.rows().len() - 1);
         }
@@ -568,6 +575,17 @@ impl Instrument {
             EditKey::Cancel => self.console.edit = None,
             EditKey::Enter => {
                 let TextEdit { purpose, source, value, .. } = edit.clone();
+                if purpose == EditPurpose::LayoutSave {
+                    match self.save_layout(value.trim().into()) {
+                        Ok(()) => {
+                            self.console.edit = None;
+                            self.console.message = None;
+                            self.console.events.push(ConsoleEvent::SettingsChanged);
+                        }
+                        Err(error) => self.console.message = Some(error),
+                    }
+                    return;
+                }
                 if matches!(purpose, EditPurpose::CardCreate | EditPurpose::CardDuplicate | EditPurpose::CardRename) {
                     let id = self.numpad_deck().cards.get(self.console.card_index).map(|card| card.id);
                     let result = match purpose {
@@ -656,7 +674,8 @@ impl Instrument {
     fn rows(&self) -> Vec<Row> {
         match self.console.screen {
             ConsoleScreen::Sound => vec![Row::XOutput],
-            ConsoleScreen::Music => vec![Row::ScaleRoot, Row::ScaleType, Row::Layout, Row::HRule, Row::VRule, Row::RowOffsetsMenu],
+            ConsoleScreen::Music => vec![Row::ScaleRoot, Row::ScaleType, Row::Layout, Row::HRule, Row::VRule,
+                Row::RowOffsetsMenu, Row::LayoutSave],
             ConsoleScreen::RowOffsets => vec![Row::RowOffset(0), Row::RowOffset(1), Row::RowOffset(2),
                 Row::RowOffset(3), Row::RowOffset(4), Row::ResetRowOffsets],
             ConsoleScreen::Keyboard => vec![
@@ -701,11 +720,14 @@ impl Instrument {
                 }
                 rows.push(Row::MappingSource);
                 if self.console.mapping_source == ControlSource::Touchpad {
-                    rows.extend([Row::DistanceRelease, Row::DistanceDefault, Row::AreaRelease, Row::AreaDefault]);
+                    rows.push(Row::MultitouchReleaseMenu);
                 }
                 rows
             }
             ConsoleScreen::MidiOut => vec![Row::Guard],
+            ConsoleScreen::MultitouchRelease => vec![
+                Row::DistanceRelease, Row::DistanceDefault, Row::AreaRelease, Row::AreaDefault, Row::Apply,
+            ],
             ConsoleScreen::MidiIn if self.mode_for_source(ControlSource::Pmp).is_touch_gated() => vec![
                 Row::Input, Row::Refresh, Row::Disconnect, Row::Channel, Row::XCc, Row::YCc,
                 Row::ApplyInput, Row::ResetInput, Row::LearnX, Row::LearnY,
@@ -725,11 +747,15 @@ impl Instrument {
     }
 
     fn console_go(&mut self, screen: ConsoleScreen, cursor: usize) {
+        let pending_output = self.console.pending.filter(|_| matches!((self.console.screen, screen),
+            (ConsoleScreen::MidiOut, ConsoleScreen::MultitouchRelease)
+            | (ConsoleScreen::MultitouchRelease, ConsoleScreen::MidiOut)));
         self.console.screen = screen;
         self.console.cursor = cursor;
         self.console.message = None;
-        self.console.pending = (screen == ConsoleScreen::MidiOut && self.editor_mode().is_touch_gated())
-            .then(|| self.output_mapping(self.editor_mode()));
+        self.console.pending = (matches!(screen, ConsoleScreen::MidiOut | ConsoleScreen::MultitouchRelease)
+            && self.editor_mode().is_touch_gated())
+            .then(|| pending_output.unwrap_or_else(|| self.output_mapping(self.editor_mode())));
         self.console.pending_port = None;
         self.console.pending_input = None;
         self.console.confirm_delete = false;
@@ -793,6 +819,10 @@ impl Instrument {
                 }
             }
             (_, _) => match self.current_row() {
+                Some(Row::LayoutSave) => {
+                    self.console.edit = Some(TextEdit::new(EditPurpose::LayoutSave, None, String::new()));
+                }
+                Some(Row::MultitouchReleaseMenu) => self.console_go(ConsoleScreen::MultitouchRelease, 0),
                 Some(Row::Expression | Row::Modulation | Row::MultitouchDistance | Row::MultitouchArea
                     | Row::DistanceRelease | Row::DistanceDefault | Row::AreaRelease | Row::AreaDefault | Row::Apply) => {
                     if let Some(mapping) = self.console.pending {
@@ -1406,11 +1436,8 @@ impl Instrument {
                 true
             }
             Row::Layout => {
-                let presets = LayoutPreset::ALL;
-                let current = presets.iter().position(|preset| *preset == self.layout_preset())
-                    .map_or(if sign > 0 { -1 } else { presets.len() as i32 }, |index| index as i32);
-                let next = (current + sign).rem_euclid(presets.len() as i32) as usize;
-                if let Err(error) = self.set_layout_preset(presets[next]) {
+                let selected = self.next_layout(sign);
+                if let Err(error) = self.set_layout(selected.h_rule, selected.v_rule, [0; ROW_COUNT]) {
                     self.console.message = Some(error);
                 } else {
                     self.console.events.push(ConsoleEvent::SettingsChanged);
@@ -1451,9 +1478,9 @@ impl Instrument {
                 }
                 true
             }
-            Row::RowOffsetsMenu | Row::ResetRowOffsets | Row::NumpadMenu | Row::NumpadCcBehaviorMenu | Row::NumpadRoutingMenu | Row::NumpadSwapMenu | Row::NumpadSwapConfirm | Row::NumpadCardsMenu | Row::CardActivate | Row::CardCreate | Row::CardDuplicate | Row::CardRename | Row::CardDelete | Row::CardMoveUp | Row::CardMoveDown | Row::CardAssign | Row::NumpadName | Row::NumpadRgb | Row::MultiplayerMenu | Row::MappingLoad | Row::MappingSaveAs | Row::MappingDuplicate | Row::MappingRename
+            Row::MultitouchReleaseMenu | Row::RowOffsetsMenu | Row::ResetRowOffsets | Row::NumpadMenu | Row::NumpadCcBehaviorMenu | Row::NumpadRoutingMenu | Row::NumpadSwapMenu | Row::NumpadSwapConfirm | Row::NumpadCardsMenu | Row::CardActivate | Row::CardCreate | Row::CardDuplicate | Row::CardRename | Row::CardDelete | Row::CardMoveUp | Row::CardMoveDown | Row::CardAssign | Row::NumpadName | Row::NumpadRgb | Row::MultiplayerMenu | Row::MappingLoad | Row::MappingSaveAs | Row::MappingDuplicate | Row::MappingRename
             | Row::MappingDelete | Row::MappingImport | Row::MappingExport => false,
-            Row::Apply | Row::Reset | Row::Refresh | Row::Disconnect | Row::ApplyInput
+            Row::LayoutSave | Row::Apply | Row::Reset | Row::Refresh | Row::Disconnect | Row::ApplyInput
             | Row::ResetInput | Row::LearnX | Row::LearnY => false,
         }
     }
@@ -1539,6 +1566,7 @@ impl Instrument {
                         Some(dirty(pending.multitouch_distance, applied.multitouch_distance)), true, false),
                     Row::MultitouchArea => entry("Multitouch area",
                         Some(dirty(pending.multitouch_area, applied.multitouch_area)), true, false),
+                    Row::MultitouchReleaseMenu => entry("Multitouch release", None, false, false),
                     Row::DistanceRelease | Row::AreaRelease => {
                         let (name, value, old) = if *row == Row::DistanceRelease {
                             ("Distance on release", pending.distance_release, applied.distance_release)
@@ -1581,7 +1609,8 @@ impl Instrument {
                         || "off".to_string(), |scale| scale.root.to_standard_string())), true, false),
                     Row::ScaleType => entry("Scale / mode",
                         Some(self.scale.map_or(self.scale_memory, |scale| scale.code).name().to_string()), true, false),
-                    Row::Layout => entry("Layout preset", Some(self.layout_preset().name().to_string()), true, false),
+                    Row::Layout => entry("Layout preset", Some(self.layout_name()), true, false),
+                    Row::LayoutSave => entry("Save H/V layout", None, false, false),
                     Row::HRule => entry("H rule (semitones)", Some(self.h_rule.to_string()), true, false),
                     Row::VRule => entry("V rule (semitones)", Some(self.v_rule.to_string()), true, false),
                     Row::RowOffsetsMenu => entry("Row offsets", None, false, false),
@@ -1763,6 +1792,11 @@ impl Instrument {
                 format!("Editing {} / {}. * = pending; Enter applies the selected destination.",
                     self.console.mapping_source, self.editor_mode()),
             ],
+            ConsoleScreen::MultitouchRelease => vec![
+                format!("Editing {} / {}. * = pending; Enter applies release settings.",
+                    self.console.mapping_source, self.editor_mode()),
+                "1-2 Distance; 3-4 Area; Left/Right edits; 5 applies; Backspace returns.".into(),
+            ],
             ConsoleScreen::Mappings => vec![
                 "1-3 Select / load / save; 4-6 organize; 7-8 import / export.".into(),
             ],
@@ -1783,6 +1817,7 @@ impl Instrument {
             entries, cursor: self.console.cursor, message, footer,
             edit: self.console.edit.as_ref().map(|edit| (match edit.purpose {
                 EditPurpose::SaveAs => "save as",
+                EditPurpose::LayoutSave => "save H/V layout as",
                 EditPurpose::Duplicate => "duplicate as",
                 EditPurpose::Rename => "rename to",
                 EditPurpose::ImportFile => "import path",
@@ -1844,6 +1879,13 @@ impl Instrument {
             ConsoleScreen::ResetConfirm => ("GENERAL RESET", vec![
                 "Cancel".into(), "Reset active settings".into(),
             ], self.console.cursor),
+            ConsoleScreen::MultitouchRelease if matches!(selected_row, Some(Row::DistanceRelease | Row::AreaRelease)) => {
+                let Some(mapping) = self.console.pending else { return ConsolePreview::default() };
+                let release = if selected_row == Some(Row::DistanceRelease) {
+                    mapping.distance_release
+                } else { mapping.area_release };
+                ("ON RELEASE", vec!["Hold last value".into(), "Send default".into()], usize::from(release.send_default))
+            }
             ConsoleScreen::MidiOut if matches!(selected_row, Some(Row::Expression | Row::Modulation | Row::MultitouchDistance | Row::MultitouchArea)) => {
                 let Some(mapping) = self.console.pending else { return ConsolePreview::default() };
                 let destination = match selected_row {
@@ -1866,12 +1908,11 @@ impl Instrument {
                 ("SCALE ROOT", roots, selected)
             }
             ConsoleScreen::Music if selected_row == Some(Row::Layout) => {
-                let mut layouts: Vec<_> = LayoutPreset::ALL.iter().map(|preset| preset.name().to_string()).collect();
-                let selected = LayoutPreset::ALL.iter().position(|preset| *preset == self.layout_preset())
-                    .unwrap_or(layouts.len());
-                if self.layout_preset() == LayoutPreset::Customized {
-                    layouts.push(LayoutPreset::Customized.name().to_string());
-                }
+                let available = self.layouts();
+                let selected = available.iter().position(|layout| (layout.h_rule, layout.v_rule) == (self.h_rule, self.v_rule))
+                    .unwrap_or(available.len());
+                let mut layouts: Vec<_> = available.into_iter().map(|layout| layout.name).collect();
+                if selected == layouts.len() { layouts.push(LayoutPreset::Customized.name().into()); }
                 ("LAYOUT PRESET", layouts, selected)
             }
             ConsoleScreen::MidiIn if selected_row == Some(Row::Input) => {
@@ -1954,6 +1995,7 @@ impl Row {
             Self::Expression => "Expression destination", Self::Modulation => "X / mod destination",
             Self::MultitouchDistance => "Multitouch distance",
             Self::MultitouchArea => "Multitouch area",
+            Self::MultitouchReleaseMenu => "Multitouch release",
             Self::DistanceRelease => "Distance on release",
             Self::DistanceDefault => "Distance default",
             Self::AreaRelease => "Area on release",
@@ -1969,6 +2011,7 @@ impl Row {
             Self::LearnX => "Learn X", Self::LearnY => "Learn Y",
             Self::ScaleRoot => "Scale root", Self::ScaleType => "Scale / mode",
             Self::Layout => "Layout preset", Self::HRule => "H rule", Self::VRule => "V rule",
+            Self::LayoutSave => "Save H/V layout",
             Self::RowOffsetsMenu => "Row offsets", Self::RowOffset(_) => "Row offset",
             Self::ResetRowOffsets => "Reset offsets",
             Self::MappingPick => "Configuration/Preset", Self::MappingLoad => "Load",
@@ -2797,17 +2840,63 @@ mod tests {
         instrument.set_bow_mode(BowModeView::Pad);
         instrument.toggle_console();
         instrument.console_input(ConsoleKey::Digit(4));
-        instrument.console.cursor = instrument.rows().iter().position(|row| *row == Row::DistanceRelease).unwrap();
+        assert!(instrument.console_view().entries.len() <= 10);
+        instrument.console_input(ConsoleKey::Digit(9));
+        assert_eq!(instrument.console.screen, ConsoleScreen::MultitouchRelease);
+        assert!(instrument.console_view().entries.len() <= 10);
+        instrument.console_input(ConsoleKey::Digit(3));
         instrument.console_input(ConsoleKey::Right);
-        instrument.console_input(ConsoleKey::Down);
+        assert_eq!(instrument.console_view().preview.entries, ["Hold last value", "Send default"]);
+        assert_eq!(instrument.console_view().preview.selected, 1);
+        instrument.console_input(ConsoleKey::Enter);
+        instrument.console_input(ConsoleKey::Digit(4));
+        instrument.console_input(ConsoleKey::Plus);
+        instrument.console_input(ConsoleKey::Enter);
+        let mapping = instrument.output_mapping(BowModeView::Pad);
+        assert!(mapping.area_release.send_default);
+        assert_eq!(mapping.area_release.default_value, 10);
+        assert_eq!(mapping.distance_release, Default::default());
+        instrument.console_input(ConsoleKey::Digit(1));
         instrument.console_input(ConsoleKey::Right);
         instrument.console_input(ConsoleKey::Enter);
+        instrument.console_input(ConsoleKey::Digit(2));
+        instrument.console_input(ConsoleKey::Right);
+        instrument.console_input(ConsoleKey::Digit(5));
         let mapping = instrument.output_mapping(BowModeView::Pad);
         assert!(mapping.distance_release.send_default);
         assert_eq!(mapping.distance_release.default_value, 1);
-        assert_eq!(mapping.area_release, Default::default());
+        assert!(mapping.area_release.send_default);
+        assert_eq!(mapping.area_release.default_value, 10);
         assert_eq!(instrument.source_output_mapping(BowModeView::Bow, ControlSource::Touchpad), OutputMapping::default());
         assert_eq!(instrument.source_output_mapping(BowModeView::Pad, ControlSource::Pmp), OutputMapping::default());
+        instrument.console_input(ConsoleKey::Back);
+        assert_eq!(instrument.console.screen, ConsoleScreen::MidiOut);
+        assert_eq!(instrument.console_view().cursor, 8);
+        instrument.console_input(ConsoleKey::Digit(8));
+        assert_eq!(instrument.output_source(), ControlSource::Pmp);
+        assert!(instrument.console_view().entries.iter().all(|entry| entry.label != "Multitouch release"));
+    }
+
+    #[test]
+    fn multitouch_release_submenu_preserves_pending_output_edits_on_enter_and_back() {
+        use crate::output_guard::OutputGuard;
+        let mut instrument = Instrument::new(Box::new(OutputGuard::new(Box::new(SilentMidi))));
+        instrument.set_bow_mode(BowModeView::Pad);
+        instrument.toggle_console();
+        instrument.console_input(ConsoleKey::Digit(4));
+        instrument.console_input(ConsoleKey::Right);
+        let pending_expression = instrument.console.pending.unwrap().expression;
+        instrument.console_input(ConsoleKey::Digit(9));
+        assert_eq!(instrument.console.pending.unwrap().expression, pending_expression);
+        instrument.console_input(ConsoleKey::Digit(4));
+        instrument.console_input(ConsoleKey::Plus);
+        instrument.console_input(ConsoleKey::Back);
+        let pending = instrument.console.pending.unwrap();
+        assert_eq!(pending.expression, pending_expression);
+        assert_eq!(pending.area_release.default_value, 10);
+        assert_eq!(instrument.output_mapping(BowModeView::Pad).area_release.default_value, 0);
+        instrument.console_input(ConsoleKey::Digit(4));
+        assert_eq!(instrument.output_mapping(BowModeView::Pad), pending);
     }
 
     #[test]
@@ -2847,6 +2936,68 @@ mod tests {
         instrument.console_input(ConsoleKey::Digit(7));
         instrument.console_input(ConsoleKey::Digit(3));
         assert!(instrument.console_editing(), "Save as must open its prompt immediately");
+    }
+
+    #[test]
+    fn saving_hv_layouts_from_the_numbered_menu_adds_them_to_the_picker() {
+        let mut instrument = Instrument::new(Box::new(SilentMidi));
+        instrument.set_rules(2, 3).unwrap();
+        instrument.set_console_active(true);
+        instrument.console_input(ConsoleKey::Digit(6));
+        assert!(instrument.console_view().entries.len() <= 10);
+        instrument.console_input(ConsoleKey::Digit(7));
+        for c in "My thirds".chars() { instrument.console_edit_key(EditKey::Char(c)); }
+        instrument.console_edit_key(EditKey::Enter);
+        assert!(!instrument.console_editing());
+        assert_eq!(instrument.saved_layouts()[0].name, "My thirds");
+        assert_eq!(instrument.view_model().layout_name, "My thirds");
+        assert!(instrument.take_console_events().contains(&ConsoleEvent::SettingsChanged));
+        instrument.console_input(ConsoleKey::Digit(3));
+        assert_eq!((instrument.h_rule, instrument.v_rule), (1, 3));
+        instrument.console_input(ConsoleKey::Left);
+        assert_eq!((instrument.h_rule, instrument.v_rule), (2, 3));
+        let preview = instrument.console_view().preview;
+        assert_eq!(preview.entries[preview.selected], "My thirds");
+        instrument.console_input(ConsoleKey::Digit(7));
+        for c in "My thirds".chars() { instrument.console_edit_key(EditKey::Char(c)); }
+        instrument.console_edit_key(EditKey::Enter);
+        assert!(instrument.console_editing());
+        assert!(instrument.console_view().message.unwrap().contains("duplicates"));
+        assert_eq!(instrument.saved_layouts().len(), 1);
+    }
+
+    #[test]
+    fn ctrl_shift_keypad_cycles_all_layouts_without_scale_changes_repeat_or_drone() {
+        use crate::KeyPressState::{Down, Up};
+        for (control, shift) in [(0xA2, 0xA0), (0xA3, 0xA1)] {
+            let mut instrument = Instrument::new(Box::new(SilentMidi));
+            instrument.set_primary_device("keyboard".into());
+            instrument.set_rules(2, 3).unwrap();
+            instrument.save_layout("My thirds".into()).unwrap();
+            instrument.set_layout(4, -1, [1; ROW_COUNT]).unwrap();
+            let scale = instrument.scale_selection();
+            for code in [0x5A, control, shift] {
+                instrument.process_key_event("keyboard", code, Down);
+            }
+            instrument.process_key_event("keyboard", 0x6B, Down);
+            instrument.process_key_event("keyboard", 0x6B, Down);
+            assert_eq!(instrument.layout_name(), "My thirds");
+            assert_eq!(instrument.row_offsets, [1; ROW_COUNT]);
+            instrument.process_key_event("keyboard", 0x6B, Up);
+            instrument.process_key_event("keyboard", 0x6B, Down);
+            instrument.process_key_event("keyboard", 0x6B, Up);
+            assert_eq!((instrument.h_rule, instrument.v_rule), (1, 3));
+            instrument.process_key_event("keyboard", 0x6D, Down);
+            instrument.process_key_event("keyboard", 0x6D, Up);
+            assert_eq!(instrument.layout_name(), "My thirds");
+            for code in [shift, control, 0x5A] {
+                instrument.process_key_event("keyboard", code, Up);
+            }
+            assert_eq!(instrument.scale_selection(), scale);
+            assert!(instrument.drone_notes.is_empty());
+            assert!(!instrument.alt_selector);
+            assert!(instrument.take_console_events().contains(&ConsoleEvent::SettingsChanged));
+        }
     }
 
     #[test]

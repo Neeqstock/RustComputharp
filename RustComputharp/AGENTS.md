@@ -75,9 +75,14 @@ repository or stage the ignored reference files.
   play/terminal; it is not a global capture shortcut.
 - Terminal numpad digits select and activate. Arrows select/edit; Enter
   confirms; 0/Backspace goes back; Esc cancels a text prompt or closes.
+  Keep numbered menus within the ten numpad shortcuts (1-9 and 0); use submenus
+  for additional controls. MIDI out's multitouch release settings live in submenu 9.
 - Scale-root shortcuts retain scale type. Numpad +/- cycles the type. Musical
   H/V and five row pitch offsets are shared by both keyboards; H/V exclude zero.
   Offsets are -12..12 and default to zero; named presets reset them to zero.
+  Ctrl+Shift+numpad +/- cycles built-in and saved H/V layouts without changing
+  scale or row offsets, repeating while held, or latching a drone on Ctrl release.
+  Music > 7 saves named H/V pairs; preserve the saved library on General reset.
   Scale shortcuts show the selected scale list in the closed-console context.
 - Enter + BOW cycles play modes; Enter + number selects the note's scale root
   without altering H/V. Space is a momentary octave pedal (per player in multiplayer) and must

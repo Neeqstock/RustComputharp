@@ -209,6 +209,8 @@ keypad's output and channel. Computharp tracks each keypad/channel locally,
 starting at bank 0 and program 0; external changes are not detected. Selecting
 another keypad destination resets its tracked values. Mapping settings and
 presets save the actions, not the current bank/program.
+The MIDI panel shows the tracked KB1/KB2 program numbers directly below `master`,
+using the current keypad routes and MIDI numbering (0-127).
 
 In Toggle mode, the options are **Send on activate** and **Send on deactivate**:
 successive presses change the state, while physical releases send nothing.
@@ -333,9 +335,21 @@ Right and numpad +/- skip zero. A combination outside the named presets displays
 zero. H/V and offsets are saved across restarts and included in configuration
 presets.
 
+To save a custom H/V pair, edit **Music > 4 H rule / 5 V rule**, then choose
+**7 Save H/V layout**, type a name and press Enter. Duplicate names or H/V pairs
+are rejected rather than overwritten. Saved layouts join the built-ins in
+**3 Layout preset**, persist across restarts, are included in configuration
+presets and survive General reset.
+
+While playing, **Ctrl + Shift + numpad +/-** cycles the built-in layouts followed
+by saved layouts, wrapping at either end. Either Ctrl/Shift key is supported,
+with both modifiers on the same assigned keyboard. This shortcut changes shared
+H/V only: it preserves row offsets, does not change the scale, ignores key-repeat
+and does not latch a drone when Left Ctrl is released.
+
 In **Music > Row offsets**, adjust the Z, A, Q, 1 and F1 rows independently
 from -12 to +12 semitones, or reset all offsets to zero. Settings are shared by
-both keyboards, including in multiplayer. Selecting a built-in layout resets
+both keyboards, including in multiplayer. Selecting a layout in the menu resets
 offsets to zero; editing H or V preserves them. Existing settings and full
 presets without offsets default to zero. Older application versions may not
 accept settings containing the new field. Mapping-only presets retain the
@@ -435,10 +449,12 @@ Enabled sources must use distinct destinations.
   the contacts, excluding interior/duplicate points and avoiding crossing edges.
   Its area runs from 0 to 127 for the full normalized pad. Collinear contacts
   have area zero. The XY graph shows a white outline and light fill.
-- In **MIDI out**, use the arrow keys to reach **Distance on release** and
-  **Area on release**. Each independently selects **Hold last value** (the
+- In **MIDI out > 9 Multitouch release**, select **1 Distance on release** or
+  **3 Area on release** from the numpad. Each independently selects **Hold last value** (the
   default) or **Send default** when the last finger lifts. Set **Distance default**
-  and **Area default** to 0-127; these settings are saved per touchpad play mode
+  (**2**) and **Area default** (**4**) to 0-127 with Left/Right or +/-;
+  Enter or **5 Apply** saves changes, and Backspace returns to MIDI out.
+  These settings are saved per touchpad play mode
   and included in presets. For pitch bend, 64 is center and 0 is full bend down.
   Focus loss, paused capture and terminal entry preserve area/distance outputs;
   they do not trigger the release action. Changing mode, explicitly resetting capture or disabling multitouch

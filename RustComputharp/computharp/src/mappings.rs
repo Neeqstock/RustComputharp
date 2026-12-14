@@ -79,6 +79,8 @@ struct Configuration {
     v_rule: i32,
     #[serde(default)]
     row_offsets: [i32; computharp_core::layout::ROW_COUNT],
+    #[serde(default)]
+    saved_layouts: Vec<crate::settings::SavedLayoutSetting>,
     multiplayer_enabled: bool,
     player_modes: [String; 2],
     player_channels: [u8; 2],
@@ -256,6 +258,7 @@ fn encode(name: &str, settings: &Settings, complete: bool) -> Result<String, Str
             h_rule: settings.h_rule,
             v_rule: settings.v_rule,
             row_offsets: settings.row_offsets,
+            saved_layouts: settings.saved_layouts.clone(),
             multiplayer_enabled: settings.multiplayer_enabled,
             player_modes: settings.player_modes.map(|mode| mode.key().into()),
             player_channels: settings.player_channels,
@@ -382,6 +385,7 @@ fn read_mapping(path: &Path) -> Result<(String, Settings, bool), String> {
         settings.h_rule = config.h_rule;
         settings.v_rule = config.v_rule;
         settings.row_offsets = config.row_offsets;
+        settings.saved_layouts = config.saved_layouts;
         settings.multiplayer_enabled = config.multiplayer_enabled;
         for (index, mode) in config.player_modes.iter().enumerate() {
             settings.player_modes[index] = BowModeView::from_key(mode).ok_or_else(|| invalid("invalid player mode".into()))?;
@@ -561,6 +565,7 @@ mod tests {
             h_rule: -2,
             v_rule: 4,
             row_offsets: [-12, -1, 0, 1, 12],
+            saved_layouts: vec![crate::settings::SavedLayoutSetting { name: "My thirds".into(), h_rule: 2, v_rule: 3 }],
             keyboard_display: KeyboardDisplay { labels: KeyLabels::Notes, centered: true,
                 color_saturation: 42, color_scheme: KeyColorScheme::Neutral,
                 profile: KeyboardProfile::Tkl, legends: KeyboardLegends::Us,
@@ -624,6 +629,7 @@ mod tests {
         assert_eq!(loaded.midi_input, settings.midi_input);
         assert_eq!(loaded.midi_outputs, settings.midi_outputs);
         assert_eq!(loaded.row_offsets, settings.row_offsets);
+        assert_eq!(loaded.saved_layouts, settings.saved_layouts);
         assert_eq!((loaded.keyboard_display, loaded.scale_root, loaded.scale_mode, loaded.h_rule, loaded.v_rule),
             (settings.keyboard_display, settings.scale_root, settings.scale_mode, settings.h_rule, settings.v_rule));
         assert_eq!((loaded.primary_keyboard_device, loaded.secondary_keyboard_device),
