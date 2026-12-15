@@ -76,7 +76,7 @@ repository or stage the ignored reference files.
 - Terminal numpad digits select and activate. Arrows select/edit; Enter
   confirms; 0/Backspace goes back; Esc cancels a text prompt or closes.
   Keep numbered menus within the ten numpad shortcuts (1-9 and 0); use submenus
-  for additional controls. MIDI out's multitouch release settings live in submenu 9.
+  for additional controls. Surface mapping cards own their release settings.
 - Scale-root shortcuts retain scale type. Numpad +/- cycles the type. Musical
   H/V and five row pitch offsets are shared by both keyboards; H/V exclude zero.
   Offsets are -12..12 and default to zero; named presets reset them to zero.

@@ -143,6 +143,7 @@ impl Instrument {
             if mode == BowModeView::Off { self.midi_port.restore_keyboard_controls(); }
         }
         self.multiplayer.enabled = enabled;
+        for source in ControlSource::ALL { self.select_surface(source); }
         self.clear_numpad_selections();
         Ok(())
     }
@@ -158,9 +159,12 @@ impl Instrument {
             return Ok(());
         }
         crate::numpad::validate_numpad_routing(
-            self.numpad_configs(), self.output_mappings(), self.multiplayer.enabled,
+            self.numpad_configs(), crate::surface_mapping::legacy_mappings(self.output_mappings(), &self.mapping_card_banks()), self.multiplayer.enabled,
             channels, &self.numpad_routes(),
         )?;
+        crate::surface_mapping::validate_card_routing(&self.mapping_card_banks(), self.numpad_deck(),
+            self.multiplayer.enabled || cfg!(target_os = "linux"),
+            if self.multiplayer.enabled { channels } else { [1, 1] }, &self.numpad_routes())?;
         if self.multiplayer.enabled {
             self.midi_panic();
             for index in 0..2 {
@@ -210,8 +214,8 @@ impl Instrument {
 
     pub(crate) fn with_player<R>(&mut self, player: usize, work: impl FnOnce(&mut Self) -> R) -> R {
         debug_assert!(self.multiplayer.active_player.is_none());
-        self.multiplayer.active_player = Some(player);
         self.select_surface(Self::player_source(player));
+        self.multiplayer.active_player = Some(player);
         self.swap_player(player);
         let result = work(self);
         self.swap_player(player);

@@ -12,10 +12,12 @@ use computharp_core::output_guard::OutputGuard;
 use computharp_core::pfp::PfpConfig;
 use computharp_core::view_model::{BowModeView as Mode, ControlSource};
 use computharp_core::Instrument;
-use computharp_gui_iced::{IcedAdapter, Message as GuiMessage, MidiInputSelection, LearnTarget, OutputControls, PfpControls, TouchpadControls};
+#[cfg(target_os = "linux")]
+mod jack_transport;
+use computharp_gui_iced::{IcedAdapter, Message as GuiMessage, MidiInputSelection, LearnTarget, PfpControls, TouchpadControls};
 #[cfg(test)]
 use computharp_core::view_model::BowModeView;
-use computharp_midi_midir::{MidirInput, MidirPort};
+use computharp_midi_midir::{MidirClockInput, MidirInput, MidirPort};
 use iced::widget::text;
 use iced::{Element, Subscription, Task};
 use std::time::{Duration, Instant};
@@ -175,6 +177,8 @@ struct ComputharpApp {
     error: Option<String>,
     gui: IcedAdapter,
     midi_input: Option<MidirInput>,
+    arp_clock: Option<ClockBackend>,
+    arp_clock_input: settings::MidiInputSetting,
     pfp: PfpControls,
     pfp_mappings: [PfpConfig; 4],
     clock: Instant,
@@ -201,9 +205,31 @@ struct ComputharpApp {
     touchpad: Option<computharp_input_linux::TouchpadInput>,
 }
 
+enum ExternalClock {
+    Midi(MidirClockInput),
+    #[cfg(target_os = "linux")]
+    Jack(jack_transport::JackTransport),
+}
+
+struct ClockBackend {
+    device: ExternalClock,
+    sink: computharp_core::ClockInput,
+}
+
+impl ClockBackend {
+    fn poll_error(&mut self) -> Option<String> {
+        match &mut self.device {
+            ExternalClock::Midi(input) => input.poll_error(),
+            #[cfg(target_os = "linux")]
+            ExternalClock::Jack(input) => input.poll_error(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 enum Message {
     ConsoleEnterReleased,
+    ClockTick,
     Gui(GuiMessage),
     PollInput,
     Focused(bool),
@@ -251,6 +277,8 @@ impl ComputharpApp {
                 error: None,
                 gui: IcedAdapter::new(),
                 midi_input: None,
+                arp_clock: None,
+                arp_clock_input: settings::ArpeggiatorSetting::default().clock_input,
                 pfp: PfpControls::default(), pfp_mappings: [PfpConfig::default(); 4],
                 clock,
                 last_input_check: Duration::ZERO,
@@ -283,6 +311,8 @@ impl ComputharpApp {
                     error: Some(error),
                     gui: IcedAdapter::new(),
                     midi_input: None,
+                    arp_clock: None,
+                    arp_clock_input: settings::ArpeggiatorSetting::default().clock_input,
                     pfp: PfpControls::default(), pfp_mappings: [PfpConfig::default(); 4],
                     clock,
                     last_input_check: Duration::ZERO,
@@ -377,11 +407,16 @@ impl ComputharpApp {
     }
 
     fn apply_settings_inner(&mut self, settings: settings::Settings) -> Result<(), String> {
+        if self.instrument.is_some() {
+            self.configure_clock(settings.arpeggiator.config()?, settings.arpeggiator.clock_input.clone())?;
+            self.instrument.as_mut().expect("instrument was checked").set_clock_meter(settings.clock_meter.into())?;
+        }
         if let Some(instrument) = &mut self.instrument {
             instrument.set_numpad_deck(Default::default())?;
             for player in 0..2 {
                 instrument.set_numpad_route(player, Default::default())?;
             }
+            instrument.configure_mapping_card_banks(Default::default())?;
             instrument.set_multiplayer_enabled(false)?;
             if let Some(outputs) = settings.midi_outputs.clone() {
                 instrument.restore_midi_output_selections(&outputs.into())?;
@@ -400,6 +435,15 @@ impl ComputharpApp {
             instrument.set_scale_selection(settings.scale_root, settings.scale_mode);
             instrument.set_layout(settings.h_rule, settings.v_rule, settings.row_offsets)?;
             instrument.set_saved_layouts(settings.saved_layouts.clone().into_iter().map(Into::into).collect())?;
+            instrument.set_saved_patterns(settings.saved_patterns.clone().into_iter().map(Into::into).collect())?;
+            for (player, source) in settings.arpeggiator.gate_sources()?.into_iter().enumerate() {
+                instrument.set_arpeggiator_gate_source(player, source)?;
+            }
+            for (player, mode) in settings.arpeggiator.note_modes()?.into_iter().enumerate() {
+                instrument.set_arpeggiator_note_mode(player, mode)?;
+            }
+            instrument.restore_arpeggiator_selections(settings.arpeggiator.selected)?;
+            instrument.configure_quantizer(settings.quantizer.config()?)?;
             instrument.configure_touchpad(settings.touchpad)?;
             instrument.set_expression_rate(settings.expression_hz)?;
             for ((mode, source), mapping) in Mode::MAPPING_SLOTS.into_iter().zip(settings.output_mappings) {
@@ -420,6 +464,7 @@ impl ComputharpApp {
             for (player, enabled) in settings.multitouch_enabled.into_iter().enumerate() {
                 instrument.set_multitouch_enabled(player, enabled)?;
             }
+            instrument.configure_mapping_card_banks(settings.mapping_cards.clone())?;
             for (player, route) in settings.numpad_routes.clone().into_iter().enumerate() {
                 instrument.set_numpad_route(player, route.into())?;
             }
@@ -458,6 +503,12 @@ impl ComputharpApp {
             v_rule: instrument.v_rule,
             row_offsets: instrument.row_offsets,
             saved_layouts: instrument.saved_layouts().iter().cloned().map(Into::into).collect(),
+            saved_patterns: instrument.saved_patterns().iter().cloned().map(Into::into).collect(),
+            clock_meter: instrument.clock_meter().into(),
+            arpeggiator: settings::ArpeggiatorSetting::from_config(
+                instrument.arpeggiator_config(), instrument.saved_arpeggiator_selections(),
+                instrument.arpeggiator_gate_sources(), instrument.arpeggiator_note_modes(), self.arp_clock_input.clone()),
+            quantizer: instrument.quantizer_config().into(),
             primary_keyboard_device: instrument.primary_keyboard.raw_device_name.clone(),
             secondary_keyboard_device: instrument.secondary_keyboard.raw_device_name.clone(),
             touchpad: instrument.touchpad_settings(),
@@ -465,6 +516,7 @@ impl ComputharpApp {
             expression_hz: self.touchpad_controls.expression_hz,
             pfp_mappings: self.pfp_mappings,
             output_mappings: instrument.output_mappings(),
+            mapping_cards: instrument.mapping_card_banks(),
             axis_inversions: ControlSource::ALL.map(|source| instrument.axis_inversion(source)),
             multiplayer_enabled: instrument.multiplayer_enabled(),
             player_modes: [instrument.player_mode(0).ok_or("Missing player 1")?, instrument.player_mode(1).ok_or("Missing player 2")?],
@@ -501,7 +553,11 @@ impl ComputharpApp {
             ConsoleEvent::MappingLoad(name) => mappings::load_for_apply(&directory, &name)
                 .and_then(|(mut settings, complete)| {
                     let current = self.current_settings()?;
+                    settings.saved_patterns = current.saved_patterns.clone();
+                    settings.arpeggiator = current.arpeggiator.clone();
+                    settings.quantizer = current.quantizer;
                     if !complete {
+                        settings.clock_meter = current.clock_meter;
                         settings.keyboard_display = current.keyboard_display;
                         settings.scale_root = current.scale_root;
                         settings.scale_mode = current.scale_mode;
@@ -580,6 +636,84 @@ impl ComputharpApp {
                 Ok(())
             }
             Err(error) => Err(error),
+        }
+    }
+
+    fn persist_pattern_edit(&mut self, edit: &mut computharp_core::arpeggiator::PatternEdit, create: bool) -> Result<(), String> {
+        let path = self.settings_path.as_ref().ok_or("Cannot save pattern: configuration path is unavailable")?;
+        let mut settings = self.current_settings()?;
+        let snapshot = edit.pending_save();
+        let original: settings::SavedPatternSetting = edit.persisted().clone().into();
+        let replacement: settings::SavedPatternSetting = snapshot.into();
+        if let Some(index) = settings.saved_patterns.iter().position(|pattern| pattern.id == replacement.id) {
+            if create || settings.saved_patterns[index] != original {
+                return Err("Pattern was changed elsewhere; resolve the conflict before saving".into());
+            }
+            settings.saved_patterns[index] = replacement;
+        } else {
+            if !create { return Err("Pattern was deleted; create a new pattern before saving".into()); }
+            settings.saved_patterns.push(replacement);
+        }
+        if let Some(instrument) = &self.instrument {
+            for player in 0..2 {
+                if instrument.arpeggiator_pattern_id(player) == Some(edit.id()) {
+                    settings.arpeggiator.selected[player] = Some(edit.id());
+                }
+            }
+        }
+        settings::validate(&settings)?;
+        let patterns = settings.saved_patterns.iter().cloned().map(Into::into).collect();
+        edit.persist(|_| settings::save(path, settings))?;
+        self.instrument.as_mut().ok_or("No instrument")?.set_saved_patterns(patterns)?;
+        self.touchpad_controls.settings_error = None;
+        Ok(())
+    }
+
+    fn save_arpeggiator_editor(&mut self, resolve_transition: bool) -> bool {
+        use computharp_core::arpeggiator::UnsavedDecision;
+        let Some(mut editor) = self.instrument.as_mut().and_then(Instrument::take_arpeggiator_editor) else {
+            return true;
+        };
+        if !resolve_transition && !editor.session_mut().is_dirty() {
+            if let Err(error) = self.instrument.as_mut().expect("instrument remains available")
+                .restore_arpeggiator_editor(editor) {
+                self.settings_error(error);
+                return false;
+            }
+            return true;
+        }
+        let result = if resolve_transition {
+            editor.session_mut().resolve(UnsavedDecision::Save,
+                |edit, create| self.persist_pattern_edit(edit, create))
+        } else {
+            editor.session_mut().save(|edit, create| self.persist_pattern_edit(edit, create)).map(|()| None)
+        };
+        if resolve_transition && result.is_err() {
+            if let Err(error) = editor.session_mut().resolve(UnsavedDecision::Cancel, |_, _| unreachable!()) {
+                eprintln!("Could not clear failed pattern transition: {error}");
+            }
+        }
+        let instrument = self.instrument.as_mut().expect("instrument remains available while saving");
+        if let Err(error) = instrument.restore_arpeggiator_editor(editor) {
+            eprintln!("{error}");
+            instrument.set_console_message(Some(error));
+            return false;
+        }
+        match result {
+            Ok(Some(transition)) => match instrument.apply_arpeggiator_transition(transition) {
+                Ok(()) => true,
+                Err(error) => {
+                    eprintln!("{error}");
+                    instrument.set_console_message(Some(error));
+                    false
+                }
+            },
+            Ok(None) => true,
+            Err(error) => {
+                instrument.set_console_message(Some(error.clone()));
+                self.settings_error(error);
+                false
+            }
         }
     }
 
@@ -706,6 +840,56 @@ impl ComputharpApp {
         }
     }
 
+    fn configure_clock(
+        &mut self, config: computharp_core::arpeggiator::ArpeggiatorConfig,
+        input: settings::MidiInputSetting,
+    ) -> Result<(), String> {
+        use computharp_core::arpeggiator::ClockSource;
+        config.validate().map_err(str::to_string)?;
+        let instrument = self.instrument.as_ref().ok_or("Instrument is unavailable")?;
+        let reusable = match (self.arp_clock.as_ref().map(|backend| &backend.device), config.clock) {
+            (Some(ExternalClock::Midi(_)), ClockSource::Midi) => self.arp_clock_input == input,
+            #[cfg(target_os = "linux")]
+            (Some(ExternalClock::Jack(_)), ClockSource::Jack) => true,
+            (None, ClockSource::Internal) => true,
+            _ => false,
+        };
+        let backend = if reusable { None } else {
+            let sink = instrument.arpeggiator_clock_input().paused();
+            Some(match config.clock {
+                ClockSource::Internal => None,
+                ClockSource::Midi => {
+                    let name = match &input {
+                        #[cfg(target_os = "linux")]
+                        settings::MidiInputSetting::Virtual => None,
+                        settings::MidiInputSetting::Port(name) => Some(name.as_str()),
+                        _ => return Err("Select a MIDI Clock input first".into()),
+                    };
+                    let device = ExternalClock::Midi(MidirClockInput::open(name, sink.clone())
+                        .map_err(|error| format!("Could not open MIDI Clock input: {error}"))?);
+                    Some(ClockBackend { device, sink })
+                }
+                ClockSource::Jack => {
+                    #[cfg(target_os = "linux")]
+                    {
+                        let device = ExternalClock::Jack(jack_transport::JackTransport::open(sink.clone())?);
+                        Some(ClockBackend { device, sink })
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    { return Err("JACK transport is supported only on Linux".into()); }
+                }
+            })
+        };
+        self.instrument.as_mut().expect("checked above").configure_arpeggiator(config)?;
+        if let Some(backend) = backend {
+            if let Some(previous) = &self.arp_clock { previous.sink.set_enabled(false)?; }
+            self.arp_clock = backend;
+            if let Some(current) = &self.arp_clock { current.sink.set_enabled(true)?; }
+        }
+        self.arp_clock_input = input;
+        Ok(())
+    }
+
     fn refresh_inputs(&mut self) {
         match MidirInput::port_names() {
             Ok(names) => {
@@ -716,6 +900,21 @@ impl ComputharpApp {
                 if self.pfp.selected_port.as_ref().is_some_and(|name| !ports.contains(name)) {
                     self.disconnect_input();
                     self.input_error("PMP MIDI input disappeared; reconnect it and select it again".into());
+                }
+                if matches!(&self.arp_clock_input, settings::MidiInputSetting::Port(name)
+                    if !ports.contains(&MidiInputSelection::Port(name.clone())))
+                    && self.arp_clock.as_ref().is_some_and(|backend| matches!(backend.device, ExternalClock::Midi(_)))
+                {
+                    if let Some(backend) = &self.arp_clock {
+                        if let Err(error) = backend.sink.failure(computharp_core::arpeggiator::ClockSource::Midi,
+                            "MIDI Clock input disconnected".into()) {
+                            eprintln!("Could not stop disconnected MIDI Clock: {error}");
+                        }
+                    }
+                    self.arp_clock = None;
+                    if let Some(instrument) = &mut self.instrument {
+                        instrument.set_console_message(Some("MIDI Clock input disconnected; reconnect and reselect it".into()));
+                    }
                 }
                 self.pfp.ports = ports;
             }
@@ -736,11 +935,10 @@ impl ComputharpApp {
         }
     }
 
-    /// Loads the mapping stored for the current play mode into the instrument and the editor fields.
+    /// Loads the PMP input mapping stored for the current play mode.
     fn load_mode_mapping(&mut self) {
         self.pfp.learning = None;
         let Some(instrument) = &mut self.instrument else { return };
-        self.touchpad_controls.output = OutputControls::from_mapping(instrument.output_mapping(instrument.editor_mode()));
         let Some(slot) = Self::mapping_slot(instrument.mode_for_source(ControlSource::Pmp)) else { return };
         let config = self.pfp_mappings[slot];
         match instrument.configure_pfp(config) {
@@ -762,8 +960,15 @@ impl ComputharpApp {
         let names = self.pfp.ports.iter().map(ToString::to_string).collect();
         let selected = self.pfp.selected_port.as_ref()
             .and_then(|port| self.pfp.ports.iter().position(|candidate| candidate == port));
+        let clock_selected = self.pfp.ports.iter().position(|port| match (port, &self.arp_clock_input) {
+            (MidiInputSelection::Port(a), settings::MidiInputSetting::Port(b)) => a == b,
+            #[cfg(target_os = "linux")]
+            (MidiInputSelection::Virtual, settings::MidiInputSetting::Virtual) => true,
+            _ => false,
+        });
         if let Some(instrument) = &mut self.instrument {
             instrument.set_console_ports(names, selected);
+            instrument.set_console_clock_port(clock_selected);
         }
     }
 
@@ -778,19 +983,6 @@ impl ComputharpApp {
         let mut reload_pmp = false;
         for event in events {
             match event {
-                ConsoleEvent::OutputMappingChanged => {
-                    if let Some(instrument) = &self.instrument {
-                        self.touchpad_controls.output =
-                            OutputControls::from_mapping(instrument.output_mapping(instrument.editor_mode()));
-                    }
-                    save = true;
-                }
-                ConsoleEvent::OutputSourceChanged => {
-                    if let Some(instrument) = &self.instrument {
-                        self.touchpad_controls.output =
-                            OutputControls::from_mapping(instrument.output_mapping(instrument.editor_mode()));
-                    }
-                }
                 ConsoleEvent::ExpressionRateChanged(hz) => {
                     self.touchpad_controls.expression_hz = hz;
                     save = true;
@@ -842,6 +1034,49 @@ impl ComputharpApp {
                         .is_some_and(|instrument| Self::mapping_slot(instrument.mode_for_source(ControlSource::Pmp)).is_some());
                     self.pfp.learning = (allowed && self.pfp.learning != Some(target)).then_some(target);
                 }
+                ConsoleEvent::SaveArpeggiator { resolve_transition } => {
+                    self.save_arpeggiator_editor(resolve_transition);
+                }
+                ConsoleEvent::ArpeggiatorClockRequested(source) => {
+                    if let Some(instrument) = &self.instrument {
+                        let mut config = instrument.arpeggiator_config();
+                        config.clock = source;
+                        match self.configure_clock(config, self.arp_clock_input.clone()) {
+                            Ok(()) => {
+                                if let Some(instrument) = &mut self.instrument { instrument.set_console_message(None); }
+                                save = true;
+                            }
+                            Err(error) => {
+                                eprintln!("{error}");
+                                if let Some(instrument) = &mut self.instrument { instrument.set_console_message(Some(error)); }
+                            }
+                        }
+                    }
+                }
+                ConsoleEvent::ArpeggiatorClockInputRequested(index) => {
+                    if let Some(instrument) = &mut self.instrument { instrument.clear_pending_clock_port(); }
+                    let input = match self.pfp.ports.get(index) {
+                        Some(MidiInputSelection::Port(name)) => Some(settings::MidiInputSetting::Port(name.clone())),
+                        #[cfg(target_os = "linux")]
+                        Some(MidiInputSelection::Virtual) => Some(settings::MidiInputSetting::Virtual),
+                        None => None,
+                    };
+                    let result = input.ok_or_else(|| "Selected MIDI Clock input is unavailable".to_string())
+                        .and_then(|input| {
+                            let config = self.instrument.as_ref().ok_or("Instrument is unavailable")?.arpeggiator_config();
+                            self.configure_clock(config, input)
+                        });
+                    match result {
+                        Ok(()) => {
+                            if let Some(instrument) = &mut self.instrument { instrument.set_console_message(None); }
+                            save = true;
+                        }
+                        Err(error) => {
+                            eprintln!("{error}");
+                            if let Some(instrument) = &mut self.instrument { instrument.set_console_message(Some(error)); }
+                        }
+                    }
+                }
                 ConsoleEvent::ResetSettings => reset = true,
             }
         }
@@ -849,6 +1084,7 @@ impl ComputharpApp {
             let mut defaults = settings::Settings::default();
             if let Some(instrument) = &self.instrument {
                 defaults.saved_layouts = instrument.saved_layouts().iter().cloned().map(Into::into).collect();
+                defaults.saved_patterns = instrument.saved_patterns().iter().cloned().map(Into::into).collect();
             }
             if let Err(error) = self.apply_settings(defaults) {
                 self.settings_error(error);
@@ -893,22 +1129,6 @@ impl ComputharpApp {
         self.pfp_mappings[slot] = PfpConfig::default();
         self.load_mode_mapping();
         self.save_settings();
-    }
-
-    fn apply_output_mapping(&mut self, reset: bool) {
-        let mapping = if reset { Ok(Default::default()) } else { self.touchpad_controls.output.mapping() };
-        match mapping {
-            Ok(mapping) => {
-                let Some(instrument) = &mut self.instrument else { return };
-                if let Err(error) = instrument.configure_output_mapping(instrument.editor_mode(), mapping) {
-                    self.settings_error(error);
-                    return;
-                }
-                self.touchpad_controls.output = OutputControls::from_mapping(mapping);
-                self.save_settings();
-            }
-            Err(error) => self.settings_error(error),
-        }
     }
 
     /// Returns true when the message was consumed by MIDI learn.
@@ -1088,6 +1308,7 @@ impl Drop for ComputharpApp {
 
 fn update(state: &mut ComputharpApp, message: Message) -> Task<Message> {
     match message {
+        Message::ClockTick => {}
         Message::WindowReady => state.window_ready = true,
         Message::WindowPoll => {
             if state.window_ready && !state.window_query_in_flight && !state.window_closing {
@@ -1104,6 +1325,11 @@ fn update(state: &mut ComputharpApp, message: Message) -> Task<Message> {
             eprintln!("Cannot read window settings: no window is open");
         }
         Message::WindowCloseRequested(id) => {
+            if state.instrument.as_ref().is_some_and(Instrument::arpeggiator_editor_open)
+                && !state.save_arpeggiator_editor(false)
+            {
+                eprintln!("Closing with an unsaved arpeggiator pattern");
+            }
             state.window_closing = true;
             if !state.window_ready { return iced::window::close(id); }
             return query_window(id, true, state.window_mode_revision);
@@ -1270,12 +1496,6 @@ fn update(state: &mut ComputharpApp, message: Message) -> Task<Message> {
         Message::Gui(GuiMessage::YccChanged(value)) => state.pfp.y_cc = value,
         Message::Gui(GuiMessage::ApplyMapping) => state.apply_mapping(),
         Message::Gui(GuiMessage::ResetMapping) => state.reset_mapping(),
-        Message::Gui(GuiMessage::ExpressionOutputSelected(kind)) => state.touchpad_controls.output.expression_kind = kind,
-        Message::Gui(GuiMessage::ModulationOutputSelected(kind)) => state.touchpad_controls.output.modulation_kind = kind,
-        Message::Gui(GuiMessage::MultitouchDistanceOutputSelected(kind)) => state.touchpad_controls.output.multitouch_distance_kind = kind,
-        Message::Gui(GuiMessage::MultitouchAreaOutputSelected(kind)) => state.touchpad_controls.output.multitouch_area_kind = kind,
-        Message::Gui(GuiMessage::ApplyOutputMapping) => state.apply_output_mapping(false),
-        Message::Gui(GuiMessage::ResetOutputMapping) => state.apply_output_mapping(true),
         Message::Gui(GuiMessage::VibratoChanged(enabled)) => {
             state.pfp.vibrato = enabled;
             if let Some(instrument) = &mut state.instrument {
@@ -1331,6 +1551,16 @@ fn update(state: &mut ComputharpApp, message: Message) -> Task<Message> {
             }
         }
         Message::PollInput => {
+            if let Some(error) = state.arp_clock.as_mut().and_then(ClockBackend::poll_error) {
+                eprintln!("Arpeggiator clock: {error}");
+                if let Some(instrument) = &mut state.instrument { instrument.set_console_message(Some(error)); }
+            }
+            if let Some(instrument) = &mut state.instrument {
+                match instrument.take_arpeggiator_error() {
+                    Ok(Some(error)) | Err(error) => instrument.set_console_message(Some(error)),
+                    Ok(None) => {}
+                }
+            }
             if let Some(input) = &mut state.midi_input {
                 match input.poll_events() {
                     Ok(events) => {
@@ -1390,7 +1620,8 @@ fn update(state: &mut ComputharpApp, message: Message) -> Task<Message> {
             let now = state.clock.elapsed();
             if now.saturating_sub(state.last_input_check) >= Duration::from_secs(1) {
                 state.last_input_check = now;
-                if state.midi_input.is_some() {
+                if state.midi_input.is_some() || state.arp_clock.as_ref()
+                    .is_some_and(|backend| matches!(backend.device, ExternalClock::Midi(_))) {
                     state.refresh_inputs();
                 }
             }
@@ -1437,7 +1668,12 @@ fn subscription(state: &ComputharpApp) -> Subscription<Message> {
     } else {
         Subscription::none()
     };
-    Subscription::batch([poll, iced::time::every(Duration::from_secs(1)).map(|_| Message::WindowPoll),
+    let clock_tick = if state.instrument.is_some() {
+        iced::time::every(Duration::from_millis(33)).map(|_| Message::ClockTick)
+    } else {
+        Subscription::none()
+    };
+    Subscription::batch([poll, clock_tick, iced::time::every(Duration::from_secs(1)).map(|_| Message::WindowPoll),
         iced::window::close_requests().map(Message::WindowCloseRequested),
         iced::window::resize_events()
         .map(|(id, _)| Message::WindowResizeRequested(id)),
@@ -1640,6 +1876,7 @@ mod tests {
                 settings::NumpadRouteSetting { channel: Some(12), destination: Some("keypad two".into()) },
             ],
             row_offsets: [1, -2, 0, 3, 0],
+            clock_meter: settings::ClockMeterSetting { numerator: 6, denominator: 8 },
             keyboard_octaves: [1, -2],
             keyboard_transposes: [-3, 5],
             primary_keyboard_device: Some("first".into()),
@@ -1649,6 +1886,8 @@ mod tests {
             }),
             ..Default::default()
         };
+        wanted.mapping_cards[0] = Some(Vec::new());
+        wanted.mapping_cards[3] = Some(vec![computharp_core::surface_mapping::MappingCard::default()]);
         #[cfg(target_os = "linux")]
         {
             assert!(wanted.migrate_linux_outputs());
@@ -1667,14 +1906,19 @@ mod tests {
         deck.selected[0] = 42;
         wanted.numpad_deck = Some(deck.clone());
         app.apply_settings(wanted.clone()).unwrap();
+        assert_eq!(app.current_settings().unwrap().clock_meter, wanted.clock_meter);
         app.mapping_event(ConsoleEvent::MappingSave("duet".into()));
-        let reset = settings::Settings {
+        let mut reset = settings::Settings {
             midi_outputs: Some(settings::MidiOutputs { shared: None, players: None }),
             ..Default::default()
         };
+        reset.mapping_cards[3] = Some(Vec::new());
         app.apply_settings(reset.clone()).unwrap();
+        assert_eq!(app.current_settings().unwrap().mapping_cards, reset.mapping_cards);
         app.mapping_event(ConsoleEvent::MappingLoad("duet".into()));
         let actual = app.current_settings().unwrap();
+        assert_eq!(actual.clock_meter, wanted.clock_meter);
+        assert_eq!(actual.mapping_cards, wanted.mapping_cards);
         assert!(actual.multiplayer_enabled);
         assert_eq!(actual.player_modes, wanted.player_modes);
         assert_eq!(actual.multitouch_enabled, wanted.multitouch_enabled);
@@ -1699,8 +1943,17 @@ mod tests {
         }
         assert!(settings::load(&path).unwrap().unwrap().multiplayer_enabled);
         assert!(!settings::load(&path).unwrap().unwrap().x_output);
+        assert_eq!(settings::load(&path).unwrap().unwrap().mapping_cards, wanted.mapping_cards);
+        let reopened_instrument = Instrument::new(Box::new(OutputGuard::new(Box::new(MultiplayerMidi {
+            fail_enable: failure.clone(),
+            outputs: computharp_core::midi::MidiOutputSelections { shared: None, players: None },
+        }))));
+        let mut reopened = test_app(reopened_instrument);
+        reopened.restore_settings(path.clone());
+        assert_eq!(reopened.current_settings().unwrap().mapping_cards, wanted.mapping_cards);
 
         app.apply_settings(reset.clone()).unwrap();
+        assert_eq!(app.current_settings().unwrap().clock_meter, reset.clock_meter);
         failure.store(true, Ordering::SeqCst);
         app.mapping_event(ConsoleEvent::MappingLoad("duet".into()));
         let after = app.current_settings().unwrap();
@@ -1709,7 +1962,9 @@ mod tests {
         assert_eq!(after.keyboard_octaves, [0, 0]);
         assert_eq!(after.row_offsets, [0; 5]);
         assert_eq!(after.midi_outputs, Some(settings::MidiOutputs { shared: None, players: None }));
+        assert_eq!(after.clock_meter, reset.clock_meter, "Failed preset apply restores the previous meter");
         assert_eq!(after.numpad_deck, Some(reset.deck()));
+        assert_eq!(after.mapping_cards, reset.mapping_cards);
         assert!(app.instrument.as_ref().unwrap().console_view().message.unwrap().contains("player output unavailable"));
         let mut missing = wanted.clone();
         missing.midi_outputs.as_mut().unwrap().shared = Some("missing".into());
@@ -1736,24 +1991,54 @@ mod tests {
         let mut json: serde_json::Value = serde_json::from_slice(&std::fs::read(&preset).unwrap()).unwrap();
         json["version"] = 1.into();
         json.as_object_mut().unwrap().remove("configuration");
+        json.as_object_mut().unwrap().remove("mapping_cards");
         std::fs::write(&preset, serde_json::to_vec(&json).unwrap()).unwrap();
         let instrument = app.instrument.as_mut().unwrap();
         instrument.set_scale_selection(Some(computharp_core::music::AbsNotes::D),
             computharp_core::music::ScaleCodes::Dorian);
         instrument.primary_keyboard.octave = 2;
         instrument.set_layout(1, 3, [1, -2, 0, 0, 0]).unwrap();
+        instrument.set_clock_meter(computharp_core::clock_view::ClockMeter { numerator: 3, denominator: 4 }).unwrap();
         instrument.set_bow_mode(Mode::Pad);
+        instrument.configure_mapping_cards(Mode::Bow, ControlSource::Touchpad,
+            Some(vec![computharp_core::surface_mapping::MappingCard::default()])).unwrap();
         app.mapping_event(ConsoleEvent::MappingLoad("legacy".into()));
         let current = app.current_settings().unwrap();
+        assert!(current.mapping_cards.iter().all(Option::is_none));
         assert_eq!(current.solo_mode, Mode::Pad);
         assert_eq!(current.keyboard_octaves, [2, 0]);
         assert_eq!(current.row_offsets, [1, -2, 0, 0, 0]);
         assert_eq!(current.scale_root, Some(computharp_core::music::AbsNotes::D));
         assert_eq!(current.scale_mode, computharp_core::music::ScaleCodes::Dorian);
+        assert_eq!(current.clock_meter, settings::ClockMeterSetting { numerator: 3, denominator: 4 },
+            "A mapping-only preset preserves the active global meter");
         std::fs::remove_file(preset).unwrap();
         std::fs::remove_dir(directory.join("mappings")).unwrap();
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn applying_card_banks_validates_effective_numpad_routing() {
+        use computharp_core::numpad::NumpadBinding;
+        use computharp_core::surface_mapping::{MappingCard, MappingTarget};
+        use computharp_core::midi::OutputDestination;
+        let mut app = test_app(sounding_touchpad(Arc::default()));
+        let mut settings = settings::Settings::default();
+        settings.mapping_cards = std::array::from_fn(|_| Some(Vec::new()));
+        settings.numpads[0].keys[0] = NumpadBinding::Cc {
+            controller: 11, on: 127, off: 0, toggle: false,
+        };
+        app.apply_settings(settings.clone()).unwrap();
+        assert_eq!(app.current_settings().unwrap().mapping_cards, settings.mapping_cards);
+        app.apply_settings(settings.clone()).unwrap();
+        assert_eq!(app.current_settings().unwrap().output_mappings, settings.output_mappings);
+        settings.mapping_cards[3] = Some(vec![MappingCard {
+            target: MappingTarget::Midi(OutputDestination::Cc(11)), ..Default::default()
+        }]);
+        assert!(app.apply_settings(settings).is_err());
+        assert!(app.current_settings().unwrap().mapping_cards.iter()
+            .all(|bank| bank.as_ref().is_some_and(Vec::is_empty)));
     }
 
     fn event(device: &str, key_code: u16, state: KeyPressState) -> RawKeyEvent {
@@ -1920,7 +2205,9 @@ mod tests {
     fn test_app(instrument: Instrument) -> ComputharpApp {
         ComputharpApp {
             instrument: Some(instrument), input: None, error: None,
-            gui: IcedAdapter::new(), midi_input: None, pfp: PfpControls::default(), pfp_mappings: [PfpConfig::default(); 4],
+            gui: IcedAdapter::new(), midi_input: None, arp_clock: None,
+            arp_clock_input: settings::ArpeggiatorSetting::default().clock_input,
+            pfp: PfpControls::default(), pfp_mappings: [PfpConfig::default(); 4],
             clock: Instant::now(), last_input_check: Duration::ZERO, input_since: Duration::ZERO,
             focused: false, escape_down: false,
             console_enter_down: false,
@@ -1928,7 +2215,8 @@ mod tests {
             keyboard_capture: KeyboardCapture::default(),
             ui_scale: fit_scale(f64::from(INITIAL_WIDTH), f64::from(INITIAL_HEIGHT)), window_width: initial_window_width(),
             window: settings::WindowSettings::default(), window_ready: true,
-            window_query_in_flight: false, window_mode_revision: 0, window_closing: false, minimize_status_unavailable: false,
+            window_query_in_flight: false, window_mode_revision: 0, window_closing: false,
+            minimize_status_unavailable: false,
             touchpad_attempted: false,
             touchpad_controls: TouchpadControls::default(),
             settings_path: None,
@@ -1936,6 +2224,128 @@ mod tests {
             #[cfg(target_os = "linux")]
             touchpad: None,
         }
+    }
+
+    #[test]
+    fn clock_meter_app_apply_reset_preset_and_rollback_are_consistent() {
+        let directory = std::path::PathBuf::from(format!("clock-meter-app-test-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let failure = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let instrument = Instrument::new(Box::new(OutputGuard::new(Box::new(MultiplayerMidi {
+            fail_enable: failure.clone(),
+            outputs: computharp_core::midi::MidiOutputSelections { shared: None, players: None },
+        }))));
+        let mut app = test_app(instrument);
+        app.settings_path = Some(directory.join("settings.conf"));
+        app.mappings_dir = Some(directory.join("mappings"));
+
+        let mut six_eight = settings::Settings::default();
+        six_eight.clock_meter = settings::ClockMeterSetting { numerator: 6, denominator: 8 };
+        app.apply_settings(six_eight.clone()).unwrap();
+        app.persist_settings().unwrap();
+        assert_eq!(settings::load(app.settings_path.as_ref().unwrap()).unwrap().unwrap().clock_meter,
+            six_eight.clock_meter);
+
+        mappings::save(app.mappings_dir.as_ref().unwrap(), "complete", &six_eight).unwrap();
+        let mut three_four = app.current_settings().unwrap();
+        three_four.clock_meter = settings::ClockMeterSetting { numerator: 3, denominator: 4 };
+        app.apply_settings(three_four.clone()).unwrap();
+        app.mapping_event(ConsoleEvent::MappingLoad("complete".into()));
+        assert_eq!(app.current_settings().unwrap().clock_meter, six_eight.clock_meter);
+
+        let mut legacy_json: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(app.mappings_dir.as_ref().unwrap().join("complete.json")).unwrap(),
+        ).unwrap();
+        legacy_json["version"] = 1.into();
+        legacy_json.as_object_mut().unwrap().remove("configuration");
+        std::fs::write(app.mappings_dir.as_ref().unwrap().join("legacy.json"),
+            serde_json::to_vec(&legacy_json).unwrap()).unwrap();
+        three_four = app.current_settings().unwrap();
+        three_four.clock_meter = settings::ClockMeterSetting { numerator: 3, denominator: 4 };
+        app.apply_settings(three_four).unwrap();
+        app.mapping_event(ConsoleEvent::MappingLoad("legacy".into()));
+        assert_eq!(app.current_settings().unwrap().clock_meter,
+            settings::ClockMeterSetting { numerator: 3, denominator: 4 });
+
+        app.apply_settings(settings::Settings::default()).unwrap();
+        assert_eq!(app.current_settings().unwrap().clock_meter, settings::ClockMeterSetting::default());
+        failure.store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut failed = settings::Settings::default();
+        failed.clock_meter = settings::ClockMeterSetting { numerator: 6, denominator: 8 };
+        failed.multiplayer_enabled = true;
+        assert!(app.apply_settings(failed).is_err());
+        assert_eq!(app.current_settings().unwrap().clock_meter, settings::ClockMeterSetting::default());
+
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn quantizer_menu_changes_are_saved_and_restored() {
+        use computharp_core::console::ConsoleKey;
+        use std::sync::atomic::AtomicBool;
+        let directory = std::path::PathBuf::from(format!("quantizer-app-test-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("settings.conf");
+        let new_app = || test_app(Instrument::new(Box::new(OutputGuard::new(Box::new(MultiplayerMidi {
+            fail_enable: Arc::new(AtomicBool::new(false)),
+            outputs: computharp_core::midi::MidiOutputSelections { shared: None, players: None },
+        })))));
+        let mut app = new_app();
+        app.restore_settings(path.clone());
+        let instrument = app.instrument.as_mut().unwrap();
+        let release = instrument.quantizer_config().quantize_release;
+        instrument.set_console_active(true);
+        for key in [ConsoleKey::Digit(6), ConsoleKey::Digit(9), ConsoleKey::Digit(1),
+            ConsoleKey::Digit(2), ConsoleKey::Right, ConsoleKey::Digit(3)] {
+            instrument.console_input(key);
+        }
+        let expected = settings::QuantizerSetting::from(instrument.quantizer_config());
+        assert!(expected.enabled);
+        assert_ne!(expected.quantize_release, release);
+        assert!(app.apply_console_events());
+        assert_eq!(settings::load(&path).unwrap().unwrap().quantizer, expected);
+        let mut restored = new_app();
+        restored.restore_settings(path.clone());
+        assert!(restored.touchpad_controls.settings_error.is_none());
+        assert_eq!(settings::QuantizerSetting::from(restored.instrument.as_ref().unwrap().quantizer_config()), expected);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn playback_shortcut_saves_quantizer_state_outside_console() {
+        use std::sync::atomic::AtomicBool;
+        let directory = std::path::PathBuf::from(format!("playback-shortcut-test-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("settings.conf");
+        let new_app = || test_app(Instrument::new(Box::new(OutputGuard::new(Box::new(MultiplayerMidi {
+            fail_enable: Arc::new(AtomicBool::new(false)),
+            outputs: computharp_core::midi::MidiOutputSelections { shared: None, players: None },
+        })))));
+        let mut app = new_app();
+        app.restore_settings(path.clone());
+        app.instrument.as_mut().unwrap().set_primary_device("keyboard".into());
+        for (arp_enabled, quantizer_enabled) in [(true, false), (false, true), (false, false)] {
+            let instrument = app.instrument.as_mut().unwrap();
+            assert!(!instrument.console_active());
+            for (code, state) in [
+                (0xA3, KeyPressState::Down), (0xA2, KeyPressState::Down),
+                (0xA2, KeyPressState::Up), (0xA3, KeyPressState::Up),
+            ] {
+                instrument.process_key_event("keyboard", code, state);
+            }
+            assert_eq!(instrument.arpeggiator_enabled(), arp_enabled);
+            assert_eq!(instrument.quantizer_config().enabled, quantizer_enabled);
+            if !arp_enabled {
+                assert!(app.apply_console_events());
+                assert_eq!(settings::load(&path).unwrap().unwrap().quantizer.enabled, quantizer_enabled);
+                let mut restored = new_app();
+                restored.restore_settings(path.clone());
+                assert_eq!(restored.instrument.as_ref().unwrap().quantizer_config().enabled, quantizer_enabled);
+            }
+        }
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(directory).unwrap();
     }
 
     #[test]
@@ -2526,9 +2936,8 @@ mod tests {
     }
 
     #[test]
-    fn output_destinations_are_saved_per_mode_and_reset_does_not_change_other_modes_or_input() {
+    fn legacy_output_destinations_are_restored_per_mode() {
         use computharp_core::midi::{OutputDestination as Destination, OutputMapping};
-        use computharp_gui_iced::OutputKind;
 
         let directory = std::env::temp_dir().join(format!("computharp-output-mappings-{}", std::process::id()));
         std::fs::create_dir(&directory).unwrap();
@@ -2538,7 +2947,7 @@ mod tests {
         })))));
         let mut app = make_app();
         app.restore_settings(path.clone());
-        let mut expected = [
+        let expected = [
             OutputMapping { expression: Destination::PitchBend, modulation: Destination::ChannelPressure, ..Default::default() },
             OutputMapping { expression: Destination::Cc(74), modulation: Destination::Disabled, ..Default::default() },
             OutputMapping { expression: Destination::ChannelPressure, modulation: Destination::PitchBend, ..Default::default() },
@@ -2552,11 +2961,9 @@ mod tests {
         for ((mode, source), mapping) in Mode::MAPPING_SLOTS.into_iter().zip(expected) {
             let _ = update(&mut app, Message::Gui(GuiMessage::ModeSelected(mode)));
             app.instrument.as_mut().unwrap().set_output_source(source);
-            app.apply_console_events();
-            app.touchpad_controls.output = OutputControls::from_mapping(mapping);
-            let _ = update(&mut app, Message::Gui(GuiMessage::ApplyOutputMapping));
-            assert!(app.touchpad_controls.settings_error.is_none());
+            app.instrument.as_mut().unwrap().configure_output_mapping(mode, mapping).unwrap();
         }
+        app.save_settings();
         let _ = update(&mut app, Message::Gui(GuiMessage::ExpressionRateChanged(20)));
         drop(app);
 
@@ -2566,25 +2973,8 @@ mod tests {
         for ((mode, source), mapping) in Mode::MAPPING_SLOTS.into_iter().zip(expected) {
             let _ = update(&mut reopened, Message::Gui(GuiMessage::ModeSelected(mode)));
             reopened.instrument.as_mut().unwrap().set_output_source(source);
-            reopened.apply_console_events();
-            assert_eq!(reopened.touchpad_controls.output.mapping().unwrap(), mapping);
             assert_eq!(reopened.instrument.as_ref().unwrap().source_output_mapping(mode, source), mapping);
         }
-        let saved = std::fs::read(&path).unwrap();
-        let _ = update(&mut reopened, Message::Gui(GuiMessage::ExpressionOutputSelected(OutputKind::PitchBend)));
-        let _ = update(&mut reopened, Message::Gui(GuiMessage::ModulationOutputSelected(OutputKind::PitchBend)));
-        let _ = update(&mut reopened, Message::Gui(GuiMessage::ApplyOutputMapping));
-        assert!(reopened.touchpad_controls.settings_error.is_some());
-        assert_eq!(std::fs::read(&path).unwrap(), saved);
-        assert_eq!(reopened.instrument.as_ref().unwrap().output_mappings(), expected);
-        let input_mappings = reopened.pfp_mappings.map(|c| (c.channel, c.x_cc, c.y_cc));
-        let _ = update(&mut reopened, Message::Gui(GuiMessage::ModeSelected(Mode::Bow)));
-        let _ = update(&mut reopened, Message::Gui(GuiMessage::ResetOutputMapping));
-        expected[3] = OutputMapping::default();
-        assert_eq!(reopened.instrument.as_ref().unwrap().output_mappings(), expected);
-        assert_eq!(reopened.pfp_mappings.map(|c| (c.channel, c.x_cc, c.y_cc)), input_mappings);
-        assert_eq!(settings::load(&path).unwrap().unwrap().output_mappings, expected);
-        assert!(reopened.touchpad_controls.settings_error.is_none());
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(directory).unwrap();
     }
@@ -2689,9 +3079,7 @@ mod tests {
     }
 
     #[test]
-    fn terminal_midi_out_edits_apply_validate_reset_and_persist_with_the_guard_rate() {
-        use computharp_core::midi::{OutputDestination, OutputMapping};
-
+    fn terminal_midi_out_guard_rate_is_adjustable_and_persisted() {
         let directory = std::env::temp_dir().join(format!("computharp-terminal-out-{}", std::process::id()));
         std::fs::create_dir(&directory).unwrap();
         let path = directory.join("touchpad.conf");
@@ -2702,50 +3090,17 @@ mod tests {
             instrument.process_key_event("keyboard", code, KeyPressState::Down);
             instrument.process_key_event("keyboard", code, KeyPressState::Up);
         };
-        let (right, minus, up_digit, plus, enter) = (0x27, 0x6D, 0x60, 0x6B, computharp_core::input::NUMPAD_ENTER);
+        let (right, minus, up_digit, plus) = (0x27, 0x6D, 0x60, 0x6B);
         let digit = |n: u16| up_digit + n;
-        let mapping = |app: &ComputharpApp| app.instrument.as_ref().unwrap().output_mapping(BowModeView::Pad);
         let view = |app: &ComputharpApp| app.instrument.as_ref().unwrap().view_model().console;
 
         app.instrument.as_mut().unwrap().set_console_active(true);
         press(&mut app, digit(4));
         assert_eq!(view(&app).breadcrumb, "computharp > midi out");
-        assert_eq!(view(&app).entries[0].label, "Y", "Touchpad modes label the source Y");
-
-        // Edits are pending (marked with *) until applied; leaving discards them.
-        press(&mut app, right);
-        assert_eq!(view(&app).entries[0].value.as_deref(), Some("CC12 (Effect control 1) *"));
-        assert_eq!(mapping(&app).expression, OutputDestination::Cc(11));
-        press(&mut app, 0x08);
-        press(&mut app, digit(4));
-        assert_eq!(view(&app).entries[0].value.as_deref(), Some("CC11 (Expression)"));
-
-        press(&mut app, right);
-        press(&mut app, enter);
-        assert_eq!(mapping(&app).expression, OutputDestination::Cc(12));
-        app.apply_console_events();
-        assert_eq!(app.touchpad_controls.output.mapping().unwrap(), mapping(&app));
-        assert_eq!(settings::load(&path).unwrap().unwrap().output_mappings[4], mapping(&app));
-
-        // A conflicting edit is rejected with a message and leaves the applied mapping alone.
-        press(&mut app, 0x28);
-        press(&mut app, plus);
-        press(&mut app, right);
-        assert_eq!(view(&app).entries[1].value.as_deref(), Some("CC12 (Effect control 1) *"));
-        let before = mapping(&app);
-        press(&mut app, enter);
-        assert!(view(&app).message.is_some_and(|message| message.contains("different")));
-        assert_eq!(mapping(&app), before);
-        assert!(app.instrument.as_mut().unwrap().take_console_events().is_empty());
-
-        press(&mut app, digit(5));
-        assert_eq!(mapping(&app), OutputMapping::default());
-        assert!(view(&app).message.is_none());
-        app.apply_console_events();
-        assert_eq!(settings::load(&path).unwrap().unwrap().output_mappings[4], OutputMapping::default());
+        assert_eq!(view(&app).entries[0].label, "Guard");
+        assert_eq!(view(&app).entries[1].label, "Surface mapping cards");
 
         // Guard steps by 5, jumps by 10, clamps and only reports real changes.
-        press(&mut app, digit(3));
         press(&mut app, right);
         press(&mut app, plus);
         press(&mut app, minus);
@@ -2757,7 +3112,7 @@ mod tests {
             press(&mut app, plus);
         }
         assert_eq!(app.instrument.as_ref().unwrap().expression_rate(), 100);
-        assert_eq!(view(&app).entries[2].value.as_deref(), Some("100 msg/s"));
+        assert_eq!(view(&app).entries[0].value.as_deref(), Some("100 msg/s"));
         app.instrument.as_mut().unwrap().take_console_events();
         press(&mut app, plus);
         assert!(app.instrument.as_mut().unwrap().take_console_events().is_empty());
@@ -3121,7 +3476,7 @@ mod tests {
     }
 
     #[test]
-    fn terminal_midi_out_without_a_touch_mode_only_offers_the_guard() {
+    fn terminal_midi_out_without_a_touch_mode_offers_guard_and_cards() {
         let mut app = test_app(sounding_touchpad_mode(Arc::default(), BowModeView::Off));
         let instrument = app.instrument.as_mut().unwrap();
         instrument.set_console_active(true);
@@ -3129,8 +3484,9 @@ mod tests {
             instrument.process_key_event("keyboard", code, KeyPressState::Down);
         }
         let view = instrument.view_model().console;
-        assert_eq!(view.entries.len(), 1);
+        assert_eq!(view.entries.len(), 2);
         assert_eq!(view.entries[0].label, "Guard");
+        assert_eq!(view.entries[1].label, "Surface mapping cards");
         assert!(view.message.is_some_and(|message| message.contains("Select")));
         instrument.process_key_event("keyboard", computharp_core::input::NUMPAD_ENTER, KeyPressState::Down);
         assert!(instrument.take_console_events().is_empty());
@@ -3393,6 +3749,219 @@ mod tests {
     }
 
     #[test]
+    fn saved_patterns_survive_reopening_preset_load_and_general_reset() {
+        use computharp_core::arpeggiator::{Pattern, SavedPattern};
+        use computharp_core::console::ConsoleKey;
+        let directory = std::env::temp_dir().join(format!("computharp-pattern-library-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("touchpad.conf");
+        let mut app = test_app(sounding_touchpad(Arc::default()));
+        app.restore_settings(path.clone());
+        app.mapping_event(ConsoleEvent::MappingSave("before".into()));
+        let pattern = SavedPattern { id: 8, name: "Arp".into(), pattern: Pattern::from_rows([1, 0, 0, 0, 1 << 63]) };
+        app.instrument.as_mut().unwrap().set_saved_patterns(vec![pattern.clone()]).unwrap();
+        app.persist_settings().unwrap();
+
+        let mut reopened = test_app(sounding_touchpad(Arc::default()));
+        reopened.restore_settings(path.clone());
+        assert_eq!(reopened.instrument.as_ref().unwrap().saved_patterns(), &[pattern.clone()]);
+        reopened.mapping_event(ConsoleEvent::MappingLoad("before".into()));
+        assert_eq!(reopened.instrument.as_ref().unwrap().saved_patterns(), &[pattern.clone()]);
+        let instrument = reopened.instrument.as_mut().unwrap();
+        instrument.set_console_active(true);
+        instrument.console_input(ConsoleKey::Digit(9));
+        instrument.console_input(ConsoleKey::Digit(2));
+        reopened.apply_console_events();
+        assert_eq!(settings::load(&path).unwrap().unwrap().saved_patterns,
+            vec![settings::SavedPatternSetting::from(pattern)]);
+        std::fs::remove_file(path).unwrap();
+        let mappings = reopened.mappings_dir.as_ref().unwrap();
+        std::fs::remove_file(mappings.join("before.json")).unwrap();
+        std::fs::remove_dir(mappings).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn arpeggiator_note_modes_persist_separately_for_each_player() {
+        use computharp_core::arpeggiator::NoteMode;
+        use computharp_core::console::ConsoleKey;
+        let directory = std::env::temp_dir().join(format!("computharp-arp-modes-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("touchpad.conf");
+        let mut app = test_app(sounding_touchpad(Arc::default()));
+        app.restore_settings(path.clone());
+        let instrument = app.instrument.as_mut().unwrap();
+        instrument.set_console_active(true);
+        for digit in [6, 8, 9, 1, 3] { instrument.console_input(ConsoleKey::Digit(digit)); }
+        assert_eq!(instrument.arpeggiator_note_modes(), [NoteMode::Literal, NoteMode::Cyclic]);
+        app.apply_console_events();
+        let mut reopened = test_app(sounding_touchpad(Arc::default()));
+        reopened.restore_settings(path.clone());
+        assert_eq!(reopened.instrument.as_ref().unwrap().arpeggiator_note_modes(),
+            [NoteMode::Literal, NoteMode::Cyclic]);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn pattern_edits_persist_only_after_success_and_reject_stale_writes() {
+        use computharp_core::arpeggiator::{Pattern, PatternEdit, SavedPattern};
+        let directory = std::env::temp_dir().join(format!("computharp-pattern-save-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("touchpad.conf");
+        let mut app = test_app(sounding_touchpad(Arc::default()));
+        app.restore_settings(path.clone());
+        let mut edit = PatternEdit::new(SavedPattern { id: 1, name: "Arp".into(), pattern: Pattern::default() }).unwrap();
+        edit.toggle(0, 0).unwrap();
+        app.settings_path = Some(directory.clone());
+        assert!(app.persist_pattern_edit(&mut edit, true).is_err());
+        assert!(edit.is_dirty());
+        assert!(app.instrument.as_ref().unwrap().saved_patterns().is_empty());
+        assert!(!path.exists());
+        app.settings_path = Some(path.clone());
+        app.persist_pattern_edit(&mut edit, true).unwrap();
+        assert!(!edit.is_dirty());
+        assert_eq!(settings::load(&path).unwrap().unwrap().saved_patterns[0].rows[0], 1);
+
+        let mut concurrent = PatternEdit::new(edit.persisted().clone()).unwrap();
+        edit.toggle(1, 0).unwrap();
+        app.persist_pattern_edit(&mut edit, false).unwrap();
+        concurrent.toggle(2, 0).unwrap();
+        assert!(app.persist_pattern_edit(&mut concurrent, false).unwrap_err().contains("changed elsewhere"));
+        assert!(concurrent.is_dirty());
+        assert_eq!(settings::load(&path).unwrap().unwrap().saved_patterns[0].rows[1], 1);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn editor_autosaves_new_and_changed_patterns_and_retains_failed_edits() {
+        let directory = std::env::temp_dir().join(format!("computharp-pattern-enter-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("touchpad.conf");
+        let mut app = test_app(sounding_touchpad(Arc::default()));
+        app.restore_settings(path.clone());
+        {
+            let instrument = app.instrument.as_mut().unwrap();
+            instrument.process_key_event("keyboard", 0xA5, KeyPressState::Down);
+            instrument.process_key_event("keyboard", 0x7B, KeyPressState::Down);
+            instrument.process_key_event("keyboard", 0x7B, KeyPressState::Up);
+            instrument.process_key_event("keyboard", 0xA5, KeyPressState::Up);
+            assert!(instrument.arpeggiator_editor_open());
+        }
+        app.apply_console_events();
+        assert_eq!(settings::load(&path).unwrap().unwrap().saved_patterns[0].rows[0], 0);
+        app.settings_path = Some(directory.clone());
+        let instrument = app.instrument.as_mut().unwrap();
+        instrument.process_key_event("keyboard", 0x58, KeyPressState::Down);
+        instrument.process_key_event("keyboard", 0x58, KeyPressState::Up);
+        app.apply_console_events();
+        assert_eq!(app.instrument.as_ref().unwrap().arpeggiator_pattern(0).unwrap().get(0, 1), Some(true));
+        assert_eq!(settings::load(&path).unwrap().unwrap().saved_patterns[0].rows[0], 0);
+        {
+            let instrument = app.instrument.as_mut().unwrap();
+            for (key, state) in [(0xA5, KeyPressState::Down), (0x4D, KeyPressState::Down),
+                (0x4D, KeyPressState::Up), (0xA5, KeyPressState::Up)] {
+                instrument.process_key_event("keyboard", key, state);
+            }
+        }
+        app.apply_console_events();
+        assert!(app.instrument.as_ref().unwrap().arpeggiator_editor_open());
+        assert!(!app.instrument.as_ref().unwrap().mapping_editor_open());
+        app.settings_path = Some(path.clone());
+        {
+            let instrument = app.instrument.as_mut().unwrap();
+            for (key, state) in [(0xA5, KeyPressState::Down), (0x4D, KeyPressState::Down),
+                (0x4D, KeyPressState::Up), (0xA5, KeyPressState::Up)] {
+                instrument.process_key_event("keyboard", key, state);
+            }
+        }
+        app.apply_console_events();
+        assert!(app.instrument.as_ref().unwrap().mapping_editor_open());
+        assert_eq!(settings::load(&path).unwrap().unwrap().saved_patterns[0].rows[0], 2);
+        {
+            let instrument = app.instrument.as_mut().unwrap();
+            for (key, state) in [(0xA5, KeyPressState::Down), (0x41, KeyPressState::Down),
+                (0x41, KeyPressState::Up), (0xA5, KeyPressState::Up)] {
+                instrument.process_key_event("keyboard", key, state);
+            }
+            assert!(instrument.arpeggiator_editor_open());
+        }
+        let instrument = app.instrument.as_mut().unwrap();
+        instrument.process_key_event("keyboard", 0x43, KeyPressState::Down);
+        instrument.process_key_event("keyboard", 0x43, KeyPressState::Up);
+        app.apply_console_events();
+        let saved = settings::load(&path).unwrap().unwrap();
+        assert_eq!(saved.saved_patterns[0].rows[0], 6);
+        assert_eq!(saved.arpeggiator.selected, [Some(saved.saved_patterns[0].id), None]);
+        let mut reopened = test_app(sounding_touchpad(Arc::default()));
+        reopened.restore_settings(path.clone());
+        assert_eq!(reopened.instrument.as_ref().unwrap().arpeggiator_pattern(0).unwrap().get(0, 1), Some(true));
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn autosave_serializes_pattern_switches_and_close_never_blocks_on_failure() {
+        use computharp_core::arpeggiator::{EditorTransition, Pattern, SavedPattern};
+        let directory = std::env::temp_dir().join(format!("computharp-pattern-switch-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("touchpad.conf");
+        let mut app = test_app(sounding_touchpad(Arc::default()));
+        app.restore_settings(path.clone());
+        let instrument = app.instrument.as_mut().unwrap();
+        instrument.set_saved_patterns(vec![
+            SavedPattern { id: 1, name: "First".into(), pattern: Pattern::default() },
+            SavedPattern { id: 2, name: "Second".into(), pattern: Pattern::default() },
+        ]).unwrap();
+        instrument.select_arpeggiator_pattern(0, 1).unwrap();
+        instrument.open_arpeggiator_editor(0).unwrap();
+        instrument.arpeggiator_editor_key(0, 0x58, true).unwrap();
+        instrument.arpeggiator_editor_key(0, 0x58, false).unwrap();
+        assert!(!instrument.select_arpeggiator_pattern(0, 2).unwrap());
+        app.apply_console_events();
+        assert_eq!(settings::load(&path).unwrap().unwrap().saved_patterns[0].rows[0], 2);
+        assert_eq!(app.instrument.as_ref().unwrap().arpeggiator_pattern_id(0), Some(2));
+        assert_eq!(app.instrument.as_ref().unwrap().arpeggiator_pattern(0).unwrap(), Pattern::default());
+
+        app.settings_path = Some(directory.clone());
+        let instrument = app.instrument.as_mut().unwrap();
+        instrument.arpeggiator_editor_key(0, 0x58, true).unwrap();
+        instrument.arpeggiator_editor_key(0, 0x58, false).unwrap();
+        assert!(!instrument.request_arpeggiator_transition(EditorTransition::Close).unwrap());
+        app.apply_console_events();
+        let instrument = app.instrument.as_ref().unwrap();
+        assert!(instrument.arpeggiator_editor_open());
+        assert!(instrument.arpeggiator_editor_pending().is_none());
+        assert_eq!(instrument.arpeggiator_pattern(0).unwrap().get(0, 1), Some(true));
+        assert!(!app.instrument.as_mut().unwrap().request_arpeggiator_transition(EditorTransition::Close).unwrap());
+        assert!(app.instrument.as_ref().unwrap().arpeggiator_editor_pending().is_some());
+        let _task = update(&mut app, Message::WindowCloseRequested(iced::window::Id::unique()));
+        assert!(app.window_closing);
+        assert_eq!(settings::load(&path).unwrap().unwrap().saved_patterns[1].rows[0], 0);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn window_close_flushes_unprocessed_pattern_edits() {
+        let directory = std::env::temp_dir().join(format!("computharp-pattern-close-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("touchpad.conf");
+        let mut app = test_app(sounding_touchpad(Arc::default()));
+        app.restore_settings(path.clone());
+        let instrument = app.instrument.as_mut().unwrap();
+        instrument.create_arpeggiator_pattern(0, "New".into()).unwrap();
+        instrument.arpeggiator_editor_key(0, 0x58, true).unwrap();
+        instrument.arpeggiator_editor_key(0, 0x58, false).unwrap();
+        let _task = update(&mut app, Message::WindowCloseRequested(iced::window::Id::unique()));
+        assert!(app.window_closing);
+        assert_eq!(settings::load(&path).unwrap().unwrap().saved_patterns[0].rows[0], 2);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
     fn terminal_keyboard_preferences_persist_in_configuration_presets() {
         use computharp_core::music::{AbsNotes, ScaleCodes};
         use computharp_core::view_model::KeyboardDisplay;
@@ -3509,6 +4078,8 @@ mod tests {
             });
             instrument.set_scale_selection(Some(AbsNotes::D), ScaleCodes::Phrygian);
             instrument.set_rules(-2, -7).unwrap();
+            instrument.configure_mapping_cards(Mode::Bow, ControlSource::Touchpad,
+                Some(Vec::new())).unwrap();
         }
         app.save_settings();
         let settings = app.current_settings().unwrap();
@@ -3530,6 +4101,7 @@ mod tests {
 
         let instrument = app.instrument.as_ref().unwrap();
         assert_eq!(instrument.bow_mode, BowModeView::Off);
+        assert!(instrument.mapping_card_banks().iter().all(Option::is_none));
         assert_eq!(instrument.keyboard_display(), KeyboardDisplay::default());
         assert_eq!(instrument.scale_selection(), (None, ScaleCodes::Maj));
         assert_eq!(instrument.layout_preset(), computharp_core::layout::LayoutPreset::Computharp);

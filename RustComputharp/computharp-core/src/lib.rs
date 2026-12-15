@@ -1,16 +1,27 @@
 pub mod color;
+pub mod arpeggiator;
+pub mod clock_view;
 pub mod console;
 pub mod filter;
 pub mod input;
+pub mod jack_clock;
 pub mod keyboard;
 pub mod layout;
 pub mod midi;
+pub mod midi_clock;
 pub mod output_guard;
 pub mod music;
 pub mod pfp;
+pub mod surface_mapping;
+pub mod quantizer;
 pub mod view_model;
 mod multiplayer;
 mod owned_midi;
+mod shared_midi;
+mod arp_scheduler;
+mod quantizer_runtime;
+pub use arp_scheduler::ClockInput;
+mod instrument_arp;
 pub mod numpad;
 
 use color::RgbaColor;
@@ -28,11 +39,27 @@ pub struct Instrument {
     pub primary_keyboard: Keyboard,
     pub secondary_keyboard: Keyboard,
     pub midi_port: Box<dyn MidiPort>,
+    shared_midi: shared_midi::SharedMidi,
+    arp_scheduler: Option<arp_scheduler::Scheduler>,
+    arp_clock_input: ClockInput,
+    quantizer_config: quantizer::QuantizerConfig,
+    quantizer_runtime: Option<quantizer_runtime::QuantizerRuntime>,
+    arp_held: [Vec<arpeggiator::HeldNote>; 2],
+    arp_touch: [Option<bool>; 2],
+    arp_gate_sources: [arpeggiator::GateSource; 2],
+    arp_note_modes: [arpeggiator::NoteMode; 2],
+    arp_gate_values: [Option<u8>; 2],
+    arp_suspending: bool,
+    arp_config: arpeggiator::ArpeggiatorConfig,
+    arp_patterns: [arpeggiator::Pattern; 2],
+    arp_pattern_ids: [Option<u64>; 2],
+    arp_editor: Option<instrument_arp::ArpEditor>,
     pub master_pitch: i32,
     pub h_rule: i32,
     pub v_rule: i32,
     pub row_offsets: [i32; ROW_COUNT],
     saved_layouts: Vec<layout::SavedLayout>,
+    saved_patterns: Vec<arpeggiator::SavedPattern>,
     pub scale: Option<Scale>,
     pub last_note: Option<MidiNotes>,
     pub bow_mode: BowModeView,
@@ -57,6 +84,7 @@ pub struct Instrument {
     pub(crate) scale_memory: ScaleCodes,
     pub(crate) keyboard_display: KeyboardDisplay,
     output_mappings: [OutputMapping; 8],
+    mapping_cards: [Option<Vec<surface_mapping::MappingCard>>; 8],
     multiplayer: multiplayer::Multiplayer,
     numpad: numpad::NumpadState,
 }
@@ -104,6 +132,7 @@ impl Instrument {
     pub fn new(midi_port: Box<dyn MidiPort>) -> Self {
         let mut primary = Keyboard::new();
         let mut secondary = Keyboard::new();
+        let shared_midi = shared_midi::SharedMidi::new(midi_port);
 
         // Initialize 5 rows for each keyboard
         for _ in 0..5 {
@@ -114,12 +143,28 @@ impl Instrument {
         let mut inst = Self {
             primary_keyboard: primary,
             secondary_keyboard: secondary,
-            midi_port: Box::new(owned_midi::OwnedMidi::new(midi_port)),
+            midi_port: Box::new(shared_midi.clone()),
+            shared_midi,
+            arp_scheduler: None,
+            arp_clock_input: ClockInput::default(),
+            quantizer_config: quantizer::QuantizerConfig::default(),
+            quantizer_runtime: None,
+            arp_held: Default::default(),
+            arp_touch: [None; 2],
+            arp_gate_sources: Default::default(),
+            arp_note_modes: Default::default(),
+            arp_gate_values: [None; 2],
+            arp_suspending: false,
+            arp_config: arpeggiator::ArpeggiatorConfig::default(),
+            arp_patterns: [arpeggiator::Pattern::default(); 2],
+            arp_pattern_ids: [None; 2],
+            arp_editor: None,
             master_pitch: 60,
             h_rule: 1,
             v_rule: 3,
             row_offsets: [0; ROW_COUNT],
             saved_layouts: Vec::new(),
+            saved_patterns: Vec::new(),
             scale: None,
             last_note: None,
             bow_mode: BowModeView::Off,
@@ -144,6 +189,7 @@ impl Instrument {
             scale_memory: ScaleCodes::Maj,
             keyboard_display: KeyboardDisplay::default(),
             output_mappings: [OutputMapping::default(); 8],
+            mapping_cards: Default::default(),
             multiplayer: multiplayer::Multiplayer::default(),
             numpad: numpad::NumpadState::default(),
         };
@@ -247,6 +293,9 @@ impl Instrument {
             key.key_press_state = KeyPressState::Up;
         }
         keyboard.raw_device_name = None;
+        if self.arp_scheduler.is_some() {
+            self.sync_arp_notes();
+        }
         self.alt_selector = [&self.primary_keyboard, &self.secondary_keyboard].iter()
             .flat_map(|keyboard| &keyboard.fun_keys)
             .any(|key| key.key_code == 0xA3 && key.key_press_state == KeyPressState::Down);
@@ -262,6 +311,10 @@ impl Instrument {
     }
 
     fn sync_held_notes(&mut self) {
+        if self.arp_scheduler.is_some() {
+            self.sync_arp_notes();
+            return;
+        }
         if cfg!(target_os = "linux") && !self.multiplayer.enabled {
             let desired = std::array::from_fn(|player| {
                 let (id, keyboard) = if player == 0 { (KeyboardId::Primary, &self.primary_keyboard) }
@@ -319,7 +372,13 @@ impl Instrument {
                 if !notes.contains(note) { self.midi_port.note_off(note.pitch_value() as u8); }
             }
             for note in notes {
-                if !self.routed_notes[player].contains(note) { self.midi_port.note_on(note.pitch_value() as u8, velocity); }
+                if !self.routed_notes[player].contains(note) {
+                    if self.routed_drones[player].contains(note) && self.drone_notes.contains(note) {
+                        self.shared_midi.drone_note_on(note.pitch_value() as u8, velocity);
+                    } else {
+                        self.midi_port.note_on(note.pitch_value() as u8, velocity);
+                    }
+                }
             }
         }
         self.select_surface(previous);
@@ -354,9 +413,15 @@ impl Instrument {
         let shortcut = (id, key_code);
         if self.shortcut_keys.contains(&shortcut) {
             self.set_key_state(id, key_code, state);
-            if state == KeyPressState::Up { self.shortcut_keys.retain(|key| *key != shortcut); }
+            if state == KeyPressState::Up {
+                self.shortcut_keys.retain(|key| *key != shortcut);
+                self.selector_keys.retain(|key| *key != shortcut);
+            }
             return true;
         }
+        if self.process_view_shortcut(id, key_code, state, selector) { return true; }
+        if self.process_mapping_editor_key(id, key_code, state, selector) { return true; }
+        if !self.mapping_editor_open() && self.process_arpeggiator_key(id, key_code, state, selector) { return true; }
         if state == KeyPressState::Down && matches!(key_code, 0x6B | 0x6D)
             && id != KeyboardId::NaK && !self.console.active
             && self.find_key(id, key_code).is_some_and(|(_, _, previous)| previous == KeyPressState::Up)
@@ -805,7 +870,15 @@ impl Instrument {
                     }
                     // Drone pedal
                     0xA2 => { // LeftCtrl
-                        self.process_drone_pedal();
+                        if self.arp_scheduler.is_some() {
+                            let player = self.multiplayer.active_player.unwrap_or(usize::from(kb_id == KeyboardId::Secondary));
+                            if let Err(error) = self.arpeggiator_drone(player) {
+                                eprintln!("Could not latch arpeggiator drone: {error}");
+                                self.set_console_message(Some(error));
+                            }
+                        } else {
+                            self.process_drone_pedal();
+                        }
                     }
                     // Modulator key release (Back/Backspace)
                     0x08 => self.set_virtual_touch(kb_id, false),
@@ -818,6 +891,7 @@ impl Instrument {
     fn cycle_midi_output(&mut self, forward: bool) {
         if !self.notes_on.is_empty() || !self.drone_notes.is_empty()
             || self.multiplayer_has_notes() || self.numpad_has_active()
+            || (self.arp_scheduler.is_some() && self.arp_held.iter().any(|notes| !notes.is_empty()))
             || (self.multiplayer.enabled && self.output_controllers_active()) {
             eprintln!("Release all notes and controllers before changing MIDI output");
             return;
@@ -844,6 +918,9 @@ impl Instrument {
         };
         if !self.multiplayer.enabled && self.bow_mode.is_touch_gated() {
             self.reset_pfp_touch();
+        }
+        if self.quantizer_config.enabled {
+            self.midi_panic();
         }
         if self.midi_port.set_output_device(next) {
             self.clear_numpad_selections();
@@ -892,6 +969,14 @@ impl Instrument {
             self.sync_routed_notes(desired, self.pressure);
             self.drone_notes.clone_from(&self.notes_on);
             self.routed_drones.clone_from(&self.routed_notes);
+            let source = self.selected_surface();
+            for player in 0..2 {
+                self.select_surface(Self::player_source(player));
+                for note in &self.routed_drones[player] {
+                    self.shared_midi.drone_note_on(note.pitch_value() as u8, self.pressure.max(1));
+                }
+            }
+            self.select_surface(source);
             return;
         }
         for note in previous {
@@ -901,6 +986,9 @@ impl Instrument {
             }
         }
         self.drone_notes.clone_from(&self.notes_on);
+        for note in &self.drone_notes {
+            self.shared_midi.drone_note_on(note.pitch_value() as u8, self.pressure.max(1));
+        }
     }
 
     fn select_scale_root(&mut self, root: AbsNotes) {
@@ -919,15 +1007,16 @@ impl Instrument {
     }
 }
 
+pub(crate) const ROW_KEY_CODES: [&[u16]; ROW_COUNT] = [
+    &[0x5A, 0x58, 0x43, 0x56, 0x42, 0x4E, 0x4D, 0xBC, 0xBE, 0xBD],
+    &[0x41, 0x53, 0x44, 0x46, 0x47, 0x48, 0x4A, 0x4B, 0x4C, 0xC0, 0xDE, 0xBF],
+    &[0x51, 0x57, 0x45, 0x52, 0x54, 0x59, 0x55, 0x49, 0x4F, 0x50, 0xBA, 0xBB],
+    &[0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x30, 0xDB, 0xDD],
+    &[0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7A, 0x7B],
+];
+
 fn rebuild_note_keys(keyboard: &mut Keyboard, master_pitch: i32, h: i32, v: i32, offsets: [i32; ROW_COUNT]) {
-    let row_key_codes: [&[u16]; 5] = [
-        &[0x5A, 0x58, 0x43, 0x56, 0x42, 0x4E, 0x4D, 0xBC, 0xBE, 0xBD],
-        &[0x41, 0x53, 0x44, 0x46, 0x47, 0x48, 0x4A, 0x4B, 0x4C, 0xC0, 0xDE, 0xBF],
-        &[0x51, 0x57, 0x45, 0x52, 0x54, 0x59, 0x55, 0x49, 0x4F, 0x50, 0xBA, 0xBB],
-        &[0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x30, 0xDB, 0xDD],
-        &[0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7A, 0x7B],
-    ];
-    keyboard.note_keys = row_key_codes.iter().enumerate().map(|(row, codes)| {
+    keyboard.note_keys = ROW_KEY_CODES.iter().enumerate().map(|(row, codes)| {
         codes.iter().enumerate().filter_map(|(col, &key_code)| {
             let note = MidiNotes::from_pitch_value(master_pitch + row as i32 * v + col as i32 * h + offsets[row])?;
             let state = keyboard.note_keys.iter().flatten().find(|key| key.key_code == key_code)
@@ -941,6 +1030,14 @@ fn rebuild_note_keys(keyboard: &mut Keyboard, master_pitch: i32, h: i32, v: i32,
 }
 
 impl Instrument {
+    pub fn saved_patterns(&self) -> &[arpeggiator::SavedPattern] { &self.saved_patterns }
+
+    pub fn set_saved_patterns(&mut self, patterns: Vec<arpeggiator::SavedPattern>) -> Result<(), String> {
+        arpeggiator::validate_patterns(&patterns)?;
+        self.saved_patterns = patterns;
+        Ok(())
+    }
+
     pub fn saved_layouts(&self) -> &[layout::SavedLayout] { &self.saved_layouts }
 
     pub fn set_saved_layouts(&mut self, layouts: Vec<layout::SavedLayout>) -> Result<(), String> {
@@ -1042,6 +1139,9 @@ impl Instrument {
                 && effective(id, keyboard, note).is_some_and(|note| self.player_drone_contains(id, note))
         };
         ViewModel {
+            clock: self.clock_view_at(std::time::Instant::now()),
+            arpeggiator_editor: self.arpeggiator_editor_view(),
+            mapping_editor: self.mapping_editor_view(),
             keyboard_display: self.keyboard_display,
             guitar_voicing: self.guitar_voicing(),
             console: self.console_view(),
@@ -1072,6 +1172,7 @@ impl Instrument {
                         background: k.base_background,
                         is_active_key: false,
                         is_drone: is_drone(KeyboardId::Primary, &self.primary_keyboard, k.midi_note),
+                        arp_cell: self.arpeggiator_cell(k.key_code),
                     }).collect()
                 }).collect(),
                 fun_keys: self.primary_keyboard.fun_keys.iter().map(|k| KeyView {
@@ -1085,6 +1186,7 @@ impl Instrument {
                     background: k.base_background,
                     is_active_key: false,
                     is_drone: false,
+                    arp_cell: None,
                 }).collect(),
             },
             secondary_keyboard: KeyboardView {
@@ -1109,6 +1211,7 @@ impl Instrument {
                         background: k.base_background,
                         is_active_key: false,
                         is_drone: is_drone(KeyboardId::Secondary, &self.secondary_keyboard, k.midi_note),
+                        arp_cell: self.arpeggiator_cell(k.key_code),
                     }).collect()
                 }).collect(),
                 fun_keys: self.secondary_keyboard.fun_keys.iter().map(|k| KeyView {
@@ -1122,6 +1225,7 @@ impl Instrument {
                     background: k.base_background,
                     is_active_key: false,
                     is_drone: false,
+                    arp_cell: None,
                 }).collect(),
             },
             layout_preset: self.layout_preset(),
@@ -1133,6 +1237,7 @@ impl Instrument {
                 name: s.get_name(),
             }),
             bow_mode: self.mode_for_source(self.playing_source()),
+            playback: self.playback_view(),
             players: self.multiplayer_enabled().then(|| [
                 (self.player_mode(0).expect("player exists"), self.player_channel(0).expect("player exists")),
                 (self.player_mode(1).expect("player exists"), self.player_channel(1).expect("player exists")),

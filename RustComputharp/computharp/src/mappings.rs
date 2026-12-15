@@ -15,6 +15,7 @@ const VERSION: u32 = 5;
 const MAX_NAME_CHARS: usize = 40;
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct MappingFile {
     format: String,
     version: u32,
@@ -24,6 +25,8 @@ struct MappingFile {
     guitar_voicing: String,
     inputs: BTreeMap<String, Input>,
     outputs: BTreeMap<String, Output>,
+    #[serde(default)]
+    mapping_cards: settings::CardBankSettings,
     #[serde(default)]
     touchpad_invert_x: bool,
     #[serde(default)]
@@ -43,6 +46,7 @@ struct MappingFile {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Configuration {
     solo_mode: String,
     x_output: bool,
@@ -81,12 +85,15 @@ struct Configuration {
     row_offsets: [i32; computharp_core::layout::ROW_COUNT],
     #[serde(default)]
     saved_layouts: Vec<crate::settings::SavedLayoutSetting>,
+    #[serde(default)]
+    clock_meter: settings::ClockMeterSetting,
     multiplayer_enabled: bool,
     player_modes: [String; 2],
     player_channels: [u8; 2],
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Surface {
     sensitivity: f64,
     smoothing_ms: u16,
@@ -106,6 +113,7 @@ fn present_u8<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Optio
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Input {
     channel: u8,
     x_cc: u8,
@@ -113,6 +121,7 @@ struct Input {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Output {
     expression: String,
     modulation: String,
@@ -195,7 +204,7 @@ pub fn save(directory: &Path, name: &str, settings: &Settings) -> Result<(), Str
 fn encode(name: &str, settings: &Settings, complete: bool) -> Result<String, String> {
     let mut checked = settings.clone();
     if !complete { checked.multiplayer_enabled = true; }
-    settings::validate(&checked)?;
+    settings::validate_common(&checked)?;
     let contents = MappingFile {
         format: FORMAT.into(),
         version: if complete { VERSION } else { 1 },
@@ -224,6 +233,7 @@ fn encode(name: &str, settings: &Settings, complete: bool) -> Result<String, Str
                 area_release: mapping.area_release.to_string(),
             })
         }).collect(),
+        mapping_cards: settings::encode_card_banks(&settings.mapping_cards),
         touchpad_invert_x: settings.axis_inversions[0].invert_x,
         touchpad_invert_y: settings.axis_inversions[0].invert_y,
         pmp_invert_x: settings.axis_inversions[1].invert_x,
@@ -259,6 +269,7 @@ fn encode(name: &str, settings: &Settings, complete: bool) -> Result<String, Str
             v_rule: settings.v_rule,
             row_offsets: settings.row_offsets,
             saved_layouts: settings.saved_layouts.clone(),
+            clock_meter: settings.clock_meter,
             multiplayer_enabled: settings.multiplayer_enabled,
             player_modes: settings.player_modes.map(|mode| mode.key().into()),
             player_channels: settings.player_channels,
@@ -294,6 +305,11 @@ fn read_mapping(path: &Path) -> Result<(String, Settings, bool), String> {
     }
     if contents.version >= 3 && contents.numpad_deck.is_none() {
         return Err(invalid("missing keypad deck".into()));
+    }
+    if contents.inputs.keys().any(|key| !MAPPING_KEYS.contains(&key.as_str()))
+        || contents.outputs.keys().any(|key| !OUTPUT_KEYS.contains(&key.as_str()))
+    {
+        return Err(invalid("unknown input or output mapping".into()));
     }
     let name = validate_name(&contents.name).map_err(&invalid)?;
     let take_input = |key: &str| contents.inputs.get(key).map(|input| PfpConfig {
@@ -332,6 +348,7 @@ fn read_mapping(path: &Path) -> Result<(String, Settings, bool), String> {
         expression_hz: contents.guard_hz,
         pfp_mappings,
         output_mappings,
+        mapping_cards: settings::decode_card_banks(contents.mapping_cards).map_err(&invalid)?,
         numpads: match contents.numpads {
             Some(values) => [values[0].parse().map_err(&invalid)?, values[1].parse().map_err(&invalid)?],
             None => Default::default(),
@@ -386,6 +403,7 @@ fn read_mapping(path: &Path) -> Result<(String, Settings, bool), String> {
         settings.v_rule = config.v_rule;
         settings.row_offsets = config.row_offsets;
         settings.saved_layouts = config.saved_layouts;
+        settings.clock_meter = config.clock_meter;
         settings.multiplayer_enabled = config.multiplayer_enabled;
         for (index, mode) in config.player_modes.iter().enumerate() {
             settings.player_modes[index] = BowModeView::from_key(mode).ok_or_else(|| invalid("invalid player mode".into()))?;
@@ -394,7 +412,7 @@ fn read_mapping(path: &Path) -> Result<(String, Settings, bool), String> {
     }
     let mut checked = settings.clone();
     if !complete { checked.multiplayer_enabled = true; }
-    settings::validate(&checked).map_err(invalid)?;
+    settings::validate_common(&checked).map_err(invalid)?;
     Ok((name, settings, complete))
 }
 
@@ -650,6 +668,32 @@ mod tests {
         save(&dir, "alpha", &Settings { expression_hz: 20, ..settings }).unwrap();
         assert_eq!(load(&dir, "alpha").unwrap().expression_hz, 20, "Saving over a name replaces it");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn clock_meter_configuration_presets_round_trip_and_old_presets_default() {
+        let directory = PathBuf::from(format!("clock-meter-mappings-test-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let mut settings = Settings::default();
+        settings.clock_meter = settings::ClockMeterSetting { numerator: 3, denominator: 4 };
+        save(&directory, "full", &settings).unwrap();
+        assert_eq!(load(&directory, "full").unwrap().clock_meter, settings.clock_meter);
+
+        let path = directory.join("full.json");
+        let mut json: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        json["configuration"].as_object_mut().unwrap().remove("clock_meter");
+        std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+        assert_eq!(load(&directory, "full").unwrap().clock_meter, settings::ClockMeterSetting::default());
+
+        json["configuration"]["clock_meter"] = serde_json::json!({"numerator": 6, "denominator": 8});
+        std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+        assert_eq!(load(&directory, "full").unwrap().clock_meter,
+            settings::ClockMeterSetting { numerator: 6, denominator: 8 });
+
+        json["configuration"]["clock_meter"] = serde_json::json!({"numerator": 6, "denominator": 0});
+        std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+        assert!(load(&directory, "full").is_err());
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
@@ -913,5 +957,35 @@ mod tests {
         std::fs::remove_dir_all(presets).unwrap();
         std::fs::remove_dir_all(source_folder).unwrap();
         std::fs::remove_dir_all(imported).unwrap();
+    }
+    #[test]
+    fn mapping_card_presets_round_trip_and_migrate_legacy() {
+        use computharp_core::surface_mapping::MappingCard;
+        let directory = PathBuf::from(format!("mapping-card-presets-test-{}", std::process::id()));
+        let mut settings = Settings::default();
+        settings.mapping_cards[0] = Some(Vec::new());
+        settings.mapping_cards[3] = Some((0..32).map(|index| MappingCard {
+            name: format!("Card {index}"), enabled: index % 2 == 0,
+            ..MappingCard::default()
+        }).collect());
+        settings.mapping_cards[3].as_mut().unwrap()[0].slot = Some(140);
+        settings.mapping_cards[3].as_mut().unwrap()[0].link = Some(4);
+        settings.mapping_cards[0] = Some(vec![settings.mapping_cards[3].as_ref().unwrap()[0].clone()]);
+        save(&directory, "cards", &settings).unwrap();
+        assert_eq!(load(&directory, "cards").unwrap().mapping_cards, settings.mapping_cards);
+
+        let path = directory.join("cards.json");
+        std::fs::write(&path, encode("cards", &settings, false).unwrap()).unwrap();
+        assert_eq!(load(&directory, "cards").unwrap().mapping_cards, settings.mapping_cards);
+        let mut json: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        json["mapping_cards"][3][0]["unexpected"] = serde_json::json!(true);
+        std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+        assert!(load(&directory, "cards").is_err());
+        json.as_object_mut().unwrap().remove("mapping_cards");
+        json["version"] = 1.into();
+        json.as_object_mut().unwrap().remove("configuration");
+        std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+        assert!(load(&directory, "cards").unwrap().mapping_cards.iter().all(Option::is_none));
+        std::fs::remove_dir_all(directory).unwrap();
     }
 }

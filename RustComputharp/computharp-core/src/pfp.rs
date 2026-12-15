@@ -133,6 +133,7 @@ pub struct PfpState {
     multitouch_enabled: [bool; 2],
     touchpad_contacts: Vec<u64>,
     musical_contact: Option<u64>,
+    hold_mapping_multitouch: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -142,6 +143,8 @@ pub struct AxisInversion {
 }
 
 struct SurfaceState {
+    mapping: crate::surface_mapping::MappingState,
+    onset_y: u8,
     started_at: Option<Duration>,
     touch_note: Option<u8>,
     pending_since: Option<Duration>,
@@ -169,6 +172,8 @@ struct SurfaceState {
 impl Default for SurfaceState {
     fn default() -> Self {
         Self {
+            mapping: Default::default(),
+            onset_y: 127,
             started_at: None,
             touch_note: None,
             pending_since: None,
@@ -204,6 +209,7 @@ impl Default for PfpState {
             source: ControlSource::Touchpad, held_source: None, inversions: [AxisInversion::default(); 2],
             touchpad_settings: TouchpadSettings::default(),
             multitouch_enabled: [true; 2], touchpad_contacts: Vec::new(), musical_contact: None,
+            hold_mapping_multitouch: false,
         }
     }
 }
@@ -249,9 +255,7 @@ impl Instrument {
             .ok_or("Select Bow, Pad, Guitar or Pad Hold to map MIDI output")?;
         let mut proposed = self.output_mappings;
         proposed[index] = mapping;
-        self.validate_numpad_routing(
-            self.numpad_configs(), proposed, self.multiplayer_enabled(),
-        )?;
+        self.validate_legacy_mapping_change(index, proposed)?;
         if self.output_mappings[index] != mapping {
             if let Some(player) = self.multiplayer.active_player { self.reset_numpad_player(player); }
             else { self.reset_numpad(); }
@@ -262,6 +266,9 @@ impl Instrument {
             self.midi_port.set_output_mapping(mapping)?;
         }
         self.output_mappings[index] = mapping;
+        self.detach_mapping_links(index);
+        self.mapping_cards[index] = None;
+        self.select_surface(source);
         Ok(())
     }
 
@@ -270,6 +277,9 @@ impl Instrument {
         self.console.preview_numpad_player = None;
         if mode == self.bow_mode {
             return;
+        }
+        if self.arp_scheduler.is_some() || self.quantizer_config.enabled {
+            self.midi_panic();
         }
         if self.multiplayer.active_player.is_none() { self.reset_numpad(); }
         if self.multiplayer.active_player.is_some() {
@@ -280,6 +290,7 @@ impl Instrument {
                 return;
             }
             self.bow_mode = mode;
+            self.select_surface(self.pfp.source);
             self.pressure = if mode == BowModeView::Off { 127 } else { 0 };
             if mode == BowModeView::Off { self.midi_port.restore_keyboard_controls(); }
             if mode == BowModeView::PadHold { self.initialize_pad_hold(); }
@@ -308,6 +319,7 @@ impl Instrument {
             }
         }
         self.bow_mode = mode;
+        self.select_surface(self.pfp.source);
         self.pressure = if mode == BowModeView::Off { 127 } else { 0 };
         if pfp_transition {
             if mode == BowModeView::Off {
@@ -406,11 +418,15 @@ impl Instrument {
         self.pfp.touchpad_contacts.clear();
         self.pfp.musical_contact = None;
         if self.bow_mode.notes_require_touch() {
+            if self.arp_scheduler.is_some() { self.clear_arpeggiator_drones(); }
             self.drone_notes.clear();
         }
         for source in ControlSource::ALL {
             self.select_surface(source);
+            self.pfp.hold_mapping_multitouch = hold_multitouch && source == ControlSource::Touchpad;
             self.end_surface(false, false, hold_multitouch && source == ControlSource::Touchpad);
+            self.reset_surface_card_state(hold_multitouch && source == ControlSource::Touchpad);
+            self.pfp.hold_mapping_multitouch = false;
         }
     }
 
@@ -448,9 +464,24 @@ impl Instrument {
             && (self.multiplayer.active_player.is_some() || !self.pfp.other_surface.active)
             && !self.virtual_touch_active()
         {
+            if self.arp_scheduler.is_some() { self.clear_arpeggiator_drones(); }
             self.drone_notes.clear();
         }
+        self.pfp.hold_mapping_multitouch = hold_multitouch;
         self.end_surface(false, false, hold_multitouch);
+        self.reset_surface_card_state(hold_multitouch);
+        self.pfp.hold_mapping_multitouch = false;
+    }
+
+    fn reset_surface_card_state(&mut self, hold_multitouch: bool) {
+        if hold_multitouch {
+            let cards = self.mapping_cards(self.bow_mode, self.pfp.source);
+            self.pfp.surface.mapping.retain_multitouch(&cards);
+            self.update_surface_mapping();
+        } else {
+            self.midi_port.clear_surface_controls();
+            self.pfp.surface.mapping = Default::default();
+        }
     }
 
     pub(crate) fn select_surface(&mut self, source: ControlSource) {
@@ -459,6 +490,14 @@ impl Instrument {
             self.pfp.source = source;
         }
         self.midi_port.set_control_source(source);
+        let mode = self.surface_mode(source);
+        self.midi_port.set_surface_mapping_enabled(self.has_mapping_cards(mode, source));
+    }
+
+    fn surface_mode(&self, source: ControlSource) -> BowModeView {
+        if self.multiplayer.active_player == Some(source.index()) {
+            self.bow_mode
+        } else { self.mode_for_source(source) }
     }
 
     pub(crate) fn selected_surface(&self) -> ControlSource { self.pfp.source }
@@ -624,6 +663,10 @@ impl Instrument {
                 else { self.midi_port.set_control_touch(None); }
             }
         }
+        self.update_surface_mapping();
+        if self.arp_scheduler.is_some() {
+            self.sync_arp_notes();
+        }
     }
 
     pub(crate) fn pfp_key(&mut self, id: KeyboardId, code: u16, state: KeyPressState) {
@@ -643,6 +686,10 @@ impl Instrument {
             if !self.pfp.virtual_touches.contains(&id) { self.pfp.virtual_touches.push(id); }
         } else {
             self.pfp.virtual_touches.retain(|keyboard| *keyboard != id);
+        }
+        if self.arp_scheduler.is_some() {
+            self.sync_arp_notes();
+            return;
         }
         if self.pfp.surface.active
             || (self.multiplayer.active_player.is_none() && self.pfp.other_surface.active)
@@ -667,6 +714,25 @@ impl Instrument {
     }
 
     fn finish_midi_panic(&mut self, hold_multitouch: bool) {
+        let previous = self.arp_suspending;
+        self.arp_suspending = true;
+        if !previous {
+            if let Err(error) = self.shared_midi.quantizer_suspend(true) {
+                eprintln!("Could not suspend quantizer: {error}");
+                self.pfp.error = Some(error);
+            }
+        }
+        self.finish_midi_panic_inner(hold_multitouch);
+        if !previous {
+            if let Err(error) = self.shared_midi.quantizer_suspend(false) {
+                eprintln!("Could not resume quantizer: {error}");
+                self.pfp.error = Some(error);
+            }
+        }
+        self.arp_suspending = previous;
+    }
+
+    fn finish_midi_panic_inner(&mut self, hold_multitouch: bool) {
         if let Some(player) = self.multiplayer.active_player {
             self.reset_numpad_player(player);
         } else {
@@ -677,6 +743,22 @@ impl Instrument {
                 self.with_player(player, |instrument| instrument.finish_midi_panic(hold_multitouch));
             }
             return;
+        }
+        if let Some(scheduler) = &self.arp_scheduler {
+            let players: &[usize] = match self.multiplayer.active_player {
+                Some(0) => &[0],
+                Some(1) => &[1],
+                _ => &[0, 1],
+            };
+            for &player in players {
+                if let Err(error) = scheduler.clear(player) {
+                    eprintln!("Could not clear arpeggiator player {player}: {error}");
+                    self.pfp.error = Some(error);
+                } else {
+                    self.arp_held[player].clear();
+                    self.arp_touch[player] = None;
+                }
+            }
         }
         if let Some(player) = self.multiplayer.active_player {
             let touchpad_down = self.touchpad_surface().started_at.is_some();
@@ -786,7 +868,100 @@ impl Instrument {
             + if self.octave_pedal { self.octave_pedal_rule } else { 0 }).map(|note| (note, row))
     }
 
+    pub(crate) fn sync_arp_notes(&mut self) {
+        if self.arp_suspending { return; }
+        if self.arp_scheduler.is_none() { return; }
+        let players: &[usize] = match self.multiplayer.active_player {
+            Some(0) => &[0],
+            Some(1) => &[1],
+            _ => &[0, 1],
+        };
+        for &player in players {
+            let scheduler = self.arp_scheduler.as_ref().expect("checked above");
+            let id = if player == 0 { KeyboardId::Primary } else { KeyboardId::Secondary };
+            let source = if self.multiplayer.active_player.is_some() {
+                self.pfp.source
+            } else {
+                self.playing_source()
+            };
+            let surface = self.surface(source);
+            let virtual_touch = self.virtual_touch_active();
+            let touch = !self.bow_mode.notes_require_touch() || virtual_touch
+                || surface.active
+                || (self.multiplayer.active_player.is_none() && self.pfp.other_surface.active);
+            let velocity = if !self.bow_mode.is_touch_gated() || virtual_touch {
+                127
+            } else if self.bow_mode.is_speed_bow() {
+                surface.onset_velocity
+            } else {
+                surface.y.sample.map_or(surface.onset_velocity, |(y, _)| (y as u8).max(1))
+            };
+            let velocity = if virtual_touch { velocity } else {
+                let fallback = if self.has_mapping_cards(self.bow_mode, source) { 127 } else { velocity };
+                surface.mapping.value(crate::surface_mapping::MappingTarget::Velocity).map_or(fallback, |value| value.max(1))
+            };
+            let controller = ControlSource::ALL[player];
+            let gate_source = if self.has_mapping_cards(self.surface_mode(controller), controller) {
+                crate::arpeggiator::GateSource::Fixed
+            } else { self.arp_gate_sources[player] };
+            let hold = self.surface_mode(controller) == BowModeView::PadHold;
+            let gate = match gate_source {
+                crate::arpeggiator::GateSource::Fixed => None,
+                crate::arpeggiator::GateSource::X | crate::arpeggiator::GateSource::XInverted =>
+                    self.numpad_axis(controller, true, hold),
+                crate::arpeggiator::GateSource::Y | crate::arpeggiator::GateSource::YInverted =>
+                    self.numpad_axis(controller, false, hold),
+            }.map(|value| match gate_source {
+                crate::arpeggiator::GateSource::XInverted | crate::arpeggiator::GateSource::YInverted => 127 - value,
+                _ => value,
+            }).map_or(self.arp_config.gate, |value| ((u16::from(value) * 99 + 63) / 127 + 1) as u8);
+            let gate = self.surface(controller).mapping.value(crate::surface_mapping::MappingTarget::Gate)
+                .map_or(gate, |value| ((u16::from(value) * 99 + 63) / 127 + 1) as u8);
+            let desired: Vec<_> = self.pfp.held.iter().filter(|(keyboard, _)| *keyboard == id)
+                .filter_map(|&(_, key)| {
+                    let (note, _) = self.pfp_note(id, key)?;
+                    let pitch = u8::try_from(note.pitch_value()).ok().filter(|pitch| *pitch < 128)?;
+                    Some(crate::arpeggiator::HeldNote { key, pitch, velocity })
+                }).collect();
+            let previous = &self.arp_held[player];
+            let result = (|| {
+                for note in previous.iter().filter(|old| !desired.iter().any(|new| new.key == old.key)) {
+                    scheduler.release(player, note.key)?;
+                }
+                for note in &desired {
+                    match previous.iter().find(|old| old.key == note.key) {
+                        None => scheduler.press(player, *note)?,
+                        Some(old) if old != note => scheduler.update(player, *note)?,
+                        Some(_) => {}
+                    }
+                }
+                if self.arp_touch[player] != Some(touch) {
+                    scheduler.touch(player, touch)?;
+                }
+                if self.arp_gate_values[player] != Some(gate) {
+                    scheduler.gate(player, gate)?;
+                }
+                Ok::<(), String>(())
+            })();
+            if let Err(error) = result {
+                if let Err(stop_error) = scheduler.stop() {
+                    eprintln!("Could not stop arpeggiator: {stop_error}");
+                }
+                eprintln!("Could not update arpeggiator: {error}");
+                self.pfp.error = Some(error);
+                return;
+            }
+            self.arp_held[player] = desired;
+            self.arp_touch[player] = Some(touch);
+            self.arp_gate_values[player] = Some(gate);
+        }
+    }
+
     pub(crate) fn sync_pfp_notes(&mut self) {
+        if self.arp_scheduler.is_some() {
+            self.sync_arp_notes();
+            return;
+        }
         if self.bow_mode.notes_require_touch() && !self.pfp.surface.active
             && (self.multiplayer.active_player.is_some() || !self.pfp.other_surface.active)
             && !self.virtual_touch_active()
@@ -845,13 +1020,22 @@ impl Instrument {
         } else {
             surface.y.sample.map_or(surface.onset_velocity, |(y, _)| (y as u8).max(1))
         };
+        let velocity = if self.virtual_touch_active() { velocity } else {
+            let source = if self.multiplayer.active_player.is_some() { self.pfp.source } else { self.playing_source() };
+            let fallback = if self.has_mapping_cards(self.bow_mode, source) { 127 } else { velocity };
+            surface.mapping.value(crate::surface_mapping::MappingTarget::Velocity).map_or(fallback, |value| value.max(1))
+        };
         if cfg!(target_os = "linux") && !self.multiplayer.enabled {
             self.sync_routed_notes(routed, velocity);
             return;
         }
         for note in desired {
             if !self.notes_on.contains(&note) {
-                self.midi_port.note_on(note.pitch_value() as u8, velocity);
+                if self.drone_notes.contains(&note) {
+                    self.shared_midi.drone_note_on(note.pitch_value() as u8, velocity);
+                } else {
+                    self.midi_port.note_on(note.pitch_value() as u8, velocity);
+                }
                 self.notes_on.push(note);
             }
         }
@@ -981,7 +1165,8 @@ impl Instrument {
 
     fn tick_surface(&mut self, at: Duration) {
         self.flush_multitouch_controls(at);
-        if !self.pfp.surface.active || !self.bow_mode.is_speed_bow() {
+        if !self.pfp.surface.active {
+            self.update_surface_mapping();
             return;
         }
         let elapsed = self.pfp.surface.last_tick.map_or(0.0, |last| at.saturating_sub(last).as_secs_f64());
@@ -998,7 +1183,10 @@ impl Instrument {
         if stopped {
             self.pfp.surface.smoothed_pressure = 0.0;
         }
-        self.set_pfp_pressure(self.pfp.surface.smoothed_pressure.round().clamp(0.0, 127.0) as u8);
+        if self.bow_mode.is_speed_bow() {
+            self.set_pfp_pressure(self.pfp.surface.smoothed_pressure.round().clamp(0.0, 127.0) as u8);
+        }
+        self.update_surface_mapping();
     }
 
     fn set_pfp_pressure(&mut self, pressure: u8) {
@@ -1217,6 +1405,7 @@ impl Instrument {
         }
         self.pfp.surface.multitouch_values = [distance, area];
         self.flush_multitouch_controls(at);
+        self.update_surface_mapping();
     }
 
     fn commit_pending_distance(&mut self) {
@@ -1276,6 +1465,7 @@ impl Instrument {
         let y = y.map(|position| 1.0 - normalize(position));
         if !self.pfp.surface.active {
             if let Some(y) = y {
+                self.pfp.surface.onset_y = (y * 127.0).round() as u8;
                 self.pfp.surface.onset_velocity = (y * 127.0).round().max(1.0) as u8;
                 self.pfp.surface.active = true;
                 self.pfp.surface.pending_since = None;
@@ -1314,7 +1504,36 @@ impl Instrument {
             self.pfp.surface.last_tick = Some(at);
             self.set_pfp_pressure(pressure.round() as u8);
         }
+        self.update_surface_mapping();
         self.sync_pfp_notes();
+    }
+
+    fn update_surface_mapping(&mut self) {
+        let Some(index) = BowModeView::MAPPING_SLOTS.iter().position(|slot| *slot == (self.bow_mode, self.pfp.source))
+            else { return };
+        let Some(cards) = &self.mapping_cards[index] else { return };
+        let surface = &mut self.pfp.surface;
+        let active = surface.active;
+        let x = surface.x.sample.filter(|_| active).map(|(value, _)| value.round() as u8);
+        let y = surface.y.sample.filter(|_| active).map(|(value, _)| value.round() as u8);
+        let speed = active.then_some(surface.smoothed_pressure.round().clamp(0.0, 127.0) as u8);
+        let distance = surface.multitouch_values[0].and(surface.multitouch_distance);
+        let area = surface.multitouch_values[1].and(surface.multitouch_area);
+        let modulation = (active && self.pfp.vibrato && !self.bow_mode.is_speed_bow()).then_some(surface.modulation);
+        let samples = [x, y, active.then_some(surface.onset_y), speed,
+            active.then_some(surface.pressure), modulation, distance, area];
+        if self.pfp.hold_mapping_multitouch {
+            surface.mapping.update_with_hold(cards, samples, true);
+        } else {
+            surface.mapping.update(cards, samples);
+        }
+        let controls: Vec<_> = surface.mapping.resolved.iter().filter_map(|&(target, value, active)| {
+            if let crate::surface_mapping::MappingTarget::Midi(destination) = target {
+                Some(crate::midi::SurfaceControl { destination, value, active })
+            } else { None }
+        }).collect();
+        self.midi_port.set_surface_controls(&controls);
+        self.sync_arp_notes();
     }
 
     fn update_pfp_modulation(&mut self) {
@@ -1433,6 +1652,41 @@ mod tests {
 
     fn key(instrument: &mut Instrument, code: u16, state: KeyPressState) {
         instrument.process_key_event("primary", code, state);
+    }
+
+    #[test]
+    fn quantizer_cancels_short_live_notes_in_each_play_mode() {
+        use crate::arpeggiator::{ArpeggiatorConfig, ClockSource};
+        use crate::jack_clock::JackPosition;
+        use crate::quantizer::QuantizerConfig;
+        use std::time::{Duration, Instant};
+
+        for mode in BowModeView::ALL {
+            let (mut instrument, out) = setup(mode);
+            instrument.configure_arpeggiator(ArpeggiatorConfig {
+                clock: ClockSource::Jack, ..Default::default()
+            }).unwrap();
+            instrument.configure_quantizer(QuantizerConfig {
+                enabled: true, subdivision: 4, quantize_release: true,
+            }).unwrap();
+            let position = JackPosition {
+                rolling: true, frame: 0, frame_rate: 48_000, bbt_offset: 0,
+                beat: 1, tick: 1.0, bar_start_tick: 0.0, beats_per_bar: 4.0,
+                beat_type: 4.0, ticks_per_beat: 960.0, beats_per_minute: 20.0,
+            };
+            instrument.arpeggiator_clock_input().jack(position, Instant::now()).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while instrument.quantizer_status().as_deref() != Some("Active") {
+                assert!(Instant::now() < deadline, "{mode}: clock did not start");
+                std::thread::yield_now();
+            }
+            key(&mut instrument, 0x5A, KeyPressState::Down);
+            if mode.notes_require_touch() { key(&mut instrument, 0x08, KeyPressState::Down); }
+            if mode.notes_require_touch() { key(&mut instrument, 0x08, KeyPressState::Up); }
+            key(&mut instrument, 0x5A, KeyPressState::Up);
+            instrument.shared_midi.quantizer_suspend(true).unwrap();
+            assert!(out.notes().is_empty(), "{mode}: short tap must be cancelled");
+        }
     }
 
     #[test]
@@ -2421,16 +2675,6 @@ mod tests {
         use crate::console::ConsoleKey;
         let (mut instrument, _) = setup(BowModeView::Pad);
         instrument.toggle_console();
-        instrument.console_input(ConsoleKey::Digit(4));
-        let preview = instrument.console_view().preview;
-        assert_eq!(preview.title, "MIDI DESTINATION");
-        assert_eq!(preview.entries.len(), 131);
-        assert_eq!(preview.entries[preview.selected], "CC11 (Expression)");
-        instrument.console_input(ConsoleKey::Right);
-        let preview = instrument.console_view().preview;
-        assert_eq!(preview.entries[preview.selected], "CC12 (Effect control 1)");
-
-        instrument.console_input(ConsoleKey::Back);
         instrument.console_input(ConsoleKey::Digit(6));
         instrument.console_input(ConsoleKey::Digit(2));
         let preview = instrument.console_view().preview;

@@ -100,6 +100,7 @@ pub enum NumpadBinding {
     Cc { controller: u8, on: u8, off: u8, toggle: bool },
     Bank { selection: MidiSelection },
     Program { selection: MidiSelection },
+    Pattern { id: u64 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,6 +159,7 @@ impl NumpadBinding {
                 if controller <= 127 && on <= 127 && off <= 127 && on != off => Ok(()),
             Self::Bank { selection } | Self::Program { selection }
                 if !matches!(selection, MidiSelection::Set(128..=255)) => Ok(()),
+            Self::Pattern { id } if id != 0 => Ok(()),
             _ => Err("Invalid numpad note or CC values".into()),
         }
     }
@@ -178,7 +180,7 @@ impl NumpadConfig {
     pub fn validate(self) -> Result<(), String> {
         for ((binding, sources), events) in self.keys.into_iter().zip(self.sources).zip(self.cc_events) {
             binding.validate()?;
-            if (matches!(binding, NumpadBinding::Disabled | NumpadBinding::Bank { .. } | NumpadBinding::Program { .. })
+            if (matches!(binding, NumpadBinding::Disabled | NumpadBinding::Bank { .. } | NumpadBinding::Program { .. } | NumpadBinding::Pattern { .. })
                     && sources != PadSources::default())
                 || (matches!(binding, NumpadBinding::Note { .. }) && sources.off != ValueSource::Fixed)
                 || (!matches!(binding, NumpadBinding::Cc { .. }) && events != CcEvents::default())
@@ -213,6 +215,7 @@ impl fmt::Display for NumpadConfig {
                 }
                 NumpadBinding::Bank { selection } => write!(f, ";bank:{}", selection.key())?,
                 NumpadBinding::Program { selection } => write!(f, ";program:{}", selection.key())?,
+                NumpadBinding::Pattern { id } => write!(f, ";pattern:{id}")?,
             }
         }
         Ok(())
@@ -258,6 +261,9 @@ impl FromStr for NumpadConfig {
                 },
                 ["bank", selection] => NumpadBinding::Bank { selection: MidiSelection::parse(selection)? },
                 ["program", selection] => NumpadBinding::Program { selection: MidiSelection::parse(selection)? },
+                ["pattern", id] => NumpadBinding::Pattern {
+                    id: id.parse::<u64>().map_err(|_| "Invalid arpeggiator pattern ID")?,
+                },
                 _ => return Err(format!("Invalid numpad key {index}")),
             };
             if matches!(parts.as_slice(), ["cc", _, _, _, _]) {
@@ -300,6 +306,19 @@ impl Default for NumpadDeck {
 }
 
 impl NumpadDeck {
+    pub fn validate_patterns(&self, patterns: &[crate::arpeggiator::SavedPattern]) -> Result<(), String> {
+        for config in self.cards.iter().map(|card| &card.config).chain(self.fixed.iter()) {
+            for binding in config.keys {
+                if let NumpadBinding::Pattern { id } = binding {
+                    if !patterns.iter().any(|pattern| pattern.id == id) {
+                        return Err(format!("Keypad references missing arpeggiator pattern {id}"));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn from_legacy(configs: [NumpadConfig; 2], appearance: [[PadAppearance; NUMPAD_KEYS]; 2]) -> Self {
         let mut deck = Self::default();
         for player in 0..2 {
@@ -467,7 +486,11 @@ impl Instrument {
     }
 
     pub fn set_numpad_deck(&mut self, deck: NumpadDeck) -> Result<(), String> {
-        validate_deck_routing(&deck, self.output_mappings(), self.multiplayer_enabled() || cfg!(target_os = "linux"),
+        deck.validate_patterns(self.saved_patterns())?;
+        crate::surface_mapping::validate_card_routing(&self.mapping_card_banks(), &deck,
+            self.multiplayer_enabled() || cfg!(target_os = "linux"),
+            self.numpad_keyboard_channels(self.multiplayer_enabled()), &self.numpad.routes)?;
+        validate_deck_routing(&deck, crate::surface_mapping::legacy_mappings(self.output_mappings(), &self.mapping_card_banks()), self.multiplayer_enabled() || cfg!(target_os = "linux"),
             self.numpad_keyboard_channels(self.multiplayer_enabled()), &self.numpad.routes)?;
         let (configs, appearance) = deck.effective();
         for player in 0..2 {
@@ -592,7 +615,10 @@ impl Instrument {
         if self.numpad.routes[player] == route { return Ok(()); }
         let mut routes = self.numpad.routes.clone();
         routes[player] = route.clone();
-        validate_deck_routing(&self.numpad.deck, self.output_mappings(), self.multiplayer_enabled() || cfg!(target_os = "linux"),
+        crate::surface_mapping::validate_card_routing(&self.mapping_card_banks(), &self.numpad.deck,
+            self.multiplayer_enabled() || cfg!(target_os = "linux"),
+            self.numpad_keyboard_channels(self.multiplayer_enabled()), &routes)?;
+        validate_deck_routing(&self.numpad.deck, crate::surface_mapping::legacy_mappings(self.output_mappings(), &self.mapping_card_banks()), self.multiplayer_enabled() || cfg!(target_os = "linux"),
             self.numpad_keyboard_channels(self.multiplayer_enabled()), &routes)?;
         self.reset_numpad_player(player);
         if self.numpad.routes[player].destination != route.destination {
@@ -647,7 +673,10 @@ impl Instrument {
                 target.cc_events[key] = configs[player].cc_events[key];
             }
         }
-        validate_deck_routing(&deck, mappings, multiplayer || cfg!(target_os = "linux"),
+        crate::surface_mapping::validate_card_routing(&self.mapping_card_banks(), &deck,
+            multiplayer || cfg!(target_os = "linux"), self.numpad_keyboard_channels(multiplayer),
+            &self.numpad.routes)?;
+        validate_deck_routing(&deck, crate::surface_mapping::legacy_mappings(mappings, &self.mapping_card_banks()), multiplayer || cfg!(target_os = "linux"),
             self.numpad_keyboard_channels(multiplayer),
             &self.numpad.routes)
     }
@@ -671,6 +700,15 @@ impl Instrument {
         }
         if previous == down || blocked { return true; }
         let binding = self.numpad.configs[player].keys[digit];
+        if let NumpadBinding::Pattern { id } = binding {
+            if down {
+                if let Err(error) = self.select_arpeggiator_pattern(player, id) {
+                    eprintln!("{error}");
+                    self.set_console_message(Some(error));
+                }
+            }
+            return true;
+        }
         if let NumpadBinding::Bank { selection } | NumpadBinding::Program { selection } = binding {
             if down {
                 let channel = self.numpad_channel(player);
@@ -693,7 +731,7 @@ impl Instrument {
         let toggle = match binding {
             NumpadBinding::Disabled => return true,
             NumpadBinding::Note { toggle, .. } | NumpadBinding::Cc { toggle, .. } => toggle,
-            NumpadBinding::Bank { .. } | NumpadBinding::Program { .. } => unreachable!(),
+            NumpadBinding::Bank { .. } | NumpadBinding::Program { .. } | NumpadBinding::Pattern { .. } => unreachable!(),
         };
         let desired = if toggle {
             if !down { return true; }
@@ -761,7 +799,7 @@ impl Instrument {
                 }
                 self.numpad.last_cc[player][digit] = active.then_some(value);
             }
-            NumpadBinding::Bank { .. } | NumpadBinding::Program { .. } => unreachable!(),
+            NumpadBinding::Bank { .. } | NumpadBinding::Program { .. } | NumpadBinding::Pattern { .. } => unreachable!(),
         }
         self.select_surface(previous);
     }
@@ -837,6 +875,63 @@ mod tests {
         fn refresh_interfaces(&mut self) -> Result<(), String> { Ok(()) }
         fn get_current_device_name(&self) -> Option<String> { None }
         fn set_output_device(&mut self, _: usize) -> bool { true }
+    }
+
+    #[test]
+    fn pattern_bindings_round_trip_and_select_for_the_right_player() {
+        use crate::arpeggiator::{Pattern, SavedPattern};
+        use crate::keyboard::KeyPressState::{Down, Up};
+
+        let output = RecordingMidi::default();
+        let mut instrument = Instrument::new(Box::new(output));
+        instrument.set_primary_device("one".into());
+        instrument.set_secondary_device("two".into());
+        instrument.set_saved_patterns(vec![
+            SavedPattern { id: 21, name: "First".into(), pattern: Pattern::from_rows([1, 0, 0, 0, 0]) },
+            SavedPattern { id: 99, name: "Second".into(), pattern: Pattern::from_rows([2, 0, 0, 0, 0]) },
+        ]).unwrap();
+        let mut configs = instrument.numpad_configs();
+        configs[0].keys[1] = NumpadBinding::Pattern { id: 21 };
+        configs[1].keys[2] = NumpadBinding::Pattern { id: 99 };
+        assert_eq!(configs[0].to_string().parse::<NumpadConfig>().unwrap(), configs[0]);
+        instrument.set_numpad_configs(configs).unwrap();
+        instrument.process_key_event("one", 0x61, Down);
+        instrument.process_key_event("one", 0x61, Up);
+        instrument.process_key_event("two", 0x62, Down);
+        instrument.process_key_event("two", 0x62, Up);
+        assert_eq!(instrument.saved_arpeggiator_selections(), [Some(21), Some(99)]);
+        assert_eq!(instrument.arpeggiator_pattern(0).unwrap().rows()[0], 1);
+        assert_eq!(instrument.arpeggiator_pattern(1).unwrap().rows()[0], 2);
+        configs[0].keys[1] = NumpadBinding::Pattern { id: 100 };
+        assert!(instrument.set_numpad_configs(configs).is_err());
+    }
+
+    #[test]
+    fn pattern_pad_schedules_save_before_switch_and_releases_while_pending() {
+        use crate::arpeggiator::{EditorTransition, Pattern, SavedPattern, UnsavedDecision};
+        use crate::keyboard::KeyPressState::{Down, Up};
+
+        let mut instrument = Instrument::new(Box::new(RecordingMidi::default()));
+        instrument.set_primary_device("one".into());
+        instrument.set_saved_patterns(vec![
+            SavedPattern { id: 21, name: "First".into(), pattern: Pattern::from_rows([1, 0, 0, 0, 0]) },
+            SavedPattern { id: 99, name: "Second".into(), pattern: Pattern::from_rows([2, 0, 0, 0, 0]) },
+        ]).unwrap();
+        let mut configs = instrument.numpad_configs();
+        configs[0].keys[4] = NumpadBinding::Pattern { id: 99 };
+        instrument.set_numpad_configs(configs).unwrap();
+        instrument.select_arpeggiator_pattern(0, 21).unwrap();
+        instrument.open_arpeggiator_editor(0).unwrap();
+        instrument.arpeggiator_editor_key(0, 0x58, true).unwrap();
+        instrument.arpeggiator_editor_key(0, 0x58, false).unwrap();
+        instrument.process_key_event("one", 0x64, Down);
+        assert_eq!(instrument.arpeggiator_editor_pending(), Some(EditorTransition::Select { player: 0, pattern_id: 99 }));
+        instrument.process_key_event("one", 0x64, Up);
+        assert!(instrument.take_console_events().iter().any(|event| matches!(event,
+            crate::console::ConsoleEvent::SaveArpeggiator { resolve_transition: true })));
+        instrument.resolve_arpeggiator_transition(UnsavedDecision::Save, |edit, _|
+            edit.persist(|_| Ok(()))).unwrap();
+        assert_eq!(instrument.arpeggiator_pattern_id(0), Some(99));
     }
 
     #[test]

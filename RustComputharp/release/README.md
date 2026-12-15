@@ -212,6 +212,11 @@ presets save the actions, not the current bank/program.
 The MIDI panel shows the tracked KB1/KB2 program numbers directly below `master`,
 using the current keypad routes and MIDI numbering (0-127).
 
+An **Arpeggiator pattern** action recalls a saved pattern for the keypad's
+keyboard. Save a pattern first, then choose its name in the pad's **Pattern**
+row. The assignment follows the pattern's ID, not its name. If the editor has
+unsaved changes, recalling a pattern asks whether to save, discard or cancel.
+
 In Toggle mode, the options are **Send on activate** and **Send on deactivate**:
 successive presses change the state, while physical releases send nothing.
 Safety resets send a CC off value only when both events are enabled; disabling
@@ -312,6 +317,123 @@ expression and contact gating still apply: lift silences the notes but remembers
 a fresh gesture plays it again. Mode changes, input/focus/capture resets and
 terminal entry clear a touch-mode drone. Drone notes are not saved across restarts.
 
+With the arpeggiator enabled, DRONE latches the held notes as part of the
+arpeggio, not as a separate sustained sound. They keep following the pattern's
+rows, rests, gate and transport after the note keys are released. Live notes
+can be added alongside them. Touch lift still silences touch-gated modes;
+touch return resumes through the sequencer, without an extra unquantized note.
+Another Ctrl tap replaces the drone with the other held notes, or clears it
+when there are none. Panic clears the latched arpeggio too.
+
+## Arpeggiator
+
+Open **Music > Arpeggiator** (Esc, numpad 6, then 8). Turn it on,
+choose the shared clock/tempo, subdivision (1/4, 1/8, 1/16, 1/32 or
+1/64), gate from 1–100%, and the player to edit. Choose **New named
+pattern** or select a saved pattern and open its editor. **AltGr + A** opens
+the arpeggiator editor, **AltGr + M** opens the surface mapping editor, and
+**AltGr + I** returns to the instrument view. The mapping editor requires a
+touch play mode. **AltGr + F12/F11** also open/close the arpeggiator editor.
+Hold AltGr to see the shortcuts on the keyboard. **SEL + left Ctrl**
+cycles normal play, arpeggiator and live quantizer; holding SEL labels the key
+**ARP / QUANT**.
+The MUSIC panel's **Quantize** line shows **ARP [pattern name]** for the selected
+player (or the open editor), **NO** for normal play, or the live quantizer's
+step size, such as **1/16**.
+
+The editor uses the first ten keys of each of the five note rows as an
+orthogonal 5-by-10 grid, a 10-column window into 64 steps. Its continuous accent
+outline surrounds only the sequencer; the other keys and the selected profile's
+numpad remain visible. Leaving the editor restores the normal keyboard layout.
+Press cells to toggle them; gray means on,
+black means off, and the light outline marks the current step. Keys show the
+physical letters and symbols for the selected keyboard legends, including
+unavailable note keys. Left/Right
+scroll one step; Ctrl+Left/Right changes subdivision. Both assigned
+keyboards edit the same window. Patterns are saved automatically as they are
+created or changed. If saving fails, the error is displayed and the live edit
+remains in memory; closing the application is still possible, but unsaved
+changes will be lost. Entering the editor releases held notes; return to
+playing mode to enter notes again.
+
+The right menu stays in the Arpeggiator section while the editor is open.
+Esc switches focus between editing cells and adjusting the menu; the Gate and
+note mode submenu remains available. Navigation to other sections is blocked
+with a warning, including **AltGr + Q**. **AltGr + F11** closes the editor
+and restores the previously selected menu, cursor and focus. **AltGr + I**
+returns directly to the instrument, and **AltGr + M** switches to mapping;
+both first save any pending arpeggio edits. Changing pattern or player inside
+the editor does not replace the saved context.
+
+Rows follow the first five currently held notes in press order. Further notes
+wait until a row becomes available. Under **Gate and note mode** (row 9),
+select the player in row 1 and its **Note mode** in row 3. **Literal** leaves
+rows without a corresponding held note silent (the default). **Cyclic** repeats
+the held notes across the five rows: with two notes A and B the rows are
+A, B, A, B, A. Duplicate pitches in the same step sound only once. The mode is
+saved separately for KB1 and KB2 and changes on the next step.
+Multiple cells in one column form a chord;
+empty columns are rests. The loop ends at the last occupied column, and an
+empty pattern is silent. Each keyboard has its own pattern and notes with a
+shared transport. A saved pattern can also be assigned to a numpad pad; it
+switches at the next step, or immediately while transport is stopped.
+
+For each player, row 2 of **Gate and note mode** selects **Fixed**, **X**, **Y**,
+**X inverted** or **Y inverted** gate. The inverted variants affect only the gate mapping. The selected
+controller axis maps linearly from 1% to 100%; without an available touch
+sample the fixed gate applies. Pad Hold retains the last sample. Gate changes
+note duration, not step spacing. Changing clock, tempo or subdivision while
+playing releases active notes for safety: release and press the keys again.
+Timing is scheduled independently of the graphical refresh but is not
+guaranteed real-time.
+
+## Clock
+
+Open **Music > Clock** (Esc, numpad 6, then 0), or **AltGr + Q** on either
+assigned keyboard. Arpeggiator row 2 also opens this shared menu.
+Select **Internal**, **MIDI Clock** or, on Linux, **JACK Transport**.
+The internal tempo is adjustable from 20-300 BPM; external tempo is read-only.
+**Beats per bar** and **Beat unit** set the internal/MIDI time signature
+(for example, 3/4 or 6/8); JACK follows the timebase master's BBT meter.
+The local meter is saved in working settings and full configuration presets.
+Select a separate MIDI Clock input in row 5 and press Enter to apply it;
+row 6 refreshes inputs. On Linux the virtual
+input is named **Computharp clock: MIDI Clock input** and must be connected in
+the ALSA patchbay; it is separate from the PMP input. Windows requires an
+existing MIDI input. MIDI transport follows Start, Continue, Stop and Song
+Position; with no clock preroll the first step sounds at the first pulse and
+its gate is calculated once the next pulse establishes tempo. JACK requires a
+running server and valid BBT from a timebase master. If BBT remains stuck while
+frames advance, Computharp warns and estimates timing from JACK frames and BPM;
+bar alignment is approximate, particularly after seeks or tempo changes.
+Hydrogen 1.2.6 can publish frozen BBT in Pattern mode; use Song mode for BBT
+synchronization. Backward BBT loops realign the arpeggiator without disabling it.
+Invalid BBT, transport
+loss or disconnect silences the arpeggiator and reports an error; there is no
+automatic fallback to the internal clock. JACK and ALSA ports are separate
+clients, not automatically the same patchbay endpoint.
+
+The accent-colored sector in MUSIC fills clockwise once per bar, independently
+of pattern length or note subdivision. Its source, meter and state are shown
+alongside it: Running, Stopped, Waiting, Lost, Estimated or Error.
+It continues to display the clock with arpeggiator and quantizer disabled,
+without generating notes. External signal loss stops extrapolation.
+
+## Live quantizer
+
+Open **Music > Live quantizer** (Esc, numpad 6, then 9). Enable it and
+choose an independent grid of 1/4, 1/8, 1/16, 1/32 or 1/64 notes.
+Optionally enable **Quantize release**. These settings are saved; the
+quantizer is off by default. Its status appears in the terminal while enabled.
+
+The quantizer delays live note events to the grid, adding up to one grid
+interval of latency. A short tap released before its delayed note-on is
+cancelled. With release quantization off, note-offs are immediate; with it on,
+they are also aligned to the grid. It uses the shared **Music > Clock** source
+and tempo, but not its subdivision. When an external transport is stopped or
+unavailable, quantization is bypassed and live notes play immediately.
+Arpeggiator output, drone notes and numpad actions are not quantized.
+
 ## Musical layout presets
 
 In **Music > Layout preset** (Esc, numpad 6, then row 3), choose:
@@ -369,40 +491,45 @@ The old fixed-pitch Accordion mapping has been replaced by these presets.
 
 The terminal's **MIDI out** menu (press **Esc**, then numpad **4**)
 maps outgoing messages independently of the **MIDI IN** channel/X-Y mapping.
-Bow, Pad, Guitar and Pad Hold each save separate Touchpad and PMP output banks. Choose
-**Controller mapping** in this menu to edit either bank; this does not select
-an exclusive input controller. Both remain available simultaneously. In the menu,
-**Left/Right** step the selected destination one entry at a time, numpad **+/-**
-jump by ten, edits not yet applied are marked `*`, and **Enter** (or the
-**Apply** row) validates and saves. **Backspace** goes back; numpad keys do not change
-scales while the terminal is open:
+Bow, Pad, Guitar and Pad Hold each save separate Touchpad and PMP output banks.
+Both inputs remain available simultaneously. **Guard** adjusts the shared output
+rate limit. **Backspace** goes back; numpad keys do not change scales while the
+terminal is open.
 
-- **Y** takes bow speed or pad/guitar Y.
-- **X/mod** takes pad/guitar X when **Enable pad/guitar X output** is checked;
-  it is inactive in bow modes.
-- Each source cycles through **Disabled**, **Pitch bend**,
-  **Channel pressure (Aftertouch)** and every **CC0-CC127** in numeric order.
-  CC meanings appear in parentheses, such as **CC1 (Modulation wheel)**,
-  **CC7 (Channel volume)** and **CC74 (Brightness)**. Undefined entries and
-  fine-resolution LSB controllers are identified too. Enabled sources
-  cannot share the same destination within a bank. Across controllers,
-  shared destinations follow the last contact onset; releasing it restores
-  the other still-held controller's latest value. Different destinations
-  continue independently, including when one of the sources fails.
-- **Apply** saves and activates all selections. **Reset** restores only the
-  current mode/controller's output to Expression -> CC11, X/mod -> CC1, and both multitouch
-  bindings -> Disabled, and saves it.
-  Applying/resetting stops current touch notes; lift and retouch afterward.
-- Pitch bend is bipolar: control value 0 sends full bend down (-8192), 64
-  sends neutral (0), and 127 sends full bend up (+8191). The synthesizer sets
-  the actual bend range in semitones. Lift, pause, disconnect, mode changes
-  and disabling X output return mapped bend to neutral immediately.
-- Notes, note velocity and their output channel are unchanged. Mapped controls
-  still share the output **Guard** rate limit. Neutral resets bypass it.
+**Surface mapping cards** or **AltGr + M** opens a keyboard mapping editor for the selected
+play mode. Each mapping occupies a key; additional pages provide more slots.
+Press a key to enable or disable its mapping, or hold **SEL** and press it to
+edit. While **SEL** is held, editable keys show **EDIT** in their upper-right
+corner. Pressing an empty key creates a mapping and opens its settings. Use
+**Page Up/Page Down** to change pages and **Left/Right** to select the KB1
+(touchpad) or KB2 (PMP) bank. **Backspace** returns from card settings to the
+keyboard; **Esc** returns to the previous menu. Select a touch play mode before
+opening the editor. Each key shows its physical legend alongside the card name;
+**AltGr + I** returns to the instrument and **AltGr + A** opens the arpeggiator.
+
+Each mapping can target KB1, KB2 or both through **Assignment**. Both links the
+two banks: edits, enabling and deletion apply to both. An occupied slot or a
+touchpad-only source cannot be assigned to PMP; the editor reports the error
+without changing either bank. A blank name is automatic; otherwise the custom
+name is displayed. Edit each card's independent source, target, inversion and release behavior.
+A source may drive several targets at the same time.
+Targets include velocity, arpeggiator gate, disabled, pitch bend, channel
+pressure and CC0–127. Distance and area require the touchpad. Edits save
+immediately. A red conflict warning names cards sharing a target: the first
+available card wins. Held/default release values apply only when no live card
+drives that target. Touch sends the current position; velocity is sampled at
+note onset. Existing settings and presets without card banks retain their
+legacy routes; these appear as cards when editing and are saved as cards on the
+first change.
+
+Across controllers, shared destinations follow the last contact onset;
+releasing it restores the other still-held controller's latest value. Mapped
+controls share the **Guard** rate limit; neutral resets bypass it.
+Pitch bend is bipolar: 0 is full bend down (-8192), 64 neutral and 127 full
+bend up (+8191). The synthesizer sets the bend range.
 
 Output mappings share the existing settings file with input mappings, touchpad
-settings and the rate limit. Older files retain CC11/CC1 defaults. The level bar
-shows the applied expression destination; unapplied edits do not change it.
+settings and the rate limit. Older files retain CC11/CC1 defaults.
 
 CC names follow the [MIDI Association's controller assignments](https://midi.org/midi-1-0-control-change-messages);
 the receiving synthesizer may assign different meanings. Selecting an entry
@@ -417,11 +544,9 @@ both new bindings to Disabled.
 
 ### Touchpad multitouch distance and area
 
-With **Controller mapping = Touchpad**, **MIDI out > 6 Multitouch distance** and
-**7 Multitouch area** use the same destination picker as X/Y:
-Disabled, Pitch bend, Channel pressure and CC0-CC127. Bindings are independent
-for Bow/Pad/Guitar/Pad Hold, saved in settings and mapping presets, and initially Disabled.
-Enabled sources must use distinct destinations.
+In **Surface mapping cards**, choose the KB1/touchpad bank and assign **Distance**
+or **Area** as a card source. Bindings are independent for Bow/Pad/Guitar/Pad
+Hold, saved in settings and mapping presets, and initially Disabled.
 
 - **SEL + AltGr** toggles multitouch for the player, with a temporary ON/OFF
   preview. The selection is saved per player and defaults to ON. In single-player
@@ -449,13 +574,10 @@ Enabled sources must use distinct destinations.
   the contacts, excluding interior/duplicate points and avoiding crossing edges.
   Its area runs from 0 to 127 for the full normalized pad. Collinear contacts
   have area zero. The XY graph shows a white outline and light fill.
-- In **MIDI out > 9 Multitouch release**, select **1 Distance on release** or
-  **3 Area on release** from the numpad. Each independently selects **Hold last value** (the
-  default) or **Send default** when the last finger lifts. Set **Distance default**
-  (**2**) and **Area default** (**4**) to 0-127 with Left/Right or +/-;
-  Enter or **5 Apply** saves changes, and Backspace returns to MIDI out.
-  These settings are saved per touchpad play mode
-  and included in presets. For pitch bend, 64 is center and 0 is full bend down.
+- In each mapping card, **On release** selects **Hold last value** or
+  **Send default** when the last finger lifts; **Saved default** sets the
+  value from 0 to 127. These settings are saved with the card. For pitch bend,
+  64 is center and 0 is full bend down.
   Focus loss, paused capture and terminal entry preserve area/distance outputs;
   they do not trigger the release action. Changing mode, explicitly resetting capture or disabling multitouch
   neutralizes controls: CC/pressure -> 0, pitch bend -> center. A real value zero

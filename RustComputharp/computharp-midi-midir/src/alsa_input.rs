@@ -35,29 +35,12 @@ impl AlsaInput {
     }
 
     fn open(clock: Instant, source_name: Option<&str>) -> Result<Self, String> {
-        let seq = Seq::open(None, Some(Direction::Capture), true)
-            .map_err(|error| error.to_string())?;
         let (client_name, port_name): (&CStr, &CStr) = if source_name.is_some() {
             (c"Computharp input", c"Computharp PMP input")
         } else {
             (c"Computharp", c"PMP input")
         };
-        seq.set_client_name(client_name).map_err(|error| error.to_string())?;
-        let port = seq.create_simple_port(
-            port_name, PortCap::WRITE | PortCap::SUBS_WRITE,
-            PortType::MIDI_GENERIC | PortType::APPLICATION,
-        ).map_err(|error| error.to_string())?;
-        let destination = Addr {
-            client: seq.client_id().map_err(|error| error.to_string())?, port,
-        };
-        if let Some(name) = source_name {
-            let source = sources(&seq)?.into_iter().find(|(_, candidate)| candidate == name)
-                .ok_or_else(|| format!("MIDI input '{name}' was not found"))?.0;
-            let subscription = PortSubscribe::empty().map_err(|error| error.to_string())?;
-            subscription.set_sender(source);
-            subscription.set_dest(destination);
-            seq.subscribe_port(&subscription).map_err(|error| error.to_string())?;
-        }
+        let (seq, _destination) = open_port(client_name, port_name, source_name)?;
         let (sender, receiver) = mpsc::channel();
         let stopping = Arc::new(AtomicBool::new(false));
         let worker_stopping = stopping.clone();
@@ -73,7 +56,7 @@ impl AlsaInput {
         Ok(Self {
             receiver, stopping, worker: Some(worker),
             #[cfg(test)]
-            destination,
+            destination: _destination,
         })
     }
 
@@ -89,6 +72,69 @@ impl AlsaInput {
         }
     }
 }
+
+fn open_port(client_name: &CStr, port_name: &CStr, source_name: Option<&str>) -> Result<(Seq, Addr), String> {
+        let seq = Seq::open(None, Some(Direction::Capture), true).map_err(|error| error.to_string())?;
+        seq.set_client_name(client_name).map_err(|error| error.to_string())?;
+        let port = seq.create_simple_port(
+            port_name, PortCap::WRITE | PortCap::SUBS_WRITE,
+            PortType::MIDI_GENERIC | PortType::APPLICATION,
+        ).map_err(|error| error.to_string())?;
+        let destination = Addr { client: seq.client_id().map_err(|error| error.to_string())?, port };
+        if let Some(name) = source_name {
+            let source = sources(&seq)?.into_iter().find(|(_, candidate)| candidate == name)
+                .ok_or_else(|| format!("MIDI input '{name}' was not found"))?.0;
+            let subscription = PortSubscribe::empty().map_err(|error| error.to_string())?;
+            subscription.set_sender(source);
+            subscription.set_dest(destination);
+            seq.subscribe_port(&subscription).map_err(|error| error.to_string())?;
+        }
+        Ok((seq, destination))
+    }
+
+    pub struct AlsaClockInput {
+        stopping: Arc<AtomicBool>,
+        worker: Option<JoinHandle<()>>,
+        errors: mpsc::Receiver<String>,
+    }
+
+    impl AlsaClockInput {
+        pub fn open(source_name: Option<&str>, sink: computharp_core::ClockInput) -> Result<Self, String> {
+            let (seq, _) = open_port(c"Computharp clock", c"MIDI Clock input", source_name)?;
+            let stopping = Arc::new(AtomicBool::new(false));
+            let worker_stopping = stopping.clone();
+            let (errors_tx, errors) = mpsc::channel();
+            let worker = thread::Builder::new().name("Computharp MIDI Clock input".into())
+                .spawn(move || {
+                    let result = receive_messages(seq, &worker_stopping, |message, at| {
+                        if matches!(message.first(), Some(0xF8 | 0xFA | 0xFB | 0xFC | 0xF2)) {
+                            sink.midi(message, at)?;
+                        }
+                        Ok(())
+                    });
+                    if let Err(error) = result {
+                        if let Err(delivery_error) = sink.failure(computharp_core::arpeggiator::ClockSource::Midi, error.clone()) {
+                            eprintln!("MIDI clock failure delivery: {delivery_error}");
+                        }
+                        if let Err(delivery_error) = errors_tx.send(error) {
+                            eprintln!("MIDI clock error delivery: {delivery_error}");
+                        }
+                    }
+                }).map_err(|error| error.to_string())?;
+            Ok(Self { stopping, worker: Some(worker), errors })
+        }
+
+        pub fn poll_error(&mut self) -> Option<String> { self.errors.try_recv().ok() }
+    }
+
+    impl Drop for AlsaClockInput {
+        fn drop(&mut self) {
+            self.stopping.store(true, Ordering::Relaxed);
+            if let Some(worker) = self.worker.take() {
+                if let Err(error) = worker.join() { eprintln!("MIDI clock input worker failed: {error:?}"); }
+            }
+        }
+    }
 
 impl Drop for AlsaInput {
     fn drop(&mut self) {
@@ -125,6 +171,19 @@ fn receive(
     stopping: &AtomicBool,
     sender: &mpsc::Sender<Result<MidiInputEvent, String>>,
 ) -> Result<(), String> {
+    receive_messages(seq, stopping, |message, at| {
+        if let Some(message) = MidiInputEvent::from_message(message, at.saturating_duration_since(clock)) {
+            sender.send(Ok(message)).map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    })
+}
+
+fn receive_messages(
+    seq: Seq,
+    stopping: &AtomicBool,
+    mut forward: impl FnMut(&[u8], Instant) -> Result<(), String>,
+) -> Result<(), String> {
     let decoder = MidiEvent::new(0).map_err(|error| error.to_string())?;
     decoder.enable_running_status(false);
     let descriptors = (&seq, Some(Direction::Capture));
@@ -154,7 +213,7 @@ fn receive(
             }
         };
         // Direct ALSA events may have no real-time timestamp. Use our receive clock.
-        let at = clock.elapsed();
+        let at = Instant::now();
         let mut bytes = [0; 32];
         let message = match event.get_type() {
             EventType::Sysex => event.get_ext().ok_or("ALSA SysEx event has no payload")?,
@@ -170,9 +229,7 @@ fn receive(
             }
             _ => continue,
         };
-        if let Some(message) = MidiInputEvent::from_message(message, at) {
-            sender.send(Ok(message)).map_err(|error| error.to_string())?;
-        }
+        forward(message, at)?;
     }
     Ok(())
 }

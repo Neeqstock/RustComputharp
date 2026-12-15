@@ -2,10 +2,10 @@
 
 use crate::input::NUMPAD_ENTER;
 use crate::layout::{LayoutPreset, MAX_H_RULE, MAX_V_RULE, MAX_ROW_OFFSET, ROW_COUNT, step_rule};
-use crate::midi::{OutputDestination, OutputMapping, OUTPUT_CHOICES};
 use crate::numpad::{MidiSelection, NumpadBinding, PadSources};
 use crate::music::{AbsNotes, ScaleCodes};
 use crate::pfp::{PfpConfig, PfpInputMonitor};
+use crate::surface_mapping::{self, MappingCard};
 use crate::view_model::{BowModeView, ControlSource, KeyboardDisplay, KeyboardLegends, KeyboardProfile};
 use crate::Instrument;
 
@@ -86,10 +86,15 @@ pub enum ConsoleScreen {
     Sound,
     Surface,
     MidiOut,
-    MultitouchRelease,
+    SurfaceCards,
+    SurfaceCardEdit,
     MidiIn,
     Music,
     RowOffsets,
+    Arpeggiator,
+    ArpeggiatorSettings,
+    Quantizer,
+    Clock,
     Mappings,
     Keyboard,
     Appearance,
@@ -113,7 +118,12 @@ impl ConsoleScreen {
             Self::NumpadSwap => Some((Self::NumpadRouting, 8)),
             Self::NumpadCards => Some((Self::Keyboard, 9)),
             Self::RowOffsets => Some((Self::Music, 5)),
-            Self::MultitouchRelease => Some((Self::MidiOut, 8)),
+            Self::Arpeggiator => Some((Self::Music, 7)),
+            Self::ArpeggiatorSettings => Some((Self::Arpeggiator, 8)),
+            Self::Quantizer => Some((Self::Music, 8)),
+            Self::Clock => Some((Self::Music, 9)),
+            Self::SurfaceCards => Some((Self::MidiOut, 1)),
+            Self::SurfaceCardEdit => Some((Self::SurfaceCards, 7)),
             _ => ROOT_ENTRIES.iter().position(|entry| entry.screen == self)
                 .map(|cursor| (Self::Root, cursor)),
         }
@@ -129,7 +139,12 @@ impl ConsoleScreen {
             Self::NumpadSwap => "Swap card keys",
             Self::NumpadCards => "Keypad cards",
             Self::RowOffsets => "Row offsets",
-            Self::MultitouchRelease => "Multitouch release",
+            Self::Arpeggiator => "Arpeggiator",
+            Self::ArpeggiatorSettings => "Gate and notes",
+            Self::Quantizer => "Live quantizer",
+            Self::Clock => "Clock",
+            Self::SurfaceCards => "Surface mapping cards",
+            Self::SurfaceCardEdit => "Edit surface card",
             _ => ROOT_ENTRIES.iter().find(|entry| entry.screen == self)
                 .expect("root menu screen").label,
         }
@@ -145,7 +160,12 @@ impl ConsoleScreen {
             Self::NumpadSwap => "swap card keys",
             Self::NumpadCards => "keypad cards",
             Self::RowOffsets => "row offsets",
-            Self::MultitouchRelease => "multitouch release",
+            Self::Arpeggiator => "arpeggiator",
+            Self::ArpeggiatorSettings => "gate and notes",
+            Self::Quantizer => "live quantizer",
+            Self::Clock => "clock",
+            Self::SurfaceCards => "surface cards",
+            Self::SurfaceCardEdit => "edit card",
             _ => ROOT_ENTRIES.iter().find(|entry| entry.screen == self)
                 .expect("root menu screen").path,
         };
@@ -159,8 +179,6 @@ impl ConsoleScreen {
 /// Something the application must persist or mirror after a console action.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConsoleEvent {
-    OutputMappingChanged,
-    OutputSourceChanged,
     ExpressionRateChanged(u16),
     /// Surface response, guitar voicing or X output changed.
     SettingsChanged,
@@ -179,6 +197,9 @@ pub enum ConsoleEvent {
     MappingDuplicate { from: String, to: String },
     MappingImportFile(String),
     MappingExportFile { name: String, path: String },
+    SaveArpeggiator { resolve_transition: bool },
+    ArpeggiatorClockRequested(crate::arpeggiator::ClockSource),
+    ArpeggiatorClockInputRequested(usize),
     ResetSettings,
 }
 
@@ -196,6 +217,7 @@ pub enum EditKey {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EditPurpose {
     LayoutSave,
+    ArpCreate,
     SaveAs,
     Duplicate,
     Rename,
@@ -206,6 +228,7 @@ enum EditPurpose {
     CardCreate,
     CardDuplicate,
     CardRename,
+    SurfaceCardRename,
 }
 
 const PAD_COLORS: [(&str, Option<[u8; 3]>); 10] = [
@@ -239,21 +262,10 @@ pub enum LearnAxis {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Row {
-    Expression,
-    Modulation,
-    MultitouchDistance,
-    MultitouchArea,
-    MultitouchReleaseMenu,
-    DistanceRelease,
-    DistanceDefault,
-    AreaRelease,
-    AreaDefault,
     MappingSource,
     InvertX,
     InvertY,
     Guard,
-    Apply,
-    Reset,
     XOutput,
     Sensitivity,
     Smoothing,
@@ -277,6 +289,28 @@ enum Row {
     HRule,
     VRule,
     RowOffsetsMenu,
+    ArpMenu,
+    ArpEnabled,
+    ArpTempo,
+    ArpSubdivision,
+    ArpGate,
+    ArpPlayer,
+    ArpPattern,
+    ArpEdit,
+    ArpCreate,
+    ArpGateSource,
+    ArpNoteMode,
+    ArpSettingsMenu,
+    ArpClockSource,
+    ArpClockInput,
+    ArpClockRefresh,
+    ClockMenu,
+    ClockNumerator,
+    ClockDenominator,
+    QuantizerMenu,
+    QuantizerEnabled,
+    QuantizerSubdivision,
+    QuantizerRelease,
     RowOffset(usize),
     ResetRowOffsets,
     MappingPick,
@@ -338,6 +372,33 @@ enum Row {
     NumpadSwapTarget,
     NumpadSwapConfirm,
     CardAssign,
+    SurfaceCardsMenu,
+    SurfacePick,
+    SurfaceCreate,
+    SurfaceDuplicate,
+    SurfaceRename,
+    SurfaceDelete,
+    SurfaceMoveUp,
+    SurfaceMoveDown,
+    SurfaceEdit,
+    SurfaceCardSource,
+    SurfaceCardTarget,
+    SurfaceCardEnabled,
+    SurfaceCardInvert,
+    SurfaceCardRelease,
+    SurfaceCardDefault,
+    SurfaceCardAssign,
+}
+
+#[derive(Debug, Clone)]
+struct MappingEditorState {
+    page: usize,
+    selected: Option<usize>,
+    mode: BowModeView,
+    origin_screen: ConsoleScreen,
+    origin_cursor: usize,
+    origin_active: bool,
+    origin_source: ControlSource,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -349,8 +410,6 @@ pub struct ConsoleState {
     temporary_preview: Option<(std::time::Instant, ConsolePreview)>,
     pub(crate) screen: ConsoleScreen,
     pub(crate) cursor: usize,
-    /// Unapplied MIDI OUT edits for the current play mode.
-    pending: Option<OutputMapping>,
     message: Option<String>,
     pub(crate) events: Vec<ConsoleEvent>,
     /// Ports owned by the application, mirrored here so the menu can cycle them.
@@ -366,7 +425,13 @@ pub struct ConsoleState {
     numpad_digit: usize,
     numpad_fixed: bool,
     card_index: usize,
+    surface_card_index: usize,
+    mapping_editor: Option<MappingEditorState>,
     swap_target: usize,
+    pub(crate) arp_player: usize,
+    arp_pattern_cursor: usize,
+    arp_clock_port: Option<usize>,
+    arp_clock_pending_port: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -387,6 +452,8 @@ pub struct ConsoleView {
     pub message: Option<String>,
     /// Read-only status lines drawn under the entries.
     pub footer: Vec<String>,
+    /// Conflicts requiring prominent presentation.
+    pub warnings: Vec<String>,
     /// Text being typed: prompt and current value.
     pub edit: Option<(String, String)>,
     /// Byte offset at a UTF-8 character boundary in the edit value.
@@ -436,11 +503,6 @@ impl Instrument {
     pub fn set_output_source(&mut self, source: ControlSource) {
         self.console.mapping_source = source;
         self.console.message = None;
-        if matches!(self.console.screen, ConsoleScreen::MidiOut | ConsoleScreen::MultitouchRelease) {
-            self.console.pending = self.editor_mode().is_touch_gated().then(|| self.output_mapping(self.editor_mode()));
-            self.console.cursor = self.console.cursor.min(self.rows().len() - 1);
-        }
-        self.console.events.push(ConsoleEvent::OutputSourceChanged);
     }
     pub fn keyboard_display(&self) -> KeyboardDisplay {
         self.keyboard_display
@@ -471,6 +533,10 @@ impl Instrument {
     }
 
     pub fn toggle_console(&mut self) {
+        if self.console.mapping_editor.is_some() && !self.console.active {
+            self.close_mapping_editor();
+            return;
+        }
         self.set_console_active(!self.console.active);
     }
 
@@ -485,8 +551,18 @@ impl Instrument {
             self.console.ports = ports;
             self.console.port_selected = selected;
             self.console.pending_port = None;
+            self.console.arp_clock_pending_port = None;
         }
     }
+
+    pub fn set_console_clock_port(&mut self, selected: Option<usize>) {
+        if self.console.arp_clock_port != selected {
+            self.console.arp_clock_port = selected;
+            self.console.arp_clock_pending_port = None;
+        }
+    }
+
+    pub fn clear_pending_clock_port(&mut self) { self.console.arp_clock_pending_port = None; }
 
     /// Mirrors the saved mapping presets; `selected` keeps the cursor on that name.
     pub fn set_console_mappings(&mut self, names: Vec<String>, selected: Option<&str>) {
@@ -543,7 +619,7 @@ impl Instrument {
                 let is_path = matches!(edit.purpose, EditPurpose::ImportFile | EditPurpose::ExportFile);
                 let allowed = if edit.purpose == EditPurpose::NumpadRgb {
                     c.is_ascii_hexdigit()
-                } else if is_path || matches!(edit.purpose, EditPurpose::NumpadName | EditPurpose::CardCreate | EditPurpose::CardDuplicate | EditPurpose::CardRename) {
+                } else if is_path || matches!(edit.purpose, EditPurpose::NumpadName | EditPurpose::CardCreate | EditPurpose::CardDuplicate | EditPurpose::CardRename | EditPurpose::SurfaceCardRename) {
                     !c.is_control()
                 } else {
                     c.is_alphanumeric() || matches!(c, ' ' | '-' | '_')
@@ -583,6 +659,25 @@ impl Instrument {
                             self.console.events.push(ConsoleEvent::SettingsChanged);
                         }
                         Err(error) => self.console.message = Some(error),
+                    }
+                    return;
+                }
+                if purpose == EditPurpose::ArpCreate {
+                    match self.create_arpeggiator_pattern(self.console.arp_player, value.trim().into()) {
+                        Ok(()) => {
+                            self.console.edit = None;
+                            self.console.message = None;
+                            self.set_console_active(false);
+                        }
+                        Err(error) => self.console.message = Some(error),
+                    }
+                    return;
+                }
+                if purpose == EditPurpose::SurfaceCardRename {
+                    let mut cards = self.current_surface_cards();
+                    if let Some(card) = cards.get_mut(self.console.surface_card_index) {
+                        card.name = value.trim().into();
+                        if self.save_surface_cards(cards) { self.console.edit = None; }
                     }
                     return;
                 }
@@ -661,6 +756,15 @@ impl Instrument {
         self.console.mapping_names.get(self.console.mapping_selected).cloned()
     }
 
+    pub(crate) fn open_clock_menu(&mut self) {
+        if self.arpeggiator_editor_open() {
+            self.console.message = Some("Close the arpeggiator editor before opening Clock".into());
+            return;
+        }
+        self.set_console_active(true);
+        self.console_go(ConsoleScreen::Clock, 0);
+    }
+
     pub fn expression_rate(&self) -> u16 {
         self.expression_hz
     }
@@ -675,9 +779,15 @@ impl Instrument {
         match self.console.screen {
             ConsoleScreen::Sound => vec![Row::XOutput],
             ConsoleScreen::Music => vec![Row::ScaleRoot, Row::ScaleType, Row::Layout, Row::HRule, Row::VRule,
-                Row::RowOffsetsMenu, Row::LayoutSave],
+                Row::RowOffsetsMenu, Row::LayoutSave, Row::ArpMenu, Row::QuantizerMenu, Row::ClockMenu],
             ConsoleScreen::RowOffsets => vec![Row::RowOffset(0), Row::RowOffset(1), Row::RowOffset(2),
                 Row::RowOffset(3), Row::RowOffset(4), Row::ResetRowOffsets],
+            ConsoleScreen::Arpeggiator => vec![Row::ArpEnabled, Row::ClockMenu, Row::ArpSubdivision,
+                Row::ArpGate, Row::ArpPlayer, Row::ArpPattern, Row::ArpEdit, Row::ArpCreate, Row::ArpSettingsMenu],
+            ConsoleScreen::ArpeggiatorSettings => vec![Row::ArpPlayer, Row::ArpGateSource, Row::ArpNoteMode],
+            ConsoleScreen::Clock => vec![Row::ArpClockSource, Row::ArpTempo, Row::ClockNumerator,
+                Row::ClockDenominator, Row::ArpClockInput, Row::ArpClockRefresh],
+            ConsoleScreen::Quantizer => vec![Row::QuantizerEnabled, Row::QuantizerSubdivision, Row::QuantizerRelease],
             ConsoleScreen::Keyboard => vec![
                 Row::KeyLabels, Row::KeyAlignment, Row::KeyProfile, Row::KeyLegends, Row::KeySaturation, Row::KeyColors,
                 Row::MultiplayerMenu,
@@ -704,6 +814,17 @@ impl Instrument {
             ConsoleScreen::NumpadCards => vec![Row::CardPick, Row::CardActivate, Row::CardCreate,
                 Row::CardDuplicate, Row::CardRename, Row::CardDelete, Row::CardMoveUp,
                 Row::CardMoveDown, Row::CardAssign],
+            ConsoleScreen::SurfaceCards => vec![Row::SurfacePick, Row::SurfaceCreate, Row::SurfaceDuplicate,
+                Row::SurfaceRename, Row::SurfaceDelete, Row::SurfaceMoveUp, Row::SurfaceMoveDown,
+                Row::SurfaceEdit, Row::MappingSource],
+            ConsoleScreen::SurfaceCardEdit => {
+                let mut rows = vec![Row::SurfaceCardSource, Row::SurfaceCardTarget,
+                    Row::SurfaceCardEnabled, Row::SurfaceCardInvert, Row::SurfaceCardRelease, Row::SurfaceCardDefault];
+                if self.console.mapping_editor.is_some() {
+                    rows.extend([Row::SurfaceRename, Row::SurfaceCardAssign, Row::SurfaceDelete]);
+                }
+                rows
+            }
             ConsoleScreen::Mappings => vec![
                 Row::MappingPick, Row::MappingLoad, Row::MappingSaveAs, Row::MappingDuplicate,
                 Row::MappingRename, Row::MappingDelete, Row::MappingImport, Row::MappingExport,
@@ -712,22 +833,7 @@ impl Instrument {
                 Row::Sensitivity, Row::Smoothing, Row::Deadzone, Row::MappingSource, Row::InvertX, Row::InvertY,
                 Row::MultitouchGuard, Row::MultitouchEnabled(0), Row::MultitouchEnabled(1),
             ],
-            ConsoleScreen::MidiOut if self.console.pending.is_some() => {
-                let mut rows = vec![Row::Expression, Row::Modulation, Row::Guard, Row::Apply, Row::Reset];
-                if self.console.mapping_source == ControlSource::Touchpad {
-                    rows.push(Row::MultitouchDistance);
-                    rows.push(Row::MultitouchArea);
-                }
-                rows.push(Row::MappingSource);
-                if self.console.mapping_source == ControlSource::Touchpad {
-                    rows.push(Row::MultitouchReleaseMenu);
-                }
-                rows
-            }
-            ConsoleScreen::MidiOut => vec![Row::Guard],
-            ConsoleScreen::MultitouchRelease => vec![
-                Row::DistanceRelease, Row::DistanceDefault, Row::AreaRelease, Row::AreaDefault, Row::Apply,
-            ],
+            ConsoleScreen::MidiOut => vec![Row::Guard, Row::SurfaceCardsMenu],
             ConsoleScreen::MidiIn if self.mode_for_source(ControlSource::Pmp).is_touch_gated() => vec![
                 Row::Input, Row::Refresh, Row::Disconnect, Row::Channel, Row::XCc, Row::YCc,
                 Row::ApplyInput, Row::ResetInput, Row::LearnX, Row::LearnY,
@@ -746,18 +852,23 @@ impl Instrument {
         }
     }
 
+    fn arp_context_blocks(&mut self, screen: ConsoleScreen) -> bool {
+        let blocked = self.arpeggiator_editor_open()
+            && !matches!(screen, ConsoleScreen::Arpeggiator | ConsoleScreen::ArpeggiatorSettings);
+        if blocked {
+            self.console.message = Some("Close the arpeggiator editor (AltGr+I) to leave the arpeggiator menu".into());
+        }
+        blocked
+    }
+
     fn console_go(&mut self, screen: ConsoleScreen, cursor: usize) {
-        let pending_output = self.console.pending.filter(|_| matches!((self.console.screen, screen),
-            (ConsoleScreen::MidiOut, ConsoleScreen::MultitouchRelease)
-            | (ConsoleScreen::MultitouchRelease, ConsoleScreen::MidiOut)));
+        if self.arp_context_blocks(screen) { return; }
         self.console.screen = screen;
         self.console.cursor = cursor;
         self.console.message = None;
-        self.console.pending = (matches!(screen, ConsoleScreen::MidiOut | ConsoleScreen::MultitouchRelease)
-            && self.editor_mode().is_touch_gated())
-            .then(|| pending_output.unwrap_or_else(|| self.output_mapping(self.editor_mode())));
         self.console.pending_port = None;
         self.console.pending_input = None;
+        self.console.arp_clock_pending_port = None;
         self.console.confirm_delete = false;
         if screen == ConsoleScreen::Mappings {
             self.console.events.push(ConsoleEvent::MappingsOpened);
@@ -765,6 +876,15 @@ impl Instrument {
     }
 
     fn console_back(&mut self) {
+        if self.console.mapping_editor.is_some() && self.console.screen == ConsoleScreen::SurfaceCardEdit {
+            self.set_console_active(false);
+            return;
+        }
+        if self.console.screen == ConsoleScreen::SurfaceCards {
+            self.console_go(ConsoleScreen::MidiOut, 0);
+            self.console.cursor = self.rows().iter().position(|row| *row == Row::SurfaceCardsMenu).unwrap_or(0);
+            return;
+        }
         if let Some((parent, cursor)) = self.console.screen.parent() {
             self.console_go(parent, cursor);
         }
@@ -778,12 +898,224 @@ impl Instrument {
         self.rows().get(self.console.cursor).copied()
     }
 
-    fn apply_pending_output(&mut self, mapping: OutputMapping) {
-        match self.configure_output_mapping(self.editor_mode(), mapping) {
+    fn current_surface_cards(&self) -> Vec<MappingCard> {
+        let mode = self.surface_editor_mode();
+        if mode.is_touch_gated() {
+            let mut cards = self.mapping_cards(mode, self.output_source());
+            if self.console.mapping_editor.is_some() { surface_mapping::assign_legacy_slots(&mut cards); }
+            cards
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn save_surface_cards(&mut self, cards: Vec<MappingCard>) -> bool {
+        let mode = self.surface_editor_mode();
+        let old = self.current_surface_cards();
+        let linked = old.iter().any(|card| card.link.is_some());
+        let result = if linked {
+            let other = if self.output_source() == ControlSource::Touchpad { ControlSource::Pmp } else { ControlSource::Touchpad };
+            let mut other_cards = self.mapping_cards(mode, other);
+            surface_mapping::assign_legacy_slots(&mut other_cards);
+            for previous in old.iter().filter(|card| card.link.is_some()) {
+                if let Some(position) = other_cards.iter().position(|card| card.link == previous.link) {
+                    if let Some(updated) = cards.iter().find(|card| card.link == previous.link) {
+                        other_cards[position] = updated.clone();
+                    } else { other_cards.remove(position); }
+                } else {
+                    self.console.message = Some("Linked mapping is missing from the other bank".into());
+                    return false;
+                }
+            }
+            if self.output_source() == ControlSource::Touchpad {
+                self.configure_mapping_pair(mode, cards, other_cards)
+            } else {
+                self.configure_mapping_pair(mode, other_cards, cards)
+            }
+        } else {
+            self.configure_mapping_cards(mode, self.output_source(), Some(cards))
+        };
+        match result {
             Ok(()) => {
-                self.console.pending = Some(mapping);
                 self.console.message = None;
-                self.console.events.push(ConsoleEvent::OutputMappingChanged);
+                self.console.events.push(ConsoleEvent::SettingsChanged);
+                true
+            }
+            Err(error) => { self.console.message = Some(error); false }
+        }
+    }
+
+    fn surface_editor_mode(&self) -> BowModeView {
+        self.console.mapping_editor.as_ref().map_or_else(|| self.editor_mode(), |editor| editor.mode)
+    }
+
+    pub fn mapping_editor_open(&self) -> bool { self.console.mapping_editor.is_some() }
+
+    pub(crate) fn open_mapping_editor(&mut self) -> Result<(), String> {
+        if self.arpeggiator_editor_open() { return Err("Close the arpeggiator editor first".into()); }
+        let mode = self.editor_mode();
+        if !mode.is_touch_gated() { return Err("Select a touch play mode first".into()); }
+        self.midi_panic();
+        self.console.mapping_editor = Some(MappingEditorState {
+            page: 0, selected: None, mode,
+            origin_screen: self.console.screen, origin_cursor: self.console.cursor,
+            origin_active: self.console.active, origin_source: self.console.mapping_source,
+        });
+        self.console.screen = ConsoleScreen::SurfaceCardEdit;
+        self.console.cursor = 0;
+        self.console.message = None;
+        self.set_console_active(false);
+        Ok(())
+    }
+
+    pub(crate) fn close_mapping_editor(&mut self) {
+        if let Some(editor) = self.console.mapping_editor.take() {
+            self.midi_panic();
+            self.console.screen = editor.origin_screen;
+            self.console.cursor = editor.origin_cursor;
+            self.console.mapping_source = editor.origin_source;
+            self.set_console_active(editor.origin_active);
+        }
+    }
+
+    pub fn mapping_editor_view(&self) -> Option<crate::view_model::MappingEditorView> {
+        let editor = self.console.mapping_editor.as_ref()?;
+        let start = editor.page.checked_mul(surface_mapping::MAPPING_PAGE_SIZE)?;
+        let slots = self.current_surface_cards().iter().filter_map(|card| {
+            let slot = card.slot?;
+            let offset = slot.checked_sub(start)?;
+            let key_code = surface_mapping::mapping_index_key(offset)?;
+            Some(crate::view_model::MappingSlotView {
+                key_code, name: card.display_name(), enabled: card.enabled,
+                selected: editor.selected == Some(slot),
+            })
+        }).collect();
+        Some(crate::view_model::MappingEditorView { page: editor.page, slots })
+    }
+
+    pub(crate) fn process_mapping_editor_key(&mut self, id: crate::keyboard::KeyboardId,
+        code: u16, state: crate::keyboard::KeyPressState, selector: bool) -> bool
+    {
+        use crate::keyboard::{KeyboardId, KeyPressState};
+        if self.console.mapping_editor.is_none() || self.console.active || id == KeyboardId::NaK { return false; }
+        if code == 0x6A || code == 0x1B { return false; }
+        if code == 0xA3 {
+            self.set_key_state(id, code, state);
+            return true;
+        }
+        let position = surface_mapping::mapping_key_index(code);
+        if position.is_some() || matches!(code, 0x21 | 0x22 | 0x25 | 0x27) {
+            let held = self.selector_keys.contains(&(id, code))
+                || self.find_key(id, code).is_some_and(|(_, _, old)| old == KeyPressState::Down);
+            if state == KeyPressState::Down && !held {
+                self.selector_keys.push((id, code));
+                self.shortcut_keys.push((id, code));
+                if matches!(code, 0x21 | 0x22) {
+                    let editor = self.console.mapping_editor.as_mut().unwrap();
+                    if code == 0x21 { editor.page = editor.page.saturating_sub(1); }
+                    else if editor.page < usize::MAX / surface_mapping::MAPPING_PAGE_SIZE - 1 { editor.page += 1; }
+                } else if matches!(code, 0x25 | 0x27) {
+                    self.console.mapping_source = if code == 0x25 { ControlSource::Touchpad } else { ControlSource::Pmp };
+                    self.console.mapping_editor.as_mut().unwrap().selected = None;
+                    self.console.message = None;
+                } else {
+                    let slot = self.console.mapping_editor.as_ref().unwrap().page
+                        * surface_mapping::MAPPING_PAGE_SIZE + position.unwrap();
+                    let mut cards = self.current_surface_cards();
+                    if let Some(index) = cards.iter().position(|card| card.slot == Some(slot)) {
+                        self.console.surface_card_index = index;
+                        self.console.mapping_editor.as_mut().unwrap().selected = Some(slot);
+                        if selector {
+                            self.console.cursor = 0;
+                            self.set_console_active(true);
+                        } else {
+                            cards[index].enabled = !cards[index].enabled;
+                            self.save_surface_cards(cards);
+                        }
+                    } else {
+                        cards.push(MappingCard { name: String::new(), slot: Some(slot), ..MappingCard::default() });
+                        let index = cards.len() - 1;
+                        if self.save_surface_cards(cards) {
+                            self.console.surface_card_index = index;
+                            self.console.mapping_editor.as_mut().unwrap().selected = Some(slot);
+                            self.console.cursor = 0;
+                            self.set_console_active(true);
+                        }
+                    }
+                }
+            } else if state == KeyPressState::Up {
+                self.selector_keys.retain(|key| *key != (id, code));
+            }
+            self.set_key_state(id, code, state);
+            return true;
+        }
+        // In the keyboard editor, no non-menu key may sound a note.
+        if matches!(code, 0x08 | 0x0D | 0x20 | 0x25..=0x28 | 0x60..=0x69 | 0x6B..=0x6F | 0xA2 | 0xA5)
+            || crate::numpad::numpad_index(code).is_some()
+            || code == crate::input::NUMPAD_ENTER
+        {
+            self.set_key_state(id, code, state);
+            return true;
+        }
+        false
+    }
+
+    fn assign_mapping_card(&mut self) {
+        let mode = self.surface_editor_mode();
+        let source = self.output_source();
+        let mut current = self.current_surface_cards();
+        let Some(card) = current.get(self.console.surface_card_index).cloned() else { return };
+        let other_source = if source == ControlSource::Touchpad { ControlSource::Pmp } else { ControlSource::Touchpad };
+        let mut other = self.mapping_cards(mode, other_source);
+        surface_mapping::assign_legacy_slots(&mut other);
+        let new_source;
+        if let Some(link) = card.link {
+            let Some(other_index) = other.iter().position(|candidate| candidate.link == Some(link)) else {
+                self.console.message = Some("Linked mapping is missing from the other bank".into());
+                return;
+            };
+            if source == ControlSource::Touchpad {
+                other.remove(other_index);
+                current[self.console.surface_card_index].link = None;
+                new_source = source;
+            } else {
+                current.remove(self.console.surface_card_index);
+                other[other_index].link = None;
+                new_source = other_source;
+            }
+        } else {
+            if other.iter().any(|candidate| candidate.slot == card.slot) {
+                self.console.message = Some("That key is occupied in the other bank; choose another key".into());
+                return;
+            }
+            if source == ControlSource::Touchpad {
+                current.remove(self.console.surface_card_index);
+                other.push(card);
+                new_source = other_source;
+            } else {
+                let id = self.mapping_card_banks().iter().flatten().flatten().filter_map(|card| card.link)
+                    .max().unwrap_or(0).checked_add(1);
+                let Some(id) = id else { self.console.message = Some("No mapping link IDs remain".into()); return };
+                current[self.console.surface_card_index].link = Some(id);
+                let mut copy = card;
+                copy.link = Some(id);
+                other.push(copy);
+                new_source = source;
+            }
+        }
+        let slot = self.console.mapping_editor.as_ref().and_then(|editor| editor.selected);
+        let result = if source == ControlSource::Touchpad {
+            self.configure_mapping_pair(mode, current, other)
+        } else {
+            self.configure_mapping_pair(mode, other, current)
+        };
+        match result {
+            Ok(()) => {
+                self.console.mapping_source = new_source;
+                self.console.surface_card_index = self.current_surface_cards().iter()
+                    .position(|card| card.slot == slot).unwrap_or(0);
+                self.console.message = None;
+                self.console.events.push(ConsoleEvent::SettingsChanged);
             }
             Err(error) => self.console.message = Some(error),
         }
@@ -822,14 +1154,107 @@ impl Instrument {
                 Some(Row::LayoutSave) => {
                     self.console.edit = Some(TextEdit::new(EditPurpose::LayoutSave, None, String::new()));
                 }
-                Some(Row::MultitouchReleaseMenu) => self.console_go(ConsoleScreen::MultitouchRelease, 0),
-                Some(Row::Expression | Row::Modulation | Row::MultitouchDistance | Row::MultitouchArea
-                    | Row::DistanceRelease | Row::DistanceDefault | Row::AreaRelease | Row::AreaDefault | Row::Apply) => {
-                    if let Some(mapping) = self.console.pending {
-                        self.apply_pending_output(mapping);
+                Some(Row::ArpMenu) => self.console_go(ConsoleScreen::Arpeggiator, 0),
+                Some(Row::QuantizerMenu) => self.console_go(ConsoleScreen::Quantizer, 0),
+                Some(Row::ClockMenu) if self.arpeggiator_editor_open() => {
+                    self.console.message = Some("Close the arpeggiator editor before opening Clock".into());
+                }
+                Some(Row::ClockMenu) => self.console_go(ConsoleScreen::Clock, 0),
+                Some(Row::ArpSettingsMenu) => self.console_go(ConsoleScreen::ArpeggiatorSettings, 0),
+                Some(Row::ArpClockRefresh) => self.console.events.push(ConsoleEvent::RefreshInputs),
+                Some(Row::ArpClockInput) => {
+                    if let Some(index) = self.console.arp_clock_pending_port.or(self.console.arp_clock_port) {
+                        self.console.events.push(ConsoleEvent::ArpeggiatorClockInputRequested(index));
+                    } else { self.console.message = Some("No MIDI Clock input is available".into()); }
+                }
+                Some(Row::ArpEdit) => {
+                    let result = if self.arpeggiator_editor_open() { Ok(()) }
+                        else { self.open_arpeggiator_editor(self.console.arp_player) };
+                    match result {
+                        Ok(()) => self.set_console_active(false),
+                        Err(error) => self.console.message = Some(error),
                     }
                 }
-                Some(Row::Reset) => self.apply_pending_output(OutputMapping::default()),
+                Some(Row::ArpCreate) => {
+                    if self.arpeggiator_editor_open() {
+                        self.console.message = Some("Close the current pattern editor first".into());
+                    } else {
+                        self.console.edit = Some(TextEdit::new(EditPurpose::ArpCreate, None, String::new()));
+                    }
+                }
+                Some(Row::ArpPattern) => {
+                    if let Some(id) = self.saved_patterns().get(self.console.arp_pattern_cursor).map(|pattern| pattern.id) {
+                        match self.select_arpeggiator_pattern(self.console.arp_player, id) {
+                            Ok(false) => self.set_console_active(false),
+                            Ok(true) => self.console.message = None,
+                            Err(error) => self.console.message = Some(error),
+                        }
+                    } else {
+                        self.console.message = Some("No saved patterns".into());
+                    }
+                }
+                Some(Row::SurfaceCardsMenu) => {
+                    if let Err(error) = self.open_mapping_editor() {
+                        self.console.message = Some(error);
+                    }
+                }
+                Some(Row::SurfaceEdit) => {
+                    if self.current_surface_cards().is_empty() {
+                        self.console.message = Some("Add a card first".into());
+                    } else { self.console_go(ConsoleScreen::SurfaceCardEdit, 0); }
+                }
+                Some(Row::SurfaceRename) => {
+                    if let Some(card) = self.current_surface_cards().get(self.console.surface_card_index) {
+                        self.console.edit = Some(TextEdit::new(EditPurpose::SurfaceCardRename, None, card.name.clone()));
+                    }
+                }
+                Some(Row::SurfaceCardAssign) => self.assign_mapping_card(),
+                Some(row @ (Row::SurfaceCreate | Row::SurfaceDuplicate | Row::SurfaceDelete
+                    | Row::SurfaceMoveUp | Row::SurfaceMoveDown)) => {
+                    let mut cards = self.current_surface_cards();
+                    let index = self.console.surface_card_index;
+                    match row {
+                        Row::SurfaceCreate => {
+                            cards.push(MappingCard::default());
+                            let next = cards.len() - 1;
+                            if self.save_surface_cards(cards) { self.console.surface_card_index = next; }
+                        }
+                        Row::SurfaceDuplicate => {
+                            if let Some(card) = cards.get(index).cloned() {
+                                cards.insert(index + 1, card);
+                                if self.save_surface_cards(cards) { self.console.surface_card_index = index + 1; }
+                            }
+                        }
+                        Row::SurfaceDelete => {
+                            if let Some(card) = cards.get(index) {
+                                if !self.console.confirm_delete {
+                                    self.console.confirm_delete = true;
+                                    self.console.message = Some(format!("Press Enter again to delete '{}'", card.display_name()));
+                                    return;
+                                }
+                                cards.remove(index);
+                                let next = index.min(cards.len().saturating_sub(1));
+                                if self.save_surface_cards(cards) {
+                                    self.console.surface_card_index = next;
+                                    if self.console.mapping_editor.is_some() {
+                                        self.console.mapping_editor.as_mut().unwrap().selected = None;
+                                        self.set_console_active(false);
+                                    }
+                                }
+                                self.console.confirm_delete = false;
+                            }
+                        }
+                        Row::SurfaceMoveUp if index > 0 && index < cards.len() => {
+                            cards.swap(index, index - 1);
+                            if self.save_surface_cards(cards) { self.console.surface_card_index = index - 1; }
+                        }
+                        Row::SurfaceMoveDown if index + 1 < cards.len() => {
+                            cards.swap(index, index + 1);
+                            if self.save_surface_cards(cards) { self.console.surface_card_index = index + 1; }
+                        }
+                        _ => {}
+                    }
+                }
                 Some(Row::MappingLoad) => match self.selected_mapping() {
                     Some(name) => self.console.events.push(ConsoleEvent::MappingLoad(name)),
                     None => self.console.message = Some("No saved configurations/presets yet".into()),
@@ -948,7 +1373,9 @@ impl Instrument {
                     Ok(()) => self.console.events.push(ConsoleEvent::SettingsChanged),
                     Err(error) => self.console.message = Some(error),
                 },
-                Some(Row::CardPick | Row::NumpadSwapTarget | Row::NumpadScope | Row::NumpadPlayer | Row::NumpadDigit | Row::NumpadKind
+                Some(Row::SurfacePick | Row::SurfaceCardSource | Row::SurfaceCardTarget | Row::SurfaceCardEnabled
+                    | Row::SurfaceCardInvert | Row::SurfaceCardRelease | Row::SurfaceCardDefault
+                    | Row::CardPick | Row::NumpadSwapTarget | Row::NumpadScope | Row::NumpadPlayer | Row::NumpadDigit | Row::NumpadKind
                     | Row::NumpadToggle | Row::NumpadOnSource | Row::NumpadOffSource
                     | Row::NumpadSendOn | Row::NumpadSendOff
                     | Row::NumpadChannel | Row::NumpadOutput) => { self.console_adjust(1); }
@@ -956,6 +1383,9 @@ impl Instrument {
                 Some(Row::MultiplayerEnabled | Row::PlayerOneMode | Row::PlayerTwoMode) => {
                     self.console_adjust(1);
                 }
+                Some(Row::ArpEnabled | Row::ArpPlayer | Row::ArpGateSource | Row::ArpNoteMode | Row::ArpClockSource
+                    | Row::ClockNumerator | Row::ClockDenominator) => { self.console_adjust(1); }
+                Some(Row::QuantizerEnabled | Row::QuantizerRelease) => { self.console_adjust(1); }
                 Some(Row::XOutput | Row::MappingSource | Row::InvertX | Row::InvertY | Row::Layout | Row::KeyLabels | Row::KeyAlignment
                     | Row::KeyProfile | Row::KeyLegends | Row::KeySaturation | Row::KeyColors | Row::TransparencyEnabled
                     | Row::WoodBorder | Row::MultitouchEnabled(_)) => {
@@ -988,6 +1418,8 @@ impl Instrument {
                 Some(Row::Guard | Row::Sensitivity | Row::Smoothing | Row::Deadzone | Row::MultitouchGuard | Row::ScaleRoot
                     | Row::ScaleType | Row::HRule | Row::VRule | Row::PlayerOneChannel
                     | Row::PlayerTwoChannel | Row::NumpadNumber | Row::NumpadOn | Row::NumpadOff | Row::RowOffset(_)
+                    | Row::ArpTempo | Row::ArpSubdivision | Row::ArpGate
+                    | Row::QuantizerSubdivision
                     | Row::BackgroundTransparency | Row::ScreenTransparency | Row::KeyTransparency
                     | Row::ColoredKeyTransparency) | None => {}
             },
@@ -1000,6 +1432,140 @@ impl Instrument {
         let big = delta.abs() >= FAST_STEP;
         let sign = delta.signum();
         match row {
+            Row::QuantizerEnabled | Row::QuantizerSubdivision | Row::QuantizerRelease => {
+                let mut config = self.quantizer_config();
+                match row {
+                    Row::QuantizerEnabled => config.enabled = !config.enabled,
+                    Row::QuantizerRelease => config.quantize_release = !config.quantize_release,
+                    _ => {
+                        let values = [4, 8, 16, 32, 64];
+                        let current = values.iter().position(|value| *value == config.subdivision).unwrap_or(2);
+                        let next = (current as i32 + sign).clamp(0, values.len() as i32 - 1) as usize;
+                        if next == current { return true; }
+                        config.subdivision = values[next];
+                    }
+                }
+                match self.configure_quantizer(config) {
+                    Ok(()) => {
+                        self.console.message = None;
+                        self.console.events.push(ConsoleEvent::SettingsChanged);
+                    }
+                    Err(error) => self.console.message = Some(error),
+                }
+                true
+            }
+            Row::ArpEnabled => {
+                if let Err(error) = self.set_arpeggiator_enabled(!self.arpeggiator_enabled()) {
+                    self.console.message = Some(error);
+                } else {
+                    self.console.message = None;
+                }
+                true
+            }
+            Row::ArpPlayer => {
+                self.console.arp_player = 1 - self.console.arp_player;
+                if let Some(id) = self.arpeggiator_pattern_id(self.console.arp_player) {
+                    self.console.arp_pattern_cursor = self.saved_patterns().iter()
+                        .position(|pattern| pattern.id == id).unwrap_or(0);
+                }
+                true
+            }
+            Row::ArpGateSource => {
+                let player = self.console.arp_player;
+                let source = self.arpeggiator_gate_sources()[player].stepped(sign);
+                match self.set_arpeggiator_gate_source(player, source) {
+                    Ok(()) => {
+                        self.console.message = None;
+                        self.console.events.push(ConsoleEvent::SettingsChanged);
+                    }
+                    Err(error) => self.console.message = Some(error),
+                }
+                true
+            }
+            Row::ArpNoteMode => {
+                let player = self.console.arp_player;
+                let mode = self.arpeggiator_note_modes()[player].toggled();
+                match self.set_arpeggiator_note_mode(player, mode) {
+                    Ok(()) => {
+                        self.console.message = None;
+                        self.console.events.push(ConsoleEvent::SettingsChanged);
+                    }
+                    Err(error) => self.console.message = Some(error),
+                }
+                true
+            }
+            Row::ArpClockSource => {
+                use crate::arpeggiator::ClockSource;
+                let values = if cfg!(target_os = "linux") {
+                    &[ClockSource::Internal, ClockSource::Midi, ClockSource::Jack][..]
+                } else { &[ClockSource::Internal, ClockSource::Midi][..] };
+                let current = values.iter().position(|source| *source == self.arpeggiator_config().clock).unwrap_or(0);
+                let next = (current as i32 + sign).rem_euclid(values.len() as i32) as usize;
+                self.console.events.push(ConsoleEvent::ArpeggiatorClockRequested(values[next]));
+                true
+            }
+            Row::ArpClockInput => {
+                let count = self.console.ports.len();
+                if count != 0 {
+                    let current = self.console.arp_clock_pending_port.or(self.console.arp_clock_port).unwrap_or(0);
+                    self.console.arp_clock_pending_port = Some((current as i32 + sign).rem_euclid(count as i32) as usize);
+                }
+                true
+            }
+            Row::ClockNumerator | Row::ClockDenominator => {
+                if self.arpeggiator_config().clock == crate::arpeggiator::ClockSource::Jack {
+                    self.console.message = Some("JACK supplies the time signature".into());
+                    return true;
+                }
+                let mut meter = self.clock_meter();
+                if row == Row::ClockNumerator {
+                    meter.numerator = (i32::from(meter.numerator) + delta).clamp(1, 255) as u8;
+                } else {
+                    let values = [1, 2, 4, 8, 16, 32, 64, 128];
+                    let index = values.iter().position(|value| *value == meter.denominator).expect("validated meter");
+                    meter.denominator = values[(index as i32 + sign).clamp(0, values.len() as i32 - 1) as usize];
+                }
+                match self.set_clock_meter(meter) {
+                    Ok(()) => {
+                        self.console.message = None;
+                        self.console.events.push(ConsoleEvent::SettingsChanged);
+                    }
+                    Err(error) => self.console.message = Some(error),
+                }
+                true
+            }
+            Row::ArpPattern => {
+                let count = self.saved_patterns().len();
+                if count > 0 {
+                    self.console.arp_pattern_cursor =
+                        (self.console.arp_pattern_cursor as i32 + sign).rem_euclid(count as i32) as usize;
+                }
+                true
+            }
+            Row::ArpTempo | Row::ArpSubdivision | Row::ArpGate => {
+                let mut config = self.arpeggiator_config();
+                if row == Row::ArpTempo && config.clock != crate::arpeggiator::ClockSource::Internal {
+                    self.console.message = Some("Tempo follows the external clock".into());
+                    return true;
+                }
+                match row {
+                    Row::ArpTempo => config.bpm = (i32::from(config.bpm) + delta).clamp(20, 300) as u16,
+                    Row::ArpGate => config.gate = (i32::from(config.gate) + delta).clamp(1, 100) as u8,
+                    _ => {
+                        let values = [4, 8, 16, 32, 64];
+                        let current = values.iter().position(|value| *value == config.subdivision).unwrap_or(2);
+                        let next = (current as i32 + sign).clamp(0, values.len() as i32 - 1) as usize;
+                        config.subdivision = values[next];
+                    }
+                }
+                if let Err(error) = self.configure_arpeggiator(config) {
+                    self.console.message = Some(error);
+                } else {
+                    self.console.message = None;
+                    self.console.events.push(ConsoleEvent::SettingsChanged);
+                }
+                true
+            }
             Row::NumpadSwapTarget => {
                 self.console.swap_target = (self.console.swap_target as i32 + sign)
                     .rem_euclid(crate::numpad::CARD_KEYS as i32) as usize;
@@ -1082,13 +1648,20 @@ impl Instrument {
                     Row::NumpadKind => {
                         let current = match *binding { NumpadBinding::Disabled => 0, NumpadBinding::Note { .. } => 1,
                             NumpadBinding::Cc { .. } => 2, NumpadBinding::Bank { .. } => 3,
-                            NumpadBinding::Program { .. } => 4 };
-                        let kind = (current + sign).rem_euclid(5);
+                            NumpadBinding::Program { .. } => 4, NumpadBinding::Pattern { .. } => 5 };
+                        let kind = (current + sign).rem_euclid(6);
                         *binding = match kind {
                             1 => NumpadBinding::Note { note: 60, velocity: 127, toggle: false },
                             2 => NumpadBinding::Cc { controller: 20, on: 127, off: 0, toggle: false },
                             3 => NumpadBinding::Bank { selection: MidiSelection::Next },
                             4 => NumpadBinding::Program { selection: MidiSelection::Next },
+                            5 => match self.saved_patterns().first() {
+                                Some(pattern) => NumpadBinding::Pattern { id: pattern.id },
+                                None => {
+                                    self.console.message = Some("Save an arpeggiator pattern first".into());
+                                    return true;
+                                }
+                            },
                             _ => NumpadBinding::Disabled,
                         };
                         configs[player].sources[digit] = PadSources::default();
@@ -1118,6 +1691,16 @@ impl Instrument {
                         NumpadBinding::Note { note, .. } => *note = (i32::from(*note) + delta).clamp(0, 127) as u8,
                         NumpadBinding::Bank { selection } | NumpadBinding::Program { selection } =>
                             *selection = selection.stepped(delta),
+                        NumpadBinding::Pattern { id } => {
+                            let patterns = self.saved_patterns();
+                            if let Some(index) = patterns.iter().position(|pattern| pattern.id == *id) {
+                                let next = (index as i32 + delta).clamp(0, patterns.len() as i32 - 1) as usize;
+                                *id = patterns[next].id;
+                            } else {
+                                self.console.message = Some("The assigned arpeggiator pattern is missing".into());
+                                return true;
+                            }
+                        }
                         NumpadBinding::Cc { controller, .. } => {
                             let current = i32::from(*controller);
                             let target = (current + delta).clamp(0, 127);
@@ -1230,6 +1813,40 @@ impl Instrument {
                     ControlSource::Pmp => ControlSource::Touchpad,
                 };
                 self.set_output_source(source);
+                self.console.surface_card_index = 0;
+                true
+            }
+            Row::SurfacePick => {
+                let count = self.current_surface_cards().len();
+                if count > 0 {
+                    self.console.surface_card_index =
+                        (self.console.surface_card_index as i32 + delta).rem_euclid(count as i32) as usize;
+                }
+                true
+            }
+            Row::SurfaceCardSource | Row::SurfaceCardTarget | Row::SurfaceCardEnabled
+            | Row::SurfaceCardInvert | Row::SurfaceCardRelease | Row::SurfaceCardDefault => {
+                let mut cards = self.current_surface_cards();
+                if let Some(card) = cards.get_mut(self.console.surface_card_index) {
+                    let old = card.clone();
+                    match row {
+                        Row::SurfaceCardSource => {
+                            let mut next = card.source.stepped(delta);
+                            if self.output_source() == ControlSource::Pmp || card.link.is_some() {
+                                while matches!(next, surface_mapping::MappingSource::Distance | surface_mapping::MappingSource::Area) {
+                                    next = next.stepped(delta.signum());
+                                }
+                            }
+                            card.source = next;
+                        }
+                        Row::SurfaceCardTarget => card.target = card.target.stepped(delta),
+                        Row::SurfaceCardEnabled => card.enabled = !card.enabled,
+                        Row::SurfaceCardInvert => card.inverted = !card.inverted,
+                        Row::SurfaceCardRelease => card.release.send_default = !card.release.send_default,
+                        _ => card.release.default_value = (i32::from(card.release.default_value) + delta).clamp(0, 127) as u8,
+                    }
+                    if *card != old { self.save_surface_cards(cards); }
+                }
                 true
             }
             Row::InvertX | Row::InvertY => {
@@ -1239,33 +1856,6 @@ impl Instrument {
                 else { inversion.invert_y = !inversion.invert_y; }
                 self.set_axis_inversion(source, inversion);
                 self.console.events.push(ConsoleEvent::SettingsChanged);
-                true
-            }
-            Row::Expression | Row::Modulation | Row::MultitouchDistance | Row::MultitouchArea => {
-                if let Some(mapping) = &mut self.console.pending {
-                    let target = match row {
-                        Row::Expression => &mut mapping.expression,
-                        Row::Modulation => &mut mapping.modulation,
-                        Row::MultitouchDistance => &mut mapping.multitouch_distance,
-                        _ => &mut mapping.multitouch_area,
-                    };
-                    *target = target.stepped(delta);
-                    self.console.message = None;
-                }
-                true
-            }
-            Row::DistanceRelease | Row::DistanceDefault | Row::AreaRelease | Row::AreaDefault => {
-                if let Some(mapping) = &mut self.console.pending {
-                    let release = if matches!(row, Row::DistanceRelease | Row::DistanceDefault) {
-                        &mut mapping.distance_release
-                    } else { &mut mapping.area_release };
-                    if matches!(row, Row::DistanceRelease | Row::AreaRelease) {
-                        release.send_default = !release.send_default;
-                    } else {
-                        release.default_value = (i32::from(release.default_value) + delta).clamp(0, 127) as u8;
-                    }
-                    self.console.message = None;
-                }
                 true
             }
             Row::Guard => {
@@ -1478,9 +2068,12 @@ impl Instrument {
                 }
                 true
             }
-            Row::MultitouchReleaseMenu | Row::RowOffsetsMenu | Row::ResetRowOffsets | Row::NumpadMenu | Row::NumpadCcBehaviorMenu | Row::NumpadRoutingMenu | Row::NumpadSwapMenu | Row::NumpadSwapConfirm | Row::NumpadCardsMenu | Row::CardActivate | Row::CardCreate | Row::CardDuplicate | Row::CardRename | Row::CardDelete | Row::CardMoveUp | Row::CardMoveDown | Row::CardAssign | Row::NumpadName | Row::NumpadRgb | Row::MultiplayerMenu | Row::MappingLoad | Row::MappingSaveAs | Row::MappingDuplicate | Row::MappingRename
+            Row::SurfaceCardAssign => { self.assign_mapping_card(); true }
+            Row::SurfaceCardsMenu | Row::SurfaceCreate | Row::SurfaceDuplicate | Row::SurfaceRename | Row::SurfaceDelete
+            | Row::SurfaceMoveUp | Row::SurfaceMoveDown | Row::SurfaceEdit
+            | Row::ArpMenu | Row::QuantizerMenu | Row::ClockMenu | Row::ArpEdit | Row::ArpCreate | Row::ArpSettingsMenu | Row::ArpClockRefresh | Row::RowOffsetsMenu | Row::ResetRowOffsets | Row::NumpadMenu | Row::NumpadCcBehaviorMenu | Row::NumpadRoutingMenu | Row::NumpadSwapMenu | Row::NumpadSwapConfirm | Row::NumpadCardsMenu | Row::CardActivate | Row::CardCreate | Row::CardDuplicate | Row::CardRename | Row::CardDelete | Row::CardMoveUp | Row::CardMoveDown | Row::CardAssign | Row::NumpadName | Row::NumpadRgb | Row::MultiplayerMenu | Row::MappingLoad | Row::MappingSaveAs | Row::MappingDuplicate | Row::MappingRename
             | Row::MappingDelete | Row::MappingImport | Row::MappingExport => false,
-            Row::LayoutSave | Row::Apply | Row::Reset | Row::Refresh | Row::Disconnect | Row::ApplyInput
+            Row::LayoutSave | Row::Refresh | Row::Disconnect | Row::ApplyInput
             | Row::ResetInput | Row::LearnX | Row::LearnY => false,
         }
     }
@@ -1537,12 +2130,6 @@ impl Instrument {
                 entry("Reset active settings", None, false, false),
             ],
             _ => {
-                let applied = self.output_mapping(self.editor_mode());
-                let pending = self.console.pending.unwrap_or(applied);
-                let source = if self.editor_mode().is_touch_gated() { "Y" } else { "Expression" };
-                let dirty = |pending: OutputDestination, applied: OutputDestination| {
-                    if pending == applied { pending.label() } else { format!("{} *", pending.label()) }
-                };
                 let settings = self.touchpad_settings();
                 let input = self.pending_input_config();
                 let applied_input = self.pfp.input.config;
@@ -1551,7 +2138,27 @@ impl Instrument {
                     .unwrap_or_else(|| "Disconnected".into());
                 let wanted_port = self.console.pending_port.unwrap_or(self.console.port_selected);
                 let number = |value: u8, applied: u8| if value == applied { value.to_string() } else { format!("{value} *") };
+                let surface_cards = if matches!(self.console.screen, ConsoleScreen::SurfaceCards | ConsoleScreen::SurfaceCardEdit) {
+                    self.current_surface_cards()
+                } else { Vec::new() };
+                let surface_card = surface_cards.get(self.console.surface_card_index);
                 self.rows().iter().map(|row| match row {
+                    Row::SurfaceCardsMenu => entry("Surface mapping cards", None, false, false),
+                    Row::SurfacePick => entry("Card", Some(surface_card.map_or_else(|| "(none)".into(),
+                        |card| format!("{} / {}: {}", self.console.surface_card_index + 1, surface_cards.len(), card.display_name()))), true, false),
+                    Row::SurfaceCreate | Row::SurfaceDuplicate | Row::SurfaceRename | Row::SurfaceDelete
+                    | Row::SurfaceMoveUp | Row::SurfaceMoveDown | Row::SurfaceEdit =>
+                        entry(row.preview_label(), None, false, false),
+                    Row::SurfaceCardSource => entry("Source", surface_card.map(|card| card.source.label().into()), true, false),
+                    Row::SurfaceCardAssign => entry("Assignment", surface_card.map(|card| {
+                        if card.link.is_some() { "KB1 + KB2" }
+                        else if self.output_source() == ControlSource::Touchpad { "KB1" } else { "KB2" }.into()
+                    }), true, false),
+                    Row::SurfaceCardTarget => entry("Target", surface_card.map(|card| card.target.label()), true, false),
+                    Row::SurfaceCardEnabled => entry("Enabled", surface_card.map(|card| if card.enabled { "on" } else { "off" }.into()), true, false),
+                    Row::SurfaceCardInvert => entry("Invert", surface_card.map(|card| if card.inverted { "on" } else { "off" }.into()), true, false),
+                    Row::SurfaceCardRelease => entry("On release", surface_card.map(|card| if card.release.send_default { "Send default" } else { "Hold last value" }.into()), true, false),
+                    Row::SurfaceCardDefault => entry("Saved default", surface_card.map(|card| card.release.default_value.to_string()), true, false),
                     Row::MappingSource => entry("Controller mapping",
                         Some(self.console.mapping_source.to_string()), true, false),
                     Row::InvertX | Row::InvertY => {
@@ -1560,29 +2167,7 @@ impl Instrument {
                         entry(if *row == Row::InvertX { "Invert X" } else { "Invert Y" },
                             Some(if enabled { "on" } else { "off" }.into()), true, false)
                     }
-                    Row::Expression => entry(source, Some(dirty(pending.expression, applied.expression)), true, false),
-                    Row::Modulation => entry("X / mod", Some(dirty(pending.modulation, applied.modulation)), true, false),
-                    Row::MultitouchDistance => entry("Multitouch distance",
-                        Some(dirty(pending.multitouch_distance, applied.multitouch_distance)), true, false),
-                    Row::MultitouchArea => entry("Multitouch area",
-                        Some(dirty(pending.multitouch_area, applied.multitouch_area)), true, false),
-                    Row::MultitouchReleaseMenu => entry("Multitouch release", None, false, false),
-                    Row::DistanceRelease | Row::AreaRelease => {
-                        let (name, value, old) = if *row == Row::DistanceRelease {
-                            ("Distance on release", pending.distance_release, applied.distance_release)
-                        } else { ("Area on release", pending.area_release, applied.area_release) };
-                        let label = if value.send_default { "Send default" } else { "Hold last value" };
-                        entry(name, Some(format!("{label}{}", if value.send_default != old.send_default { " *" } else { "" })), true, false)
-                    }
-                    Row::DistanceDefault | Row::AreaDefault => {
-                        let (name, value, old) = if *row == Row::DistanceDefault {
-                            ("Distance default", pending.distance_release, applied.distance_release)
-                        } else { ("Area default", pending.area_release, applied.area_release) };
-                        entry(name, Some(number(value.default_value, old.default_value)), true, false)
-                    }
                     Row::Guard => entry("Guard", Some(format!("{} msg/s", self.expression_hz)), true, false),
-                    Row::Apply => entry("Apply", None, false, false),
-                    Row::Reset => entry("Reset", None, false, false),
                     Row::XOutput => entry("Pad/guitar X out",
                         Some(if self.pfp_vibrato() { "on" } else { "off" }.into()), true, false),
                     Row::Sensitivity => entry("Bow sensitivity", Some(format!("{:.1}x", settings.sensitivity)), true, false),
@@ -1611,6 +2196,50 @@ impl Instrument {
                         Some(self.scale.map_or(self.scale_memory, |scale| scale.code).name().to_string()), true, false),
                     Row::Layout => entry("Layout preset", Some(self.layout_name()), true, false),
                     Row::LayoutSave => entry("Save H/V layout", None, false, false),
+                    Row::ArpMenu => entry("Arpeggiator", None, false, false),
+                    Row::QuantizerMenu => entry("Live quantizer", None, false, false),
+                    Row::ClockMenu => entry("Clock / tempo", None, false, false),
+                    Row::ClockNumerator | Row::ClockDenominator => {
+                        let clock = self.clock_view_at(std::time::Instant::now());
+                        let meter = if clock.source == crate::arpeggiator::ClockSource::Jack { clock.meter } else { self.clock_meter() };
+                        let value = if *row == Row::ClockNumerator { meter.numerator } else { meter.denominator };
+                        entry(if *row == Row::ClockNumerator { "Beats per bar" } else { "Beat unit" },
+                            Some(value.to_string()), clock.source != crate::arpeggiator::ClockSource::Jack, false)
+                    }
+                    Row::QuantizerEnabled => entry("Quantizer", Some(if self.quantizer_config().enabled { "on" } else { "off" }.into()), true, false),
+                    Row::QuantizerSubdivision => entry("Grid", Some(format!("1/{}", self.quantizer_config().subdivision)), true, false),
+                    Row::QuantizerRelease => entry("Quantize release", Some(if self.quantizer_config().quantize_release { "on" } else { "off" }.into()), true, false),
+                    Row::ArpEnabled => entry("Arpeggiator", Some(if self.arpeggiator_enabled() { "on" } else { "off" }.into()), true, false),
+                    Row::ArpTempo => entry("Internal tempo", Some(format!("{} BPM", self.arpeggiator_config().bpm)),
+                        self.arpeggiator_config().clock == crate::arpeggiator::ClockSource::Internal, false),
+                    Row::ArpSubdivision => entry("Subdivision", Some(format!("1/{}", self.arpeggiator_config().subdivision)), true, false),
+                    Row::ArpGate => entry("Gate", Some(format!("{}%", self.arpeggiator_config().gate)), true, false),
+                    Row::ArpPlayer => entry("Editor player", Some(format!("KB{}", self.console.arp_player + 1)), true, false),
+                    Row::ArpPattern => entry("Select saved pattern", Some(self.saved_patterns().get(self.console.arp_pattern_cursor)
+                        .map_or_else(|| "(none saved)".into(), |pattern| pattern.name.clone())), true, false),
+                    Row::ArpEdit => entry("Open editor", None, false, false),
+                    Row::ArpCreate => entry("New named pattern", None, false, false),
+                    Row::ArpSettingsMenu => entry("Gate and note mode", None, false, false),
+                    Row::ArpClockSource => entry("Clock source", Some(match self.arpeggiator_config().clock {
+                        crate::arpeggiator::ClockSource::Internal => "Internal",
+                        crate::arpeggiator::ClockSource::Midi => "MIDI Clock",
+                        crate::arpeggiator::ClockSource::Jack => "JACK Transport",
+                    }.into()), true, false),
+                    Row::ArpClockInput => {
+                        let index = self.console.arp_clock_pending_port.or(self.console.arp_clock_port);
+                        let label = if cfg!(target_os = "linux") && index == Some(0) {
+                            "Virtual MIDI Clock input".into()
+                        } else {
+                            index.and_then(|index| self.console.ports.get(index)).cloned()
+                                .unwrap_or_else(|| "Disconnected".into())
+                        };
+                        entry("MIDI Clock input", Some(label), true, false)
+                    }
+                    Row::ArpClockRefresh => entry("Refresh MIDI inputs", None, false, false),
+                    Row::ArpGateSource => entry("Gate source", Some(format!("KB{}: {}", self.console.arp_player + 1,
+                        self.arpeggiator_gate_sources()[self.console.arp_player].label())), true, false),
+                    Row::ArpNoteMode => entry("Note mode", Some(format!("KB{}: {}", self.console.arp_player + 1,
+                        self.arpeggiator_note_modes()[self.console.arp_player].label())), true, false),
                     Row::HRule => entry("H rule (semitones)", Some(self.h_rule.to_string()), true, false),
                     Row::VRule => entry("V rule (semitones)", Some(self.v_rule.to_string()), true, false),
                     Row::RowOffsetsMenu => entry("Row offsets", None, false, false),
@@ -1718,11 +2347,14 @@ impl Instrument {
                             (Row::NumpadKind, value) => ("Action", match value {
                                 NumpadBinding::Disabled => "Disabled", NumpadBinding::Note { .. } => "Note", NumpadBinding::Cc { .. } => "CC",
                                 NumpadBinding::Bank { .. } => "Bank", NumpadBinding::Program { .. } => "Program",
+                                NumpadBinding::Pattern { .. } => "Arpeggiator pattern",
                             }.into()),
                             (Row::NumpadNumber, NumpadBinding::Note { note, .. }) => ("Note number", note.to_string()),
                             (Row::NumpadNumber, NumpadBinding::Cc { controller, .. }) => ("CC number", controller.to_string()),
                             (Row::NumpadNumber, NumpadBinding::Bank { selection }) => ("Bank selection", selection.label()),
                             (Row::NumpadNumber, NumpadBinding::Program { selection }) => ("Program selection", selection.label()),
+                            (Row::NumpadNumber, NumpadBinding::Pattern { id }) => ("Pattern", self.saved_patterns().iter()
+                                .find(|pattern| pattern.id == id).map_or_else(|| format!("Missing #{id}"), |pattern| pattern.name.clone())),
                             (Row::NumpadOn, NumpadBinding::Note { velocity, .. }) => ("Velocity", velocity.to_string()),
                             (Row::NumpadOn, NumpadBinding::Cc { on, .. }) => ("On value", on.to_string()),
                             (Row::NumpadOff, NumpadBinding::Cc { off, .. }) => ("Off value", off.to_string()),
@@ -1751,13 +2383,20 @@ impl Instrument {
             }
         };
         let message = self.console.message.clone().or_else(|| match self.console.screen {
-            ConsoleScreen::MidiOut if self.console.pending.is_none() =>
+            ConsoleScreen::MidiOut if !self.editor_mode().is_touch_gated() =>
                 Some("Select Bow, Pad, Guitar or Pad Hold to map output".to_string()),
+            ConsoleScreen::SurfaceCards | ConsoleScreen::SurfaceCardEdit if !self.editor_mode().is_touch_gated() =>
+                Some("Select a touch play mode for this controller".to_string()),
             ConsoleScreen::MidiIn if !self.mode_for_source(ControlSource::Pmp).is_touch_gated() =>
                 Some("Select Bow, Pad, Guitar or Pad Hold to map PMP input".to_string()),
             _ => None,
         });
         let mut footer = match self.console.screen {
+            ConsoleScreen::Clock => vec![
+                format!("State: {:?}", self.clock_view_at(std::time::Instant::now()).state),
+                "One revolution per bar; JACK supplies its meter.".into(),
+                "AltGr+Q opens this shared clock menu.".into(),
+            ],
             ConsoleScreen::Root => ROOT_ENTRIES.get(self.console.cursor)
                 .map(|entry| vec![entry.help.to_string()]).unwrap_or_default(),
             ConsoleScreen::Keyboard => vec![
@@ -1784,24 +2423,26 @@ impl Instrument {
             ConsoleScreen::NumpadSwap => vec![format!("Source: KB{} key {} in active card. Backspace cancels.",
                 self.console.numpad_player + 1, crate::numpad::numpad_key_label(self.console.numpad_digit))],
             ConsoleScreen::NumpadCards => vec![format!("New / duplicate target: KB{} (change in Numpad MIDI).", self.console.numpad_player + 1)],
+            ConsoleScreen::SurfaceCards | ConsoleScreen::SurfaceCardEdit => vec![
+                format!("{} / {}. Changes save immediately.", self.output_source(), self.editor_mode()),
+                "First available card wins; release applies only without a live card.".into(),
+                "Touch sends position; velocity is sampled at note onset.".into(),
+            ],
             ConsoleScreen::Surface => vec![
                 "1-3 Bow response / borders; 4-6 controller source / axis inversions.".into(),
                 "7 Multitouch guard; 8-9 multitouch for KB1 / KB2.".into(),
             ],
-            ConsoleScreen::MidiOut if self.console.pending.is_some() => vec![
-                format!("Editing {} / {}. * = pending; Enter applies the selected destination.",
-                    self.console.mapping_source, self.editor_mode()),
-            ],
-            ConsoleScreen::MultitouchRelease => vec![
-                format!("Editing {} / {}. * = pending; Enter applies release settings.",
-                    self.console.mapping_source, self.editor_mode()),
-                "1-2 Distance; 3-4 Area; Left/Right edits; 5 applies; Backspace returns.".into(),
+            ConsoleScreen::MidiOut => vec![
+                "Guard limits controller output; surface mapping cards edit routes.".into(),
             ],
             ConsoleScreen::Mappings => vec![
                 "1-3 Select / load / save; 4-6 organize; 7-8 import / export.".into(),
             ],
             _ => Vec::new(),
         };
+        if let Some(status) = self.quantizer_status() {
+            footer.push(status);
+        }
         if self.console.screen == ConsoleScreen::MidiIn {
             let input = &self.pfp.input;
             let level = |value: Option<u8>| value.map_or_else(|| "-".to_string(), |value| value.to_string());
@@ -1815,9 +2456,14 @@ impl Instrument {
         ConsoleView {
             active: self.console.active, breadcrumb: self.console.screen.breadcrumb(),
             entries, cursor: self.console.cursor, message, footer,
+            warnings: if matches!(self.console.screen, ConsoleScreen::SurfaceCards | ConsoleScreen::SurfaceCardEdit | ConsoleScreen::MidiOut)
+                && self.surface_editor_mode().is_touch_gated() {
+                surface_mapping::conflicts(&self.current_surface_cards())
+            } else { Vec::new() },
             edit: self.console.edit.as_ref().map(|edit| (match edit.purpose {
                 EditPurpose::SaveAs => "save as",
                 EditPurpose::LayoutSave => "save H/V layout as",
+                EditPurpose::ArpCreate => "new pattern name",
                 EditPurpose::Duplicate => "duplicate as",
                 EditPurpose::Rename => "rename to",
                 EditPurpose::ImportFile => "import path",
@@ -1827,6 +2473,7 @@ impl Instrument {
                 EditPurpose::CardCreate => "new card name",
                 EditPurpose::CardDuplicate => "duplicate card name",
                 EditPurpose::CardRename => "rename card",
+                EditPurpose::SurfaceCardRename => "rename surface card",
             }.to_string(), edit.value.clone())),
             edit_cursor: self.console.edit.as_ref().map(|edit| edit.cursor),
             preview: self.console_preview(),
@@ -1836,6 +2483,23 @@ impl Instrument {
     }
 
     fn console_preview(&self) -> ConsolePreview {
+        if let Some(editor) = &self.console.mapping_editor {
+            return ConsolePreview {
+                title: format!("{} / {} MAPPINGS", self.output_source(), editor.mode),
+                entries: vec![
+                    format!("Page {}", editor.page + 1),
+                    "Key: toggle / create".into(),
+                    "SEL + key: edit".into(),
+                    "PgUp / PgDn: pages".into(),
+                    "Left / Right: KB1 / KB2".into(),
+                    "Esc: return".into(),
+                ],
+                selected: 0,
+            };
+        }
+        if let Some(preview) = self.arpeggiator_preview() {
+            return preview;
+        }
         if let Some((started, preview)) = &self.console.temporary_preview {
             if started.elapsed() < std::time::Duration::from_secs(2) {
                 return preview.clone();
@@ -1853,6 +2517,15 @@ impl Instrument {
         let rows = self.rows();
         let selected_row = rows.get(self.console.cursor).copied();
         let (title, entries, selected) = match self.console.screen {
+            ConsoleScreen::SurfaceCards | ConsoleScreen::SurfaceCardEdit => {
+                let cards = self.current_surface_cards();
+                return ConsolePreview {
+                    title: format!("{} / {} CARDS", self.output_source(), self.editor_mode()),
+                    entries: cards.iter().map(|card| format!("{}{}: {} > {}", if card.enabled { "" } else { "[off] " },
+                        card.display_name(), card.source.label(), card.target.label())).collect(),
+                    selected: self.console.surface_card_index.min(cards.len().saturating_sub(1)),
+                };
+            }
             ConsoleScreen::NumpadCards => {
                 let card = &self.numpad_deck().cards[self.console.card_index.min(self.numpad_deck().cards.len() - 1)];
                 return self.numpad_cards_preview(None, card.id);
@@ -1879,25 +2552,6 @@ impl Instrument {
             ConsoleScreen::ResetConfirm => ("GENERAL RESET", vec![
                 "Cancel".into(), "Reset active settings".into(),
             ], self.console.cursor),
-            ConsoleScreen::MultitouchRelease if matches!(selected_row, Some(Row::DistanceRelease | Row::AreaRelease)) => {
-                let Some(mapping) = self.console.pending else { return ConsolePreview::default() };
-                let release = if selected_row == Some(Row::DistanceRelease) {
-                    mapping.distance_release
-                } else { mapping.area_release };
-                ("ON RELEASE", vec!["Hold last value".into(), "Send default".into()], usize::from(release.send_default))
-            }
-            ConsoleScreen::MidiOut if matches!(selected_row, Some(Row::Expression | Row::Modulation | Row::MultitouchDistance | Row::MultitouchArea)) => {
-                let Some(mapping) = self.console.pending else { return ConsolePreview::default() };
-                let destination = match selected_row {
-                    Some(Row::Expression) => mapping.expression,
-                    Some(Row::Modulation) => mapping.modulation,
-                    Some(Row::MultitouchDistance) => mapping.multitouch_distance,
-                    _ => mapping.multitouch_area,
-                };
-                ("MIDI DESTINATION", (0..OUTPUT_CHOICES)
-                    .map(|index| OutputDestination::from_choice_index(index).label()).collect(),
-                    destination.choice_index())
-            }
             ConsoleScreen::Music if selected_row == Some(Row::ScaleType) => {
                 return self.scale_type_preview();
             }
@@ -1992,15 +2646,7 @@ impl Row {
         match self {
             Self::MappingSource => "Controller mapping",
             Self::InvertX => "Invert X", Self::InvertY => "Invert Y",
-            Self::Expression => "Expression destination", Self::Modulation => "X / mod destination",
-            Self::MultitouchDistance => "Multitouch distance",
-            Self::MultitouchArea => "Multitouch area",
-            Self::MultitouchReleaseMenu => "Multitouch release",
-            Self::DistanceRelease => "Distance on release",
-            Self::DistanceDefault => "Distance default",
-            Self::AreaRelease => "Area on release",
-            Self::AreaDefault => "Area default",
-            Self::Guard => "Guard", Self::Apply => "Apply", Self::Reset => "Reset",
+            Self::Guard => "Guard",
             Self::XOutput => "Pad/guitar X out",
             Self::Sensitivity => "Bow sensitivity", Self::Smoothing => "Bow smoothing",
             Self::Deadzone => "Border deadzone", Self::MultitouchGuard => "Multitouch guard",
@@ -2012,6 +2658,16 @@ impl Row {
             Self::ScaleRoot => "Scale root", Self::ScaleType => "Scale / mode",
             Self::Layout => "Layout preset", Self::HRule => "H rule", Self::VRule => "V rule",
             Self::LayoutSave => "Save H/V layout",
+            Self::ArpMenu | Self::ArpEnabled => "Arpeggiator",
+            Self::ArpTempo => "Tempo", Self::ArpSubdivision => "Subdivision",
+            Self::ArpGate => "Gate", Self::ArpPlayer => "Editor player",
+            Self::ArpPattern => "Select saved pattern", Self::ArpEdit => "Open editor",
+            Self::ArpCreate => "New named pattern", Self::ArpGateSource => "Gate source", Self::ArpNoteMode => "Note mode",
+            Self::ArpSettingsMenu => "Gate and note mode", Self::ArpClockSource => "Clock source",
+            Self::ClockMenu => "Clock", Self::ClockNumerator => "Beats per bar", Self::ClockDenominator => "Beat unit",
+            Self::ArpClockInput => "MIDI Clock input", Self::ArpClockRefresh => "Refresh MIDI inputs",
+            Self::QuantizerMenu | Self::QuantizerEnabled => "Live quantizer",
+            Self::QuantizerSubdivision => "Grid", Self::QuantizerRelease => "Quantize release",
             Self::RowOffsetsMenu => "Row offsets", Self::RowOffset(_) => "Row offset",
             Self::ResetRowOffsets => "Reset offsets",
             Self::MappingPick => "Configuration/Preset", Self::MappingLoad => "Load",
@@ -2048,6 +2704,15 @@ impl Row {
             Self::CardRename => "Rename card", Self::CardDelete => "Delete card",
             Self::CardMoveUp => "Move card up", Self::CardMoveDown => "Move card down",
             Self::CardAssign => "Transfer card",
+            Self::SurfaceCardAssign => "Assignment",
+            Self::SurfaceCardsMenu => "Surface mapping cards",
+            Self::SurfacePick => "Card", Self::SurfaceCreate => "Add card",
+            Self::SurfaceDuplicate => "Duplicate card", Self::SurfaceRename => "Rename card",
+            Self::SurfaceDelete => "Remove card", Self::SurfaceMoveUp => "Move card up",
+            Self::SurfaceMoveDown => "Move card down", Self::SurfaceEdit => "Edit selected card",
+            Self::SurfaceCardSource => "Source", Self::SurfaceCardTarget => "Target",
+            Self::SurfaceCardEnabled => "Enabled", Self::SurfaceCardInvert => "Invert",
+            Self::SurfaceCardRelease => "On release", Self::SurfaceCardDefault => "Saved default",
             Self::PlayerOneMode => "KB1 / Touchpad mode",
             Self::PlayerTwoMode => "KB2 / PMP mode",
             Self::PlayerOneChannel => "KB1 channel",
@@ -2059,11 +2724,549 @@ impl Row {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::midi::{MidiPort, OUTPUT_CHOICES};
+    use crate::midi::{MidiPort, OutputDestination, OutputMapping, OUTPUT_CHOICES};
     use crate::music::AbsNotes;
     use crate::Instrument;
 
     struct SilentMidi;
+    struct NoteRecorder(std::sync::Arc<std::sync::Mutex<Vec<(u8, u8)>>>);
+
+    impl MidiPort for NoteRecorder {
+        fn note_on(&mut self, note: u8, velocity: u8) { self.0.lock().unwrap().push((note, velocity)); }
+        fn note_off(&mut self, _: u8) {}
+        fn set_pressure(&mut self, _: u8) {}
+        fn set_modulation(&mut self, _: u8) {}
+        fn set_pitch_bend(&mut self, _: i16) {}
+        fn set_pitch_no_bend(&mut self) {}
+        fn send_message(&mut self, status: u8, note: u8, velocity: u8) {
+            if status & 0xF0 == 0x90 && velocity != 0 { self.note_on(note, velocity); }
+        }
+        fn set_expression(&mut self, _: u8) {}
+        fn get_interfaces(&self) -> Vec<String> { Vec::new() }
+        fn refresh_interfaces(&mut self) -> Result<(), String> { Ok(()) }
+        fn get_current_device_name(&self) -> Option<String> { None }
+        fn set_output_device(&mut self, _: usize) -> bool { true }
+    }
+
+    fn editor_key(instrument: &mut Instrument, code: u16, state: crate::keyboard::KeyPressState) {
+        instrument.process_key_event("keyboard", code, state);
+    }
+
+    fn tap_editor_key(instrument: &mut Instrument, code: u16) {
+        use crate::keyboard::KeyPressState::{Down, Up};
+        editor_key(instrument, code, Down);
+        editor_key(instrument, code, Up);
+    }
+
+    fn mapping_editor_fixture() -> Instrument {
+        mapping_editor_fixture_with_port(Box::new(SilentMidi))
+    }
+
+    fn mapping_editor_fixture_with_port(port: Box<dyn MidiPort>) -> Instrument {
+        let mut instrument = Instrument::new(port);
+        instrument.primary_keyboard.raw_device_name = Some("keyboard".into());
+        instrument.set_bow_mode(BowModeView::Pad);
+        for source in ControlSource::ALL {
+            instrument.configure_mapping_cards(BowModeView::Pad, source, Some(Vec::new())).unwrap();
+        }
+        instrument.set_console_active(true);
+        instrument.console_go(ConsoleScreen::MidiOut, 0);
+        instrument.console.cursor = instrument.rows().iter().position(|row| *row == Row::SurfaceCardsMenu).unwrap();
+        instrument.console_input(ConsoleKey::Enter);
+        assert!(instrument.mapping_editor_open());
+        instrument
+    }
+
+    #[test]
+    fn mapping_keyboard_pages_preserve_slots_and_restore_context() {
+        let mut instrument = mapping_editor_fixture();
+        assert!(crate::surface_mapping::mapping_editor_key(0x7B));
+        tap_editor_key(&mut instrument, 0x7B);
+        assert!(instrument.console_active());
+        assert_eq!(instrument.current_surface_cards()[0].slot, Some(57));
+        instrument.console_input(ConsoleKey::Back);
+        tap_editor_key(&mut instrument, 0x22);
+        tap_editor_key(&mut instrument, 0x5A);
+        assert_eq!(instrument.current_surface_cards()[1].slot, Some(58));
+        instrument.console_input(ConsoleKey::Back);
+        tap_editor_key(&mut instrument, 0x21);
+        assert_eq!(instrument.mapping_editor_view().unwrap().slots[0].key_code, 0x7B);
+        instrument.console.surface_card_index = 0;
+        instrument.console.mapping_editor.as_mut().unwrap().selected = Some(57);
+        instrument.console.screen = ConsoleScreen::SurfaceCardEdit;
+        instrument.set_console_active(true);
+        instrument.console.cursor = 8;
+        instrument.console_input(ConsoleKey::Enter);
+        instrument.console_input(ConsoleKey::Enter);
+        assert_eq!(instrument.current_surface_cards()[0].slot, Some(58));
+        tap_editor_key(&mut instrument, 0x22);
+        assert_eq!(instrument.mapping_editor_view().unwrap().slots[0].key_code, 0x5A);
+        instrument.toggle_console();
+        assert!(!instrument.mapping_editor_open());
+        assert!(instrument.console_active());
+        assert_eq!(instrument.console.screen, ConsoleScreen::MidiOut);
+    }
+
+    #[test]
+    fn mapping_editor_reports_selector_only_while_it_is_held() {
+        use crate::keyboard::KeyPressState::{Down, Up};
+        let mut instrument = mapping_editor_fixture();
+        assert!(!instrument.view_model().primary_keyboard.selector_active);
+        editor_key(&mut instrument, 0xA3, Down);
+        assert!(instrument.view_model().primary_keyboard.selector_active);
+        editor_key(&mut instrument, 0xA3, Up);
+        assert!(!instrument.view_model().primary_keyboard.selector_active);
+    }
+
+    #[test]
+    fn mapping_assignment_is_transactional_and_linked_across_banks() {
+        let mut instrument = mapping_editor_fixture();
+        tap_editor_key(&mut instrument, 0x7B);
+        instrument.assign_mapping_card();
+        assert_eq!(instrument.output_source(), ControlSource::Pmp);
+        instrument.assign_mapping_card();
+        let touch = instrument.mapping_cards(BowModeView::Pad, ControlSource::Touchpad);
+        let pmp = instrument.mapping_cards(BowModeView::Pad, ControlSource::Pmp);
+        assert_eq!(touch, pmp);
+        assert!(touch[0].link.is_some());
+        let mut edited = instrument.current_surface_cards();
+        edited[0].name = "Linked name".into();
+        assert!(instrument.save_surface_cards(edited));
+        assert_eq!(instrument.mapping_cards(BowModeView::Pad, ControlSource::Touchpad)[0].name, "Linked name");
+        instrument.console_input(ConsoleKey::Back);
+        tap_editor_key(&mut instrument, 0x25);
+        tap_editor_key(&mut instrument, 0x7B);
+        assert!(!instrument.mapping_cards(BowModeView::Pad, ControlSource::Touchpad)[0].enabled);
+        assert!(!instrument.mapping_cards(BowModeView::Pad, ControlSource::Pmp)[0].enabled);
+        let before = instrument.mapping_card_banks();
+        let mut invalid = before.clone();
+        invalid[1].as_mut().unwrap()[0].source = surface_mapping::MappingSource::Area;
+        assert!(instrument.configure_mapping_card_banks(invalid).is_err());
+        assert_eq!(instrument.mapping_card_banks(), before);
+        editor_key(&mut instrument, 0xA3, crate::keyboard::KeyPressState::Down);
+        tap_editor_key(&mut instrument, 0x7B);
+        editor_key(&mut instrument, 0xA3, crate::keyboard::KeyPressState::Up);
+        instrument.console.cursor = 8;
+        instrument.console_input(ConsoleKey::Enter);
+        instrument.console_input(ConsoleKey::Enter);
+        assert!(instrument.mapping_cards(BowModeView::Pad, ControlSource::Touchpad).is_empty());
+        assert!(instrument.mapping_cards(BowModeView::Pad, ControlSource::Pmp).is_empty());
+    }
+
+    #[test]
+    fn mapping_assignment_rejects_touch_only_and_occupied_slots_without_changes() {
+        let mut instrument = mapping_editor_fixture();
+        tap_editor_key(&mut instrument, 0x7B);
+        let mut cards = instrument.current_surface_cards();
+        cards[0].source = surface_mapping::MappingSource::Area;
+        assert!(instrument.save_surface_cards(cards));
+        let before = instrument.mapping_card_banks();
+        instrument.assign_mapping_card();
+        assert_eq!(instrument.mapping_card_banks(), before);
+        assert!(instrument.console.message.as_deref().unwrap().contains("touchpad"));
+        let mut cards = instrument.current_surface_cards();
+        cards[0].source = surface_mapping::MappingSource::X;
+        assert!(instrument.save_surface_cards(cards));
+        instrument.configure_mapping_cards(BowModeView::Pad, ControlSource::Pmp, Some(vec![
+            MappingCard { name: "Unrelated".into(), slot: Some(57), ..Default::default() },
+        ])).unwrap();
+        let before = instrument.mapping_card_banks();
+        instrument.assign_mapping_card();
+        assert_eq!(instrument.mapping_card_banks(), before);
+        assert!(instrument.console.message.as_deref().unwrap().contains("occupied"));
+    }
+
+    #[test]
+    fn mapping_editor_intercepts_shortcuts_and_held_release() {
+        use crate::keyboard::KeyPressState::{Down, Up};
+        let notes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut instrument = mapping_editor_fixture_with_port(Box::new(NoteRecorder(notes.clone())));
+        editor_key(&mut instrument, 0xA5, Down);
+        editor_key(&mut instrument, 0x7A, Down);
+        assert!(instrument.console_active());
+        assert!(!instrument.arpeggiator_editor_open());
+        editor_key(&mut instrument, 0x7A, Up);
+        editor_key(&mut instrument, 0xA5, Up);
+        instrument.console_input(ConsoleKey::Back);
+        editor_key(&mut instrument, 0xA3, Down);
+        editor_key(&mut instrument, 0xA2, Down);
+        editor_key(&mut instrument, 0xA2, Up);
+        assert!(!instrument.arpeggiator_enabled());
+        editor_key(&mut instrument, 0x7A, Down);
+        assert!(instrument.console_active(), "SEL + mapping key opens its edit menu");
+        editor_key(&mut instrument, 0x7A, Up);
+        editor_key(&mut instrument, 0xA3, Up);
+        instrument.console_input(ConsoleKey::Back);
+        editor_key(&mut instrument, 0x7A, Down);
+        instrument.toggle_console();
+        editor_key(&mut instrument, 0x7A, Up);
+        assert!(notes.lock().unwrap().is_empty(), "editor keys must never emit notes");
+        assert!(instrument.notes_on.is_empty());
+        assert!(!instrument.mapping_editor_open());
+    }
+
+    #[test]
+    fn arpeggiator_editor_locks_panel_and_restores_exact_context() {
+        use crate::arpeggiator::EditorTransition;
+        let mut instrument = Instrument::new(Box::new(SilentMidi));
+        instrument.set_saved_patterns(vec![crate::arpeggiator::SavedPattern {
+            id: 1, name: "One".into(), pattern: Default::default(),
+        }, crate::arpeggiator::SavedPattern {
+            id: 2, name: "Two".into(), pattern: Default::default(),
+        }]).unwrap();
+        instrument.set_console_active(true);
+        instrument.console_go(ConsoleScreen::Music, 3);
+        assert!(instrument.view_model().arpeggiator_editor.is_none());
+        instrument.open_arpeggiator_editor(1).unwrap();
+        assert_eq!(instrument.view_model().arpeggiator_editor,
+            Some(crate::view_model::ArpeggiatorEditorView { player: 1 }));
+        assert_eq!((instrument.console.screen, instrument.console.active), (ConsoleScreen::Arpeggiator, true));
+        instrument.console_input(ConsoleKey::Back);
+        assert_eq!(instrument.console.screen, ConsoleScreen::Arpeggiator);
+        instrument.console.cursor = 1;
+        instrument.console_input(ConsoleKey::Enter);
+        assert_eq!(instrument.console.screen, ConsoleScreen::Arpeggiator);
+        assert!(instrument.console_view().message.unwrap().contains("Clock"));
+        instrument.console_go(ConsoleScreen::ArpeggiatorSettings, 0);
+        instrument.console_input(ConsoleKey::Back);
+        assert_eq!(instrument.console.screen, ConsoleScreen::Arpeggiator);
+        instrument.open_clock_menu();
+        assert_eq!(instrument.console.screen, ConsoleScreen::Arpeggiator);
+        assert!(instrument.request_arpeggiator_transition(
+            EditorTransition::Select { player: 0, pattern_id: 2 }).unwrap());
+        assert_eq!(instrument.console.screen, ConsoleScreen::Arpeggiator);
+        instrument.set_console_active(false);
+        assert!(instrument.request_arpeggiator_transition(EditorTransition::Close).unwrap());
+        assert_eq!((instrument.console.screen, instrument.console.cursor, instrument.console.active),
+            (ConsoleScreen::Music, 3, true));
+        assert!(instrument.view_model().arpeggiator_editor.is_none());
+    }
+
+    #[test]
+    fn arpeggiator_editor_failed_save_allows_close_or_quit_and_restores_context() {
+        use crate::arpeggiator::{EditorTransition, UnsavedDecision};
+        for (active, retry, decision) in [
+            (true, EditorTransition::Close, UnsavedDecision::Discard),
+            (false, EditorTransition::Quit, UnsavedDecision::Save),
+        ] {
+            let mut instrument = Instrument::new(Box::new(SilentMidi));
+            instrument.set_saved_patterns(vec![crate::arpeggiator::SavedPattern {
+                id: 1, name: "One".into(), pattern: Default::default(),
+            }]).unwrap();
+            instrument.console_go(ConsoleScreen::Music, 4);
+            instrument.set_console_active(active);
+            instrument.open_arpeggiator_editor(0).unwrap();
+            let key = crate::ROW_KEY_CODES[0][0];
+            instrument.arpeggiator_editor_key(0, key, true).unwrap();
+            instrument.arpeggiator_editor_key(0, key, false).unwrap();
+            assert!(!instrument.request_arpeggiator_transition(EditorTransition::Close).unwrap());
+
+            // The application temporarily takes the editor while saving and clears
+            // the failed transition before returning it to the instrument.
+            let mut editor = instrument.take_arpeggiator_editor().unwrap();
+            let error = editor.session_mut().resolve(UnsavedDecision::Save,
+                |_, _| Err("write failed".into())).unwrap_err();
+            assert_eq!(error, "write failed");
+            assert!(editor.session_mut().is_dirty());
+            assert_eq!(editor.session_mut().pending(), Some(EditorTransition::Close));
+            editor.session_mut().resolve(UnsavedDecision::Cancel, |_, _| unreachable!()).unwrap();
+            instrument.restore_arpeggiator_editor(editor).unwrap();
+            assert_eq!(instrument.arpeggiator_pattern(0).unwrap().get(0, 0), Some(true));
+            assert!(!instrument.request_arpeggiator_transition(retry).unwrap());
+            assert!(instrument.resolve_arpeggiator_transition(decision,
+                |edit, _| edit.persist(|_| Ok(()))).unwrap());
+            assert_eq!((instrument.console.screen, instrument.console.cursor, instrument.console.active),
+                (ConsoleScreen::Music, 4, active));
+            assert!(!instrument.arpeggiator_editor_open());
+            assert_eq!(instrument.arpeggiator_pattern(0).unwrap().get(0, 0),
+                Some(decision == UnsavedDecision::Save));
+        }
+    }
+
+    #[test]
+    fn arpeggiator_editor_altgr_shortcuts_restore_active_menu() {
+        use crate::keyboard::KeyPressState::{Down, Up};
+        let mut instrument = Instrument::new(Box::new(SilentMidi));
+        instrument.set_saved_patterns(vec![crate::arpeggiator::SavedPattern {
+            id: 1, name: "One".into(), pattern: Default::default(),
+        }]).unwrap();
+        instrument.set_primary_device("keyboard".into());
+        instrument.set_console_active(true);
+        instrument.console_go(ConsoleScreen::Music, 3);
+        for code in [0x7B, 0x7A] {
+            instrument.process_key_event("keyboard", 0xA5, Down);
+            instrument.process_key_event("keyboard", code, Down);
+            instrument.process_key_event("keyboard", code, Up);
+            instrument.process_key_event("keyboard", 0xA5, Up);
+            if code == 0x7B {
+                assert!(instrument.arpeggiator_editor_open());
+                assert!(!instrument.console_active());
+            }
+        }
+        assert!(!instrument.arpeggiator_editor_open());
+        assert_eq!((instrument.console.screen, instrument.console.cursor, instrument.console.active),
+            (ConsoleScreen::Music, 3, true));
+    }
+
+    #[test]
+    fn view_shortcuts_switch_editors_from_both_keyboards_without_notes() {
+        use crate::keyboard::KeyPressState::{Down, Up};
+        for keyboard in ["primary", "secondary"] {
+            let notes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let mut instrument = Instrument::new(Box::new(NoteRecorder(notes.clone())));
+            instrument.set_primary_device("primary".into());
+            instrument.set_secondary_device("secondary".into());
+            instrument.set_bow_mode(BowModeView::Pad);
+            instrument.set_saved_patterns(vec![crate::arpeggiator::SavedPattern {
+                id: 1, name: "One".into(), pattern: Default::default(),
+            }]).unwrap();
+            let shortcut = |instrument: &mut Instrument, code| {
+                instrument.process_key_event(keyboard, 0xA5, Down);
+                instrument.process_key_event(keyboard, code, Down);
+                instrument.process_key_event(keyboard, code, Down);
+                instrument.process_key_event(keyboard, 0xA5, Up);
+                instrument.process_key_event(keyboard, code, Up);
+            };
+            shortcut(&mut instrument, 0x4D);
+            assert!(instrument.mapping_editor_open());
+            let cards = instrument.mapping_card_banks();
+            shortcut(&mut instrument, 0x41);
+            assert!(!instrument.mapping_editor_open());
+            assert!(instrument.arpeggiator_editor_open());
+            assert_eq!(instrument.mapping_card_banks(), cards);
+            shortcut(&mut instrument, 0x49);
+            assert!(!instrument.arpeggiator_editor_open());
+            assert!(!instrument.console_active());
+            assert!(notes.lock().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn mapping_shortcut_waits_for_dirty_arp_and_preserves_it_on_save_error() {
+        use crate::arpeggiator::{EditorTransition, UnsavedDecision};
+        use crate::keyboard::KeyPressState::{Down, Up};
+        let mut instrument = Instrument::new(Box::new(SilentMidi));
+        instrument.set_primary_device("keyboard".into());
+        instrument.set_bow_mode(BowModeView::Pad);
+        instrument.set_saved_patterns(vec![crate::arpeggiator::SavedPattern {
+            id: 1, name: "One".into(), pattern: Default::default(),
+        }]).unwrap();
+        instrument.open_arpeggiator_editor(0).unwrap();
+        instrument.arpeggiator_editor_key(0, crate::ROW_KEY_CODES[0][0], true).unwrap();
+        instrument.arpeggiator_editor_key(0, crate::ROW_KEY_CODES[0][0], false).unwrap();
+        let shortcut = |instrument: &mut Instrument| {
+            for (key, state) in [(0xA5, Down), (0x4D, Down), (0x4D, Up), (0xA5, Up)] {
+                instrument.process_key_event("keyboard", key, state);
+            }
+        };
+        shortcut(&mut instrument);
+        assert_eq!(instrument.arpeggiator_editor_pending(), Some(EditorTransition::Mapping));
+        assert!(instrument.resolve_arpeggiator_transition(UnsavedDecision::Save,
+            |_, _| Err("write failed".into())).is_err());
+        assert!(instrument.arpeggiator_editor_open());
+        assert!(!instrument.mapping_editor_open());
+        instrument.resolve_arpeggiator_transition(UnsavedDecision::Cancel, |_, _| unreachable!()).unwrap();
+        shortcut(&mut instrument);
+        instrument.resolve_arpeggiator_transition(UnsavedDecision::Discard, |_, _| unreachable!()).unwrap();
+        assert!(!instrument.arpeggiator_editor_open());
+        assert!(instrument.mapping_editor_open());
+    }
+
+    #[test]
+    fn releasing_a_note_held_before_altgr_still_releases_the_note() {
+        use crate::keyboard::KeyPressState::{Down, Up};
+        let mut instrument = Instrument::new(Box::new(SilentMidi));
+        instrument.set_primary_device("keyboard".into());
+        instrument.process_key_event("keyboard", 0x49, Down);
+        assert!(!instrument.notes_on.is_empty());
+        instrument.process_key_event("keyboard", 0xA5, Down);
+        instrument.process_key_event("keyboard", 0x49, Up);
+        assert!(instrument.notes_on.is_empty());
+        instrument.process_key_event("keyboard", 0xA5, Up);
+    }
+
+    #[test]
+    fn french_view_shortcuts_follow_displayed_letters_and_mapping_requires_touch_mode() {
+        use crate::keyboard::KeyPressState::{Down, Up};
+        let mut instrument = Instrument::new(Box::new(SilentMidi));
+        instrument.set_primary_device("keyboard".into());
+        let mut display = instrument.keyboard_display();
+        display.legends = crate::view_model::KeyboardLegends::French;
+        instrument.set_keyboard_display(display);
+        let shortcut = |instrument: &mut Instrument, code| {
+            for (key, state) in [(0xA5, Down), (code, Down), (code, Up), (0xA5, Up)] {
+                instrument.process_key_event("keyboard", key, state);
+            }
+        };
+        shortcut(&mut instrument, 0xC0);
+        assert!(!instrument.mapping_editor_open());
+        assert!(instrument.console.message.as_deref().unwrap().contains("touch play mode"));
+        shortcut(&mut instrument, 0x51);
+        assert!(instrument.arpeggiator_editor_open());
+        shortcut(&mut instrument, 0xC0);
+        assert!(instrument.arpeggiator_editor_open());
+        assert!(!instrument.mapping_editor_open());
+    }
+
+    #[test]
+    fn surface_card_editor_handles_long_lists_conflicts_and_order() {
+        use crate::surface_mapping::{MappingSource, MappingTarget};
+        let mut instrument = Instrument::new(Box::new(SilentMidi));
+        instrument.set_bow_mode(BowModeView::Pad);
+        instrument.set_console_active(true);
+        let cards: Vec<_> = (0..12).map(|index| MappingCard {
+            name: format!("Card {index}"),
+            source: MappingSource::X,
+            target: if index == 0 || index == 11 { MappingTarget::Gate }
+                else { MappingTarget::Midi(OutputDestination::Disabled) },
+            ..MappingCard::default()
+        }).collect();
+        instrument.configure_mapping_cards(BowModeView::Pad, ControlSource::Touchpad, Some(cards)).unwrap();
+        instrument.console_go(ConsoleScreen::SurfaceCards, 0);
+        instrument.console_input(ConsoleKey::Left);
+        let view = instrument.console_view();
+        assert_eq!(view.preview.entries.len(), 12);
+        assert_eq!(view.preview.selected, 11);
+        assert!(view.warnings.iter().any(|line| line.contains("Card 0") && line.contains("Card 11")));
+        assert!(view.entries.len() <= 10);
+        instrument.console_input(ConsoleKey::Digit(6));
+        assert_eq!(instrument.console.surface_card_index, 10);
+        assert!(instrument.take_console_events().contains(&ConsoleEvent::SettingsChanged));
+        instrument.console_input(ConsoleKey::Digit(8));
+        instrument.console_input(ConsoleKey::Digit(4));
+        assert!(instrument.mapping_cards(BowModeView::Pad, ControlSource::Touchpad)[10].inverted);
+        assert!(instrument.take_console_events().contains(&ConsoleEvent::SettingsChanged));
+        assert!(instrument.console_view().entries.len() <= 10);
+    }
+
+    #[test]
+    fn midi_out_offers_only_guard_and_card_editor() {
+        let mut instrument = Instrument::new(Box::new(SilentMidi));
+        instrument.set_console_active(true);
+        for mode in BowModeView::ALL {
+            instrument.set_bow_mode(mode);
+            instrument.console_go(ConsoleScreen::MidiOut, 0);
+            let labels: Vec<_> = instrument.console_view().entries.into_iter().map(|entry| entry.label).collect();
+            assert_eq!(labels, ["Guard", "Surface mapping cards"]);
+        }
+    }
+
+    #[test]
+    fn surface_cards_support_create_rename_duplicate_remove_and_scope() {
+        let mut instrument = Instrument::new(Box::new(SilentMidi));
+        instrument.set_bow_mode(BowModeView::Pad);
+        instrument.set_console_active(true);
+        instrument.configure_mapping_cards(BowModeView::Pad, ControlSource::Touchpad, Some(vec![])).unwrap();
+        instrument.console_go(ConsoleScreen::SurfaceCards, 0);
+        instrument.console_input(ConsoleKey::Digit(2));
+        instrument.console_input(ConsoleKey::Digit(4));
+        for _ in 0.."Mapping".len() { instrument.console_edit_key(EditKey::Backspace); }
+        for ch in "Custom".chars() { instrument.console_edit_key(EditKey::Char(ch)); }
+        instrument.console_edit_key(EditKey::Enter);
+        instrument.console_input(ConsoleKey::Digit(3));
+        assert_eq!(instrument.current_surface_cards().iter().map(|card| card.name.as_str()).collect::<Vec<_>>(), ["Custom", "Custom"]);
+        instrument.console_input(ConsoleKey::Digit(5));
+        assert_eq!(instrument.current_surface_cards().len(), 2);
+        instrument.console_input(ConsoleKey::Enter);
+        assert_eq!(instrument.current_surface_cards().len(), 1);
+        instrument.console_input(ConsoleKey::Digit(9));
+        assert_eq!(instrument.output_source(), ControlSource::Pmp);
+        assert_ne!(instrument.current_surface_cards()[0].name, "Custom");
+        instrument.console_input(ConsoleKey::Digit(9));
+        assert_eq!(instrument.current_surface_cards()[0].name, "Custom");
+    }
+
+    #[test]
+    fn quantizer_menu_controls_are_independent_and_saved() {
+        let mut instrument = Instrument::new(Box::new(SilentMidi));
+        let arp_subdivision = instrument.arpeggiator_config().subdivision;
+        instrument.set_console_active(true);
+        instrument.console_input(ConsoleKey::Digit(6));
+        assert!(instrument.console_view().entries.len() <= 10);
+        instrument.console_input(ConsoleKey::Digit(9));
+        assert_eq!(instrument.console.screen, ConsoleScreen::Quantizer);
+        assert_eq!(instrument.console_view().entries.len(), 3);
+        assert!(!instrument.quantizer_config().enabled);
+        instrument.console_input(ConsoleKey::Digit(1));
+        assert!(instrument.quantizer_config().enabled);
+        assert!(instrument.console_view().footer.contains(&instrument.quantizer_status().unwrap()));
+        instrument.console_input(ConsoleKey::Digit(2));
+        for _ in 0..10 { instrument.console_input(ConsoleKey::Left); }
+        assert_eq!(instrument.quantizer_config().subdivision, 4);
+        instrument.take_console_events();
+        instrument.console_input(ConsoleKey::Left);
+        assert!(instrument.take_console_events().is_empty());
+        for _ in 0..10 { instrument.console_input(ConsoleKey::Right); }
+        assert_eq!(instrument.quantizer_config().subdivision, 64);
+        assert_eq!(instrument.arpeggiator_config().subdivision, arp_subdivision);
+        let release = instrument.quantizer_config().quantize_release;
+        instrument.console_input(ConsoleKey::Digit(3));
+        assert_ne!(instrument.quantizer_config().quantize_release, release);
+        assert!(instrument.take_console_events().contains(&ConsoleEvent::SettingsChanged));
+        instrument.console_input(ConsoleKey::Back);
+        assert_eq!(instrument.console.screen, ConsoleScreen::Music);
+        assert_eq!(instrument.console.cursor, 8);
+    }
+
+    #[test]
+    fn arpeggiator_clock_and_gate_settings_are_reachable_by_numpad() {
+        let mut instrument = Instrument::new(Box::new(SilentMidi));
+        instrument.set_console_ports(vec!["Virtual".into(), "External".into()], Some(0));
+        instrument.set_console_clock_port(Some(0));
+        instrument.set_console_active(true);
+        instrument.console_input(ConsoleKey::Digit(6));
+        instrument.console_input(ConsoleKey::Digit(0));
+        assert_eq!(instrument.console.screen, ConsoleScreen::Clock);
+        assert_eq!(instrument.console_view().entries.len(), 6);
+        instrument.console_input(ConsoleKey::Digit(1));
+        assert!(instrument.take_console_events().contains(
+            &ConsoleEvent::ArpeggiatorClockRequested(crate::arpeggiator::ClockSource::Midi)));
+        instrument.console_input(ConsoleKey::Digit(5));
+        instrument.console_input(ConsoleKey::Right);
+        instrument.console_input(ConsoleKey::Enter);
+        assert!(instrument.take_console_events().contains(&ConsoleEvent::ArpeggiatorClockInputRequested(1)));
+        instrument.console_input(ConsoleKey::Back);
+        instrument.console_input(ConsoleKey::Digit(8));
+        instrument.console_input(ConsoleKey::Digit(9));
+        assert_eq!(instrument.console.screen, ConsoleScreen::ArpeggiatorSettings);
+        assert_eq!(instrument.console_view().entries.len(), 3);
+        instrument.console_input(ConsoleKey::Digit(1));
+        instrument.console_input(ConsoleKey::Digit(2));
+        assert_eq!(instrument.arpeggiator_gate_sources()[1], crate::arpeggiator::GateSource::X);
+        instrument.console_input(ConsoleKey::Digit(3));
+        assert_eq!(instrument.arpeggiator_note_modes(), [
+            crate::arpeggiator::NoteMode::Literal, crate::arpeggiator::NoteMode::Cyclic,
+        ]);
+    }
+
+    #[test]
+    fn clock_menu_edits_local_meter_and_keeps_external_values_read_only() {
+        use crate::arpeggiator::ClockSource;
+        let mut instrument = Instrument::new(Box::new(SilentMidi));
+        instrument.set_console_active(true);
+        instrument.console_input(ConsoleKey::Digit(6));
+        instrument.console_input(ConsoleKey::Digit(0));
+        instrument.console_input(ConsoleKey::Digit(3));
+        assert_eq!(instrument.clock_meter().numerator, 5);
+        instrument.console_input(ConsoleKey::Left);
+        instrument.console_input(ConsoleKey::Left);
+        instrument.console_input(ConsoleKey::Digit(4));
+        assert_eq!(instrument.clock_meter(), crate::clock_view::ClockMeter { numerator: 3, denominator: 8 });
+        assert!(instrument.take_console_events().contains(&ConsoleEvent::SettingsChanged));
+        let config = instrument.arpeggiator_config();
+        instrument.configure_arpeggiator(crate::arpeggiator::ArpeggiatorConfig { clock: ClockSource::Midi, ..config }).unwrap();
+        instrument.console_input(ConsoleKey::Digit(2));
+        instrument.console_input(ConsoleKey::Right);
+        assert_eq!(instrument.arpeggiator_config().bpm, config.bpm);
+        assert_eq!(instrument.console.message.as_deref(), Some("Tempo follows the external clock"));
+        instrument.configure_arpeggiator(crate::arpeggiator::ArpeggiatorConfig { clock: ClockSource::Jack, ..config }).unwrap();
+        let meter = instrument.clock_meter();
+        instrument.console_input(ConsoleKey::Digit(3));
+        assert_eq!(instrument.clock_meter(), meter);
+        assert_eq!(instrument.console.message.as_deref(), Some("JACK supplies the time signature"));
+        instrument.console_input(ConsoleKey::Back);
+        assert_eq!((instrument.console.screen, instrument.console.cursor), (ConsoleScreen::Music, 9));
+    }
 
     #[test]
     fn zero_activates_tenth_entry_and_arrows_only_adjust_values() {
@@ -2135,24 +3338,18 @@ mod tests {
     }
 
     #[test]
-    fn terminal_focus_preserves_submenu_cursor_and_unapplied_mapping() {
+    fn terminal_focus_preserves_submenu_cursor() {
         use crate::output_guard::OutputGuard;
         let mut instrument = Instrument::new(Box::new(OutputGuard::new(Box::new(SilentMidi))));
         instrument.set_bow_mode(BowModeView::Pad);
         instrument.set_console_active(true);
-        instrument.console_go(ConsoleScreen::MidiOut, 0);
-        instrument.console_input(ConsoleKey::Right);
-        let pending = instrument.console.pending;
-        assert_ne!(pending, Some(instrument.output_mapping(BowModeView::Pad)));
+        instrument.console_go(ConsoleScreen::MidiOut, 1);
         let before = instrument.console_view();
         instrument.toggle_console();
         assert!(!instrument.console_active());
         instrument.console_input(ConsoleKey::Back);
         instrument.toggle_console();
         assert_eq!(instrument.console_view(), before);
-        assert_eq!(instrument.console.pending, pending);
-        instrument.console_input(ConsoleKey::Enter);
-        assert_eq!(instrument.output_mapping(BowModeView::Pad), pending.unwrap());
     }
 
     #[test]
@@ -2793,110 +3990,30 @@ mod tests {
     }
 
     #[test]
-    fn touchpad_multitouch_rows_use_the_shared_picker_validate_and_keep_modes_independent() {
-        use crate::output_guard::OutputGuard;
-        let mut instrument = Instrument::new(Box::new(OutputGuard::new(Box::new(SilentMidi))));
-        let mode = BowModeView::Bow;
-        instrument.set_bow_mode(mode);
-        instrument.toggle_console();
-        instrument.console_input(ConsoleKey::Digit(4));
-        let view = instrument.console_view();
-        assert_eq!(view.entries[5].label, "Multitouch distance");
-        assert_eq!(view.entries[6].label, "Multitouch area");
-        instrument.console_input(ConsoleKey::Digit(6));
-        instrument.console_input(ConsoleKey::Right);
-        instrument.console_input(ConsoleKey::Enter);
-        assert_eq!(instrument.output_mapping(mode).multitouch_distance, OutputDestination::PitchBend);
-        assert!(instrument.take_console_events().contains(&ConsoleEvent::OutputMappingChanged));
-        instrument.console_input(ConsoleKey::Digit(7));
-        instrument.console_input(ConsoleKey::Right);
-        instrument.console_input(ConsoleKey::Enter);
-        assert!(instrument.console_view().message.unwrap().contains("Multitouch area"));
-        instrument.console_input(ConsoleKey::Right);
-        instrument.console_input(ConsoleKey::Enter);
-        assert_eq!(instrument.output_mapping(mode).multitouch_area, OutputDestination::ChannelPressure);
-        let preview = instrument.console_view().preview;
-        assert_eq!(preview.entries.len(), OUTPUT_CHOICES);
-        assert_eq!(preview.entries[preview.selected], OutputDestination::ChannelPressure.label());
+    fn card_editor_preserves_legacy_routes_and_release_settings() {
+        use crate::midi::MultitouchRelease;
+        use crate::surface_mapping::{MappingSource, MappingTarget};
+        let mut instrument = Instrument::new(Box::new(crate::output_guard::OutputGuard::new(Box::new(SilentMidi))));
         instrument.set_bow_mode(BowModeView::Pad);
-        assert_eq!(instrument.output_mapping(BowModeView::Pad), OutputMapping::default());
-        assert_eq!(instrument.output_mapping(mode).multitouch_distance, OutputDestination::PitchBend);
-        instrument.set_bow_mode(BowModeView::Pad);
-        instrument.toggle_console();
-        instrument.toggle_console();
-        instrument.console_input(ConsoleKey::Back);
+        let mapping = OutputMapping {
+            expression: OutputDestination::Cc(10),
+            multitouch_distance: OutputDestination::Cc(47),
+            distance_release: MultitouchRelease { send_default: true, default_value: 23 },
+            ..Default::default()
+        };
+        instrument.configure_output_mapping(BowModeView::Pad, mapping).unwrap();
+        instrument.set_console_active(true);
         instrument.console_input(ConsoleKey::Digit(4));
-        instrument.console_input(ConsoleKey::Digit(8));
-        assert!(instrument.console_view().entries.iter().all(|entry| !entry.label.starts_with("Multitouch")));
-        assert!(instrument.configure_output_mapping(BowModeView::Pad, OutputMapping {
-            multitouch_area: OutputDestination::Cc(74), ..Default::default()
-        }).unwrap_err().contains("touchpad"));
-    }
-
-    #[test]
-    fn multitouch_release_editor_applies_actions_and_defaults_independently() {
-        use crate::output_guard::OutputGuard;
-        let mut instrument = Instrument::new(Box::new(OutputGuard::new(Box::new(SilentMidi))));
-        instrument.set_bow_mode(BowModeView::Pad);
-        instrument.toggle_console();
-        instrument.console_input(ConsoleKey::Digit(4));
-        assert!(instrument.console_view().entries.len() <= 10);
-        instrument.console_input(ConsoleKey::Digit(9));
-        assert_eq!(instrument.console.screen, ConsoleScreen::MultitouchRelease);
-        assert!(instrument.console_view().entries.len() <= 10);
-        instrument.console_input(ConsoleKey::Digit(3));
-        instrument.console_input(ConsoleKey::Right);
-        assert_eq!(instrument.console_view().preview.entries, ["Hold last value", "Send default"]);
-        assert_eq!(instrument.console_view().preview.selected, 1);
-        instrument.console_input(ConsoleKey::Enter);
-        instrument.console_input(ConsoleKey::Digit(4));
-        instrument.console_input(ConsoleKey::Plus);
-        instrument.console_input(ConsoleKey::Enter);
-        let mapping = instrument.output_mapping(BowModeView::Pad);
-        assert!(mapping.area_release.send_default);
-        assert_eq!(mapping.area_release.default_value, 10);
-        assert_eq!(mapping.distance_release, Default::default());
-        instrument.console_input(ConsoleKey::Digit(1));
-        instrument.console_input(ConsoleKey::Right);
-        instrument.console_input(ConsoleKey::Enter);
         instrument.console_input(ConsoleKey::Digit(2));
-        instrument.console_input(ConsoleKey::Right);
-        instrument.console_input(ConsoleKey::Digit(5));
-        let mapping = instrument.output_mapping(BowModeView::Pad);
-        assert!(mapping.distance_release.send_default);
-        assert_eq!(mapping.distance_release.default_value, 1);
-        assert!(mapping.area_release.send_default);
-        assert_eq!(mapping.area_release.default_value, 10);
-        assert_eq!(instrument.source_output_mapping(BowModeView::Bow, ControlSource::Touchpad), OutputMapping::default());
-        assert_eq!(instrument.source_output_mapping(BowModeView::Pad, ControlSource::Pmp), OutputMapping::default());
-        instrument.console_input(ConsoleKey::Back);
-        assert_eq!(instrument.console.screen, ConsoleScreen::MidiOut);
-        assert_eq!(instrument.console_view().cursor, 8);
-        instrument.console_input(ConsoleKey::Digit(8));
-        assert_eq!(instrument.output_source(), ControlSource::Pmp);
-        assert!(instrument.console_view().entries.iter().all(|entry| entry.label != "Multitouch release"));
-    }
-
-    #[test]
-    fn multitouch_release_submenu_preserves_pending_output_edits_on_enter_and_back() {
-        use crate::output_guard::OutputGuard;
-        let mut instrument = Instrument::new(Box::new(OutputGuard::new(Box::new(SilentMidi))));
-        instrument.set_bow_mode(BowModeView::Pad);
-        instrument.toggle_console();
-        instrument.console_input(ConsoleKey::Digit(4));
-        instrument.console_input(ConsoleKey::Right);
-        let pending_expression = instrument.console.pending.unwrap().expression;
-        instrument.console_input(ConsoleKey::Digit(9));
-        assert_eq!(instrument.console.pending.unwrap().expression, pending_expression);
-        instrument.console_input(ConsoleKey::Digit(4));
-        instrument.console_input(ConsoleKey::Plus);
-        instrument.console_input(ConsoleKey::Back);
-        let pending = instrument.console.pending.unwrap();
-        assert_eq!(pending.expression, pending_expression);
-        assert_eq!(pending.area_release.default_value, 10);
-        assert_eq!(instrument.output_mapping(BowModeView::Pad).area_release.default_value, 0);
-        instrument.console_input(ConsoleKey::Digit(4));
-        assert_eq!(instrument.output_mapping(BowModeView::Pad), pending);
+        assert!(instrument.mapping_editor_open());
+        let cards = instrument.current_surface_cards();
+        assert!(cards.iter().any(|card| card.source == MappingSource::Expression
+            && card.target == MappingTarget::Midi(OutputDestination::Cc(10))));
+        let distance = cards.iter().find(|card| card.source == MappingSource::Distance).unwrap();
+        assert_eq!(distance.target, MappingTarget::Midi(OutputDestination::Cc(47)));
+        assert_eq!(distance.release, mapping.distance_release);
+        assert!(instrument.save_surface_cards(cards.clone()));
+        assert_eq!(instrument.mapping_cards(BowModeView::Pad, ControlSource::Touchpad), cards);
     }
 
     #[test]

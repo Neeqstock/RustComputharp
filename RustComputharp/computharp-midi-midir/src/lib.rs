@@ -17,6 +17,8 @@ mod alsa_input;
 mod alsa_output;
 #[cfg(target_os = "linux")]
 pub use alsa_input::AlsaInput as MidirInput;
+#[cfg(target_os = "linux")]
+pub use alsa_input::AlsaClockInput as MidirClockInput;
 
 #[cfg(target_os = "linux")]
 const SHARED_VIRTUAL_NAME: &str = "Computharp: MIDI output";
@@ -60,6 +62,37 @@ impl MidiInputEvent {
 pub struct MidirInput {
     _connection: midir::MidiInputConnection<()>,
     receiver: Receiver<MidiInputEvent>,
+}
+
+#[cfg(not(target_os = "linux"))]
+pub struct MidirClockInput {
+    _connection: midir::MidiInputConnection<()>,
+    errors: Receiver<String>,
+}
+
+#[cfg(not(target_os = "linux"))]
+impl MidirClockInput {
+    pub fn open(source_name: Option<&str>, sink: computharp_core::ClockInput) -> Result<Self, String> {
+        let name = source_name.ok_or("Select a MIDI Clock input")?;
+        let mut input = midir::MidiInput::new("Computharp MIDI Clock").map_err(|error| error.to_string())?;
+        input.ignore(midir::Ignore::None);
+        let port = input.ports().into_iter()
+            .find(|port| input.port_name(port).is_ok_and(|candidate| candidate == name))
+            .ok_or_else(|| format!("MIDI Clock input '{name}' was not found"))?;
+        let (sender, errors) = mpsc::channel();
+        let connection = input.connect(&port, "Computharp MIDI Clock input", move |_, message, _| {
+            if matches!(message.first(), Some(0xF8 | 0xFA | 0xFB | 0xFC | 0xF2)) {
+                if let Err(error) = sink.midi(message, Instant::now()) {
+                    if let Err(delivery_error) = sender.send(error) {
+                        eprintln!("MIDI clock error delivery: {delivery_error}");
+                    }
+                }
+            }
+        }, ()).map_err(|error| error.to_string())?;
+        Ok(Self { _connection: connection, errors })
+    }
+
+    pub fn poll_error(&mut self) -> Option<String> { self.errors.try_recv().ok() }
 }
 
 #[cfg(not(target_os = "linux"))]

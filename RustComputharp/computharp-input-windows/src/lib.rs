@@ -31,6 +31,8 @@ fn normalize_key(code: u16, flags: u16) -> u16 {
         (0x0D, true) => NUMPAD_ENTER,
         (0x11, true) => 0xA3,
         (0x11, false) => 0xA2,
+        (0x12, true) => 0xA5,
+        (0x12, false) => 0xA4,
         _ => code,
     }
 }
@@ -44,6 +46,8 @@ mod tests {
         for release in [0, 1] {
             assert_eq!(normalize_key(0x11, release), 0xA2);
             assert_eq!(normalize_key(0x11, release | 0x02), 0xA3);
+            assert_eq!(normalize_key(0x12, release), 0xA4);
+            assert_eq!(normalize_key(0x12, release | 0x02), 0xA5);
             assert_eq!(normalize_key(0x0D, release), 0x0D);
             assert_eq!(normalize_key(0x0D, release | 0x02), NUMPAD_ENTER);
             assert_eq!(normalize_key(0x6A, release), 0x6A);

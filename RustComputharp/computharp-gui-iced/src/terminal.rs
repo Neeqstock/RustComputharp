@@ -127,6 +127,50 @@ pub fn titled<'a, M: 'a>(title: &'a str, body: Element<'a, M>, transparency: u8)
 
 const DOT: f32 = 12.0;
 
+fn clock_sector_points(phase: Option<f64>, radius: f32) -> Vec<iced::Point> {
+    let Some(phase) = phase.filter(|phase| phase.is_finite() && *phase > 0.0) else { return Vec::new() };
+    let phase = phase.min(1.0);
+    let segments = (phase * 64.0).ceil() as usize;
+    let mut points = vec![iced::Point::ORIGIN];
+    points.extend((0..=segments).map(|step| {
+        let angle = -std::f64::consts::FRAC_PI_2
+            + std::f64::consts::TAU * phase * step as f64 / segments as f64;
+        iced::Point::new(angle.cos() as f32 * radius, angle.sin() as f32 * radius)
+    }));
+    points
+}
+
+struct ClockDial(Option<f64>);
+
+impl<Message> canvas::Program<Message> for ClockDial {
+    type State = ();
+
+    fn draw(&self, _: &(), renderer: &iced::Renderer, _: &iced::Theme, bounds: iced::Rectangle,
+        _: iced::mouse::Cursor) -> Vec<canvas::Geometry>
+    {
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        let center = iced::Point::new(bounds.width / 2.0, bounds.height / 2.0);
+        let radius = bounds.width.min(bounds.height) / 2.0 - 1.0;
+        frame.fill(&canvas::Path::circle(center, radius), with_alpha(DIM, 0.2));
+        let points = clock_sector_points(self.0, radius);
+        if !points.is_empty() {
+            let path = canvas::Path::new(|builder| {
+                builder.move_to(center);
+                for point in points.iter().skip(1) {
+                    builder.line_to(iced::Point::new(center.x + point.x, center.y + point.y));
+                }
+                builder.close();
+            });
+            frame.fill(&path, ACCENT);
+        }
+        vec![frame.into_geometry()]
+    }
+}
+
+pub fn clock_dial<'a, M: 'a>(phase: Option<f64>, size: f32) -> Element<'a, M> {
+    canvas::Canvas::new(ClockDial(phase)).width(size).height(size).into()
+}
+
 /// Top-left offset of the dot inside a square pad of `size`, from a point in 0..=1
 /// (y grows downward). `None` when there is no finite touch.
 pub fn xy_dot_offset(point: Option<(f64, f64)>, size: f32) -> Option<(f32, f32)> {
@@ -228,6 +272,20 @@ pub fn xy_pad_contacts<'a, M: 'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clock_sector_sweeps_clockwise_from_twelve_and_clears_without_phase() {
+        for phase in [None, Some(0.0), Some(f64::NAN)] {
+            assert!(clock_sector_points(phase, 10.0).is_empty());
+        }
+        for (phase, end) in [(0.25, (10.0, 0.0)), (0.5, (0.0, 10.0)), (0.75, (-10.0, 0.0)), (1.0, (0.0, -10.0))] {
+            let points = clock_sector_points(Some(phase), 10.0);
+            assert_eq!(points[0], iced::Point::ORIGIN);
+            assert!(points[1].x.abs() < 0.001 && (points[1].y + 10.0).abs() < 0.001);
+            let last = points.last().unwrap();
+            assert!((last.x - end.0).abs() < 0.001 && (last.y - end.1).abs() < 0.001);
+        }
+    }
 
     #[test]
     fn wood_frame_draws_border_only_when_requested() {

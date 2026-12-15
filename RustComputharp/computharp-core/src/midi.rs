@@ -19,9 +19,28 @@ pub struct NumpadRoute {
 pub const NUMPAD_VIRTUAL_OUTPUT: &str = "Dedicated virtual output";
 pub const NUMPAD_LINUX_OUTPUT: &str = "Independent keypad output";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SurfaceControl {
+    pub destination: OutputDestination,
+    pub value: u8,
+    pub active: bool,
+}
+
 /// Trait for MIDI output ports.
 /// Converted from NITHdmis.Modules.MIDI.IMidiModule.
 pub trait MidiPort: Send + 'static {
+    fn set_surface_mapping_enabled(&mut self, _enabled: bool) {}
+    fn set_surface_controls(&mut self, controls: &[SurfaceControl]) {
+        for control in controls {
+            match control.destination {
+                OutputDestination::Cc(cc) => self.set_control_change(cc, control.value),
+                OutputDestination::ChannelPressure => self.set_pressure(control.value),
+                OutputDestination::PitchBend => self.set_pitch_bend(normalized_bend(control.value)),
+                OutputDestination::Disabled => {}
+            }
+        }
+    }
+    fn clear_surface_controls(&mut self) {}
     fn numpad_output_choices(&self) -> Vec<String> { Vec::new() }
     fn configure_numpad_output(&mut self, _player: usize, destination: Option<&str>) -> Result<(), String> {
         if destination.is_some() { Err("This MIDI backend does not support separate numpad outputs".into()) }
@@ -123,6 +142,11 @@ pub trait MidiPort: Send + 'static {
         Err("This MIDI backend does not support restoring output snapshots".into())
     }
     fn set_output_device(&mut self, index: usize) -> bool;
+}
+
+pub fn normalized_bend(value: u8) -> i16 {
+    if value <= 64 { i16::from(value) * 128 - 8192 }
+    else { ((i32::from(value) - 64) * 8191 / 63) as i16 }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

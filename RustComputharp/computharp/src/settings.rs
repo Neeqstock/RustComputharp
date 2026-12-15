@@ -6,6 +6,9 @@ use computharp_core::view_model::{GuitarVoicing, KeyboardDisplay, KeyboardLegend
 use computharp_core::output_guard::{DEFAULT_EXPRESSION_HZ, validate_rate};
 use computharp_core::music::{AbsNotes, ScaleCodes};
 use computharp_core::layout::{validate_rules, validate_row_offsets, ROW_COUNT};
+use computharp_core::arpeggiator::{ArpeggiatorConfig, ClockSource, GateSource, NoteMode};
+use computharp_core::quantizer::QuantizerConfig;
+use computharp_core::surface_mapping::{MappingCard, validate_cards};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
@@ -37,6 +40,7 @@ pub struct Settings {
     pub expression_hz: u16,
     pub pfp_mappings: [PfpConfig; 4],
     pub output_mappings: [OutputMapping; 8],
+    pub mapping_cards: [Option<Vec<MappingCard>>; 8],
     pub axis_inversions: [AxisInversion; 2],
     pub guitar_voicing: GuitarVoicing,
     pub x_output: bool,
@@ -47,6 +51,10 @@ pub struct Settings {
     pub v_rule: i32,
     pub row_offsets: [i32; ROW_COUNT],
     pub saved_layouts: Vec<SavedLayoutSetting>,
+    pub saved_patterns: Vec<SavedPatternSetting>,
+    pub arpeggiator: ArpeggiatorSetting,
+    pub quantizer: QuantizerSetting,
+    pub clock_meter: ClockMeterSetting,
     pub primary_keyboard_device: Option<String>,
     pub secondary_keyboard_device: Option<String>,
     pub multiplayer_enabled: bool,
@@ -63,11 +71,229 @@ pub struct Settings {
     pub midi_outputs: Option<MidiOutputs>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClockMeterSetting {
+    pub numerator: u8,
+    pub denominator: u8,
+}
+
+impl Default for ClockMeterSetting {
+    fn default() -> Self {
+        Self::from(computharp_core::clock_view::ClockMeter::default())
+    }
+}
+
+impl From<computharp_core::clock_view::ClockMeter> for ClockMeterSetting {
+    fn from(meter: computharp_core::clock_view::ClockMeter) -> Self {
+        Self { numerator: meter.numerator, denominator: meter.denominator }
+    }
+}
+
+impl From<ClockMeterSetting> for computharp_core::clock_view::ClockMeter {
+    fn from(meter: ClockMeterSetting) -> Self {
+        Self { numerator: meter.numerator, denominator: meter.denominator }
+    }
+}
+
+impl ClockMeterSetting {
+    pub fn validate(self) -> Result<(), String> {
+        computharp_core::clock_view::ClockMeter::from(self).validate()
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MappingCardSetting {
+    name: String,
+    source: String,
+    target: String,
+    inverted: bool,
+    release: String,
+    enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    slot: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    link: Option<u64>,
+}
+
+impl From<&MappingCard> for MappingCardSetting {
+    fn from(card: &MappingCard) -> Self {
+        Self {
+            name: card.name.clone(), source: card.source.to_string(), target: card.target.to_string(),
+            inverted: card.inverted, release: card.release.to_string(), enabled: card.enabled,
+            slot: card.slot, link: card.link,
+        }
+    }
+}
+
+impl TryFrom<MappingCardSetting> for MappingCard {
+    type Error = String;
+    fn try_from(card: MappingCardSetting) -> Result<Self, String> {
+        Ok(Self {
+            name: card.name, source: card.source.parse()?, target: card.target.parse()?,
+            inverted: card.inverted, release: card.release.parse()?, enabled: card.enabled,
+            slot: card.slot, link: card.link,
+        })
+    }
+}
+
+pub(crate) type CardBankSettings = [Option<Vec<MappingCardSetting>>; 8];
+
+pub(crate) fn encode_card_banks(banks: &[Option<Vec<MappingCard>>; 8]) -> CardBankSettings {
+    std::array::from_fn(|index| banks[index].as_ref()
+        .map(|cards| cards.iter().map(Into::into).collect()))
+}
+
+pub(crate) fn decode_card_banks(banks: CardBankSettings) -> Result<[Option<Vec<MappingCard>>; 8], String> {
+    let mut result: [Option<Vec<MappingCard>>; 8] = Default::default();
+    for (slot, bank) in banks.into_iter().enumerate() {
+        result[slot] = bank.map(|cards| cards.into_iter().map(TryInto::try_into).collect()).transpose()?;
+    }
+    computharp_core::surface_mapping::validate_card_links(&result)?;
+    Ok(result)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SavedLayoutSetting {
     pub name: String,
     pub h_rule: i32,
     pub v_rule: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SavedPatternSetting {
+    pub id: u64,
+    pub name: String,
+    pub rows: [u64; computharp_core::arpeggiator::ROWS],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct QuantizerSetting {
+    pub enabled: bool,
+    pub subdivision: u16,
+    pub quantize_release: bool,
+}
+
+impl Default for QuantizerSetting {
+    fn default() -> Self {
+        let config = QuantizerConfig::default();
+        Self { enabled: false, subdivision: config.subdivision, quantize_release: config.quantize_release }
+    }
+}
+
+impl QuantizerSetting {
+    pub fn config(self) -> Result<QuantizerConfig, String> {
+        if ![4, 8, 16, 32, 64].contains(&self.subdivision) {
+            return Err("Invalid quantizer subdivision".into());
+        }
+        Ok(QuantizerConfig {
+            enabled: self.enabled, subdivision: self.subdivision, quantize_release: self.quantize_release,
+        })
+    }
+}
+
+impl From<QuantizerConfig> for QuantizerSetting {
+    fn from(config: QuantizerConfig) -> Self {
+        Self { enabled: config.enabled, subdivision: config.subdivision, quantize_release: config.quantize_release }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArpeggiatorSetting {
+    pub clock: String,
+    pub bpm: u16,
+    pub subdivision: u16,
+    pub gate: u8,
+    #[serde(default = "default_gate_sources")]
+    pub gate_sources: [String; 2],
+    #[serde(default = "default_note_modes")]
+    pub note_modes: [String; 2],
+    #[serde(default = "default_clock_input")]
+    pub clock_input: MidiInputSetting,
+    pub selected: [Option<u64>; 2],
+}
+
+fn default_gate_sources() -> [String; 2] { ["fixed".into(), "fixed".into()] }
+fn default_note_modes() -> [String; 2] { ["literal".into(), "literal".into()] }
+fn default_clock_input() -> MidiInputSetting {
+    if cfg!(target_os = "linux") { MidiInputSetting::Virtual } else { MidiInputSetting::Disconnected }
+}
+
+impl Default for ArpeggiatorSetting {
+    fn default() -> Self {
+        Self { clock: "internal".into(), bpm: 120, subdivision: 16, gate: 80,
+            gate_sources: default_gate_sources(), note_modes: default_note_modes(),
+            clock_input: default_clock_input(), selected: [None; 2] }
+    }
+}
+
+impl ArpeggiatorSetting {
+    pub fn config(&self) -> Result<ArpeggiatorConfig, String> {
+        let clock = match self.clock.as_str() {
+            "internal" => ClockSource::Internal,
+            "midi" => ClockSource::Midi,
+            "jack" => ClockSource::Jack,
+            _ => return Err("Invalid arpeggiator clock source".into()),
+        };
+        let config = ArpeggiatorConfig { clock, bpm: self.bpm, subdivision: self.subdivision, gate: self.gate };
+        config.validate().map_err(str::to_string)?;
+        self.gate_sources()?;
+        self.note_modes()?;
+        if matches!(&self.clock_input, MidiInputSetting::Keep)
+            || matches!(&self.clock_input, MidiInputSetting::Port(name) if name.trim().is_empty())
+        {
+            return Err("Invalid MIDI Clock input selection".into());
+        }
+        Ok(config)
+    }
+
+    pub fn gate_sources(&self) -> Result<[GateSource; 2], String> {
+        let parse = |value: &str| match value {
+            "fixed" => Ok(GateSource::Fixed), "x" => Ok(GateSource::X), "y" => Ok(GateSource::Y),
+            "x_inverted" => Ok(GateSource::XInverted), "y_inverted" => Ok(GateSource::YInverted),
+            _ => Err(format!("Invalid arpeggiator gate source: {value}")),
+        };
+        Ok([parse(&self.gate_sources[0])?, parse(&self.gate_sources[1])?])
+    }
+
+    pub fn note_modes(&self) -> Result<[NoteMode; 2], String> {
+        let parse = |value: &str| match value {
+            "literal" => Ok(NoteMode::Literal), "cyclic" => Ok(NoteMode::Cyclic),
+            _ => Err(format!("Invalid arpeggiator note mode: {value}")),
+        };
+        Ok([parse(&self.note_modes[0])?, parse(&self.note_modes[1])?])
+    }
+
+    pub fn from_config(config: ArpeggiatorConfig, selected: [Option<u64>; 2], sources: [GateSource; 2],
+        modes: [NoteMode; 2], clock_input: MidiInputSetting) -> Self {
+        Self {
+            clock: match config.clock { ClockSource::Internal => "internal", ClockSource::Midi => "midi", ClockSource::Jack => "jack" }.into(),
+            bpm: config.bpm, subdivision: config.subdivision, gate: config.gate, selected,
+            gate_sources: sources.map(|source| match source {
+                GateSource::Fixed => "fixed", GateSource::X => "x", GateSource::Y => "y",
+                GateSource::XInverted => "x_inverted", GateSource::YInverted => "y_inverted",
+            }.into()),
+            note_modes: modes.map(|mode| match mode {
+                NoteMode::Literal => "literal", NoteMode::Cyclic => "cyclic",
+            }.into()),
+            clock_input,
+        }
+    }
+}
+
+impl From<computharp_core::arpeggiator::SavedPattern> for SavedPatternSetting {
+    fn from(value: computharp_core::arpeggiator::SavedPattern) -> Self {
+        Self { id: value.id, name: value.name, rows: value.pattern.rows() }
+    }
+}
+
+impl From<SavedPatternSetting> for computharp_core::arpeggiator::SavedPattern {
+    fn from(value: SavedPatternSetting) -> Self {
+        Self { id: value.id, name: value.name, pattern: computharp_core::arpeggiator::Pattern::from_rows(value.rows) }
+    }
 }
 
 impl From<computharp_core::layout::SavedLayout> for SavedLayoutSetting {
@@ -267,6 +493,7 @@ impl Default for Settings {
             expression_hz: DEFAULT_EXPRESSION_HZ,
             pfp_mappings: [PfpConfig::default(); 4],
             output_mappings: [OutputMapping::default(); 8],
+            mapping_cards: Default::default(),
             axis_inversions: [AxisInversion::default(); 2],
             guitar_voicing: GuitarVoicing::default(),
             x_output: true,
@@ -277,6 +504,10 @@ impl Default for Settings {
             v_rule: 3,
             row_offsets: [0; ROW_COUNT],
             saved_layouts: Vec::new(),
+            saved_patterns: Vec::new(),
+            arpeggiator: ArpeggiatorSetting::default(),
+            quantizer: QuantizerSetting::default(),
+            clock_meter: ClockMeterSetting::default(),
             primary_keyboard_device: None,
             secondary_keyboard_device: None,
             multiplayer_enabled: false,
@@ -322,6 +553,7 @@ pub fn load(path: &Path) -> Result<Option<Settings>, String> {
         let mut expression_hz = None;
         let mut mappings = [None; 4];
         let mut output_mappings = [None; 8];
+        let mut mapping_cards = None;
         let mut axis_inversions = [AxisInversion::default(); 2];
         let mut inversion_seen = [false; 4];
         let mut guitar_voicing = None;
@@ -343,6 +575,10 @@ pub fn load(path: &Path) -> Result<Option<Settings>, String> {
         let mut v_rule = None;
         let mut row_offsets = None;
         let mut saved_layouts = None;
+        let mut saved_patterns = None;
+        let mut arpeggiator = None;
+        let mut quantizer = None;
+        let mut clock_meter = None;
         let mut primary_keyboard_device = None;
         let mut secondary_keyboard_device = None;
         let mut primary_keyboard_device_seen = false;
@@ -473,6 +709,22 @@ pub fn load(path: &Path) -> Result<Option<Settings>, String> {
                     saved_layouts = Some(serde_json::from_str::<Vec<SavedLayoutSetting>>(value.trim())
                         .map_err(|error| format!("Invalid saved layouts: {error}"))?);
                 }
+                "saved_patterns" if saved_patterns.is_none() => {
+                    saved_patterns = Some(serde_json::from_str::<Vec<SavedPatternSetting>>(value.trim())
+                        .map_err(|error| format!("Invalid saved patterns: {error}"))?);
+                }
+                "arpeggiator" if arpeggiator.is_none() => {
+                    arpeggiator = Some(serde_json::from_str::<ArpeggiatorSetting>(value.trim())
+                        .map_err(|error| format!("Invalid arpeggiator settings: {error}"))?);
+                }
+                "quantizer" if quantizer.is_none() => {
+                    quantizer = Some(serde_json::from_str::<QuantizerSetting>(value.trim())
+                        .map_err(|error| format!("Invalid quantizer settings: {error}"))?);
+                }
+                "clock_meter" if clock_meter.is_none() => {
+                    clock_meter = Some(serde_json::from_str::<ClockMeterSetting>(value.trim())
+                        .map_err(|error| format!("Invalid clock meter: {error}"))?);
+                }
                 "keyboard_primary_device" if !primary_keyboard_device_seen => {
                     primary_keyboard_device_seen = true;
                     primary_keyboard_device = (!value.trim().is_empty()).then(|| value.trim().to_string());
@@ -526,6 +778,11 @@ pub fn load(path: &Path) -> Result<Option<Settings>, String> {
                 "midi_outputs" if midi_outputs.is_none() => {
                     midi_outputs = Some(serde_json::from_str::<Option<MidiOutputs>>(value.trim())
                         .map_err(|error| format!("Invalid MIDI outputs: {error}"))?);
+                }
+                "mapping_cards" if mapping_cards.is_none() => {
+                    let banks: CardBankSettings = serde_json::from_str(value.trim())
+                        .map_err(|error| format!("Invalid mapping cards: {error}"))?;
+                    mapping_cards = Some(decode_card_banks(banks)?);
                 }
                 "keyboard1_octave" | "keyboard2_octave" | "keyboard1_transpose" | "keyboard2_transpose" => {
                     let index = usize::from(key.starts_with("keyboard2"));
@@ -618,6 +875,7 @@ pub fn load(path: &Path) -> Result<Option<Settings>, String> {
             multitouch_enabled: multitouch_enabled.map(|enabled| enabled.unwrap_or(true)),
             pfp_mappings: mappings.map(|mapping| mapping.unwrap_or_default()),
             output_mappings,
+            mapping_cards: mapping_cards.unwrap_or_default(),
             axis_inversions,
             guitar_voicing: guitar_voicing.unwrap_or_default(),
             x_output: x_output.unwrap_or(true),
@@ -641,6 +899,10 @@ pub fn load(path: &Path) -> Result<Option<Settings>, String> {
             v_rule,
             row_offsets,
             saved_layouts: saved_layouts.unwrap_or_default(),
+            saved_patterns: saved_patterns.unwrap_or_default(),
+            arpeggiator: arpeggiator.unwrap_or_default(),
+            quantizer: quantizer.unwrap_or_default(),
+            clock_meter: clock_meter.unwrap_or_default(),
             primary_keyboard_device,
             secondary_keyboard_device,
             multiplayer_enabled: multiplayer_enabled.unwrap_or(false),
@@ -663,6 +925,13 @@ pub fn load(path: &Path) -> Result<Option<Settings>, String> {
 }
 
 pub(crate) fn validate(settings: &Settings) -> Result<(), String> {
+    validate_common(settings)?;
+    settings.deck().validate_patterns(
+        &settings.saved_patterns.iter().cloned().map(Into::into).collect::<Vec<_>>())?;
+    Ok(())
+}
+
+pub(crate) fn validate_common(settings: &Settings) -> Result<(), String> {
     if !(1..=65535).contains(&settings.window.width) || !(1..=65535).contains(&settings.window.height) {
         return Err("Window width and height must be between 1 and 65535".into());
     }
@@ -675,8 +944,24 @@ pub(crate) fn validate(settings: &Settings) -> Result<(), String> {
     validate_row_offsets(settings.row_offsets)?;
     computharp_core::layout::validate_saved_layouts(
         &settings.saved_layouts.iter().cloned().map(Into::into).collect::<Vec<_>>())?;
-    validate_deck_routing(&settings.deck(), settings.output_mappings, settings.multiplayer_enabled || cfg!(target_os = "linux"),
-        if settings.multiplayer_enabled { settings.player_channels } else { [1, 1] }, &settings.numpad_routes.clone().map(Into::into))?;
+    computharp_core::arpeggiator::validate_patterns(
+        &settings.saved_patterns.iter().cloned().map(Into::into).collect::<Vec<_>>())?;
+    settings.arpeggiator.config()?;
+    settings.quantizer.config()?;
+    settings.clock_meter.validate()?;
+    if settings.arpeggiator.selected.iter().flatten()
+        .any(|id| !settings.saved_patterns.iter().any(|pattern| pattern.id == *id))
+    {
+        return Err("Arpeggiator selection references a missing pattern".into());
+    }
+    let deck = settings.deck();
+    let separate = settings.multiplayer_enabled || cfg!(target_os = "linux");
+    let channels = if settings.multiplayer_enabled { settings.player_channels } else { [1, 1] };
+    let routes = settings.numpad_routes.clone().map(Into::into);
+    let legacy_mappings = computharp_core::surface_mapping::legacy_mappings(
+        settings.output_mappings, &settings.mapping_cards);
+    validate_deck_routing(&deck, legacy_mappings, separate, channels, &routes)?;
+    computharp_core::surface_mapping::validate_card_routing(&settings.mapping_cards, &deck, separate, channels, &routes)?;
     for route in &settings.numpad_routes {
         if route.channel.is_some_and(|channel| !(1..=16).contains(&channel)) {
             return Err("Numpad MIDI channel must be between 1 and 16".into());
@@ -721,6 +1006,12 @@ pub(crate) fn validate(settings: &Settings) -> Result<(), String> {
     {
         mapping.validate_for_source(source)?;
     }
+    for (bank, (_, source)) in settings.mapping_cards.iter().zip(BowModeView::MAPPING_SLOTS) {
+        if let Some(cards) = bank {
+            validate_cards(cards, source)?;
+        }
+        computharp_core::surface_mapping::validate_card_links(&settings.mapping_cards)?;
+    }
     for (octave, transpose) in settings.keyboard_octaves.into_iter().zip(settings.keyboard_transposes) {
         if !(-1_000_000..=1_000_000).contains(&octave) || !(-1_000_000..=1_000_000).contains(&transpose) {
             return Err("Keyboard octave or transpose is out of range".into());
@@ -763,6 +1054,8 @@ pub fn save(path: &Path, settings: Settings) -> Result<(), String> {
                 writeln!(file, "{key}={},{},{},{},{},{}", mapping.expression, mapping.modulation,
                     mapping.multitouch_distance, mapping.multitouch_area, mapping.distance_release, mapping.area_release)?;
             }
+            writeln!(file, "mapping_cards={}", serde_json::to_string(&encode_card_banks(&settings.mapping_cards))
+                .map_err(io::Error::other)?)?;
             for (index, inversion) in settings.axis_inversions.iter().enumerate() {
                 writeln!(file, "{}={}\n{}={}", INVERSION_KEYS[index * 2], inversion.invert_x,
                     INVERSION_KEYS[index * 2 + 1], inversion.invert_y)?;
@@ -790,6 +1083,14 @@ pub fn save(path: &Path, settings: Settings) -> Result<(), String> {
             writeln!(file, "row_offsets={}", serde_json::to_string(&settings.row_offsets)
                 .map_err(io::Error::other)?)?;
             writeln!(file, "saved_layouts={}", serde_json::to_string(&settings.saved_layouts)
+                .map_err(io::Error::other)?)?;
+            writeln!(file, "saved_patterns={}", serde_json::to_string(&settings.saved_patterns)
+                .map_err(io::Error::other)?)?;
+            writeln!(file, "arpeggiator={}", serde_json::to_string(&settings.arpeggiator)
+                .map_err(io::Error::other)?)?;
+            writeln!(file, "quantizer={}", serde_json::to_string(&settings.quantizer)
+                .map_err(io::Error::other)?)?;
+            writeln!(file, "clock_meter={}", serde_json::to_string(&settings.clock_meter)
                 .map_err(io::Error::other)?)?;
             writeln!(file, "keyboard_primary_device={}\nkeyboard_secondary_device={}",
                 settings.primary_keyboard_device.as_deref().unwrap_or(""),
@@ -830,6 +1131,103 @@ mod tests {
     use super::*;
     use computharp_core::midi::OutputDestination;
     use computharp_core::numpad::{NumpadBinding, PadSources, ValueSource};
+
+    #[test]
+    fn clock_meter_settings_round_trip_legacy_default_and_reject_invalid_values() {
+        let directory = PathBuf::from(format!("clock-meter-settings-test-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("settings.conf");
+        std::fs::write(&path, "sensitivity=1\nsmoothing_ms=100\n").unwrap();
+        assert_eq!(load(&path).unwrap().unwrap().clock_meter, ClockMeterSetting::default());
+
+        for meter in [
+            ClockMeterSetting { numerator: 3, denominator: 4 },
+            ClockMeterSetting { numerator: 6, denominator: 8 },
+        ] {
+            let mut settings = Settings::default();
+            settings.clock_meter = meter;
+            save(&path, settings).unwrap();
+            assert_eq!(load(&path).unwrap().unwrap().clock_meter, meter);
+        }
+
+        for contents in [
+            "sensitivity=1\nsmoothing_ms=100\nclock_meter={\"numerator\":3,\"denominator\":0}\n",
+            "sensitivity=1\nsmoothing_ms=100\nclock_meter={\"numerator\":3}\n",
+            "sensitivity=1\nsmoothing_ms=100\nclock_meter={\"numerator\":3,\"denominator\":4,\"unknown\":true}\n",
+            "sensitivity=1\nsmoothing_ms=100\nclock_meter={\"numerator\":3,\"denominator\":4}\nclock_meter={\"numerator\":6,\"denominator\":8}\n",
+            "sensitivity=1\nsmoothing_ms=100\nclock_metre={\"numerator\":3,\"denominator\":4}\n",
+        ] {
+            std::fs::write(&path, contents).unwrap();
+            assert!(load(&path).is_err(), "{contents}");
+        }
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn mapping_card_banks_round_trip_and_reject_invalid_settings() {
+        let directory = PathBuf::from(format!("mapping-card-settings-test-{}", std::process::id()));
+        let path = directory.join("touchpad.conf");
+        let mut settings = Settings::default();
+        settings.mapping_cards[0] = Some(Vec::new());
+        settings.mapping_cards[3] = Some((0..40).map(|index| MappingCard {
+            name: format!("Card {index}"),
+            inverted: index % 2 == 0,
+            release: "default:96".parse().unwrap(),
+            ..MappingCard::default()
+        }).collect());
+        settings.mapping_cards[3].as_mut().unwrap()[0].slot = Some(117);
+        settings.mapping_cards[3].as_mut().unwrap()[0].link = Some(9);
+        settings.mapping_cards[0] = Some(vec![settings.mapping_cards[3].as_ref().unwrap()[0].clone()]);
+        save(&path, settings.clone()).unwrap();
+        assert_eq!(load(&path).unwrap().unwrap().mapping_cards, settings.mapping_cards);
+
+        std::fs::write(&path, "sensitivity=1\nsmoothing_ms=100\n").unwrap();
+        assert!(load(&path).unwrap().unwrap().mapping_cards.iter().all(Option::is_none));
+        let mut banks = serde_json::to_value(encode_card_banks(&settings.mapping_cards)).unwrap();
+        let mut broken = banks.clone();
+        broken[0][0]["enabled"] = serde_json::json!(false);
+        std::fs::write(&path, format!("sensitivity=1\nsmoothing_ms=100\nmapping_cards={broken}\n")).unwrap();
+        assert!(load(&path).is_err());
+        for (field, value) in [
+            ("source", serde_json::json!("unknown")),
+            ("target", serde_json::json!("cc:128")),
+            ("release", serde_json::json!("default:128")),
+            ("unexpected", serde_json::json!(true)),
+        ] {
+            let old = banks[3][0].clone();
+            banks[3][0][field] = value;
+            std::fs::write(&path, format!("sensitivity=1\nsmoothing_ms=100\nmapping_cards={banks}\n")).unwrap();
+            assert!(load(&path).is_err(), "{field}");
+            banks[3][0] = old;
+        }
+        std::fs::write(&path, "sensitivity=1\nsmoothing_ms=100\nmapping_cards=null\n").unwrap();
+        assert!(load(&path).is_err());
+        std::fs::write(&path, format!("sensitivity=1\nsmoothing_ms=100\nmapping_cards={banks}\nmapping_cards={banks}\n")).unwrap();
+        assert!(load(&path).is_err());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn card_routing_uses_custom_banks_instead_of_replaced_legacy_outputs() {
+        use computharp_core::surface_mapping::{MappingSource, MappingTarget};
+        let mut settings = Settings::default();
+        settings.numpads[0].keys[0] = NumpadBinding::Cc {
+            controller: 11, on: 127, off: 0, toggle: false,
+        };
+        assert!(validate(&settings).is_err());
+        settings.mapping_cards = std::array::from_fn(|_| Some(Vec::new()));
+        assert!(validate(&settings).is_ok());
+        settings.mapping_cards[3] = Some(vec![MappingCard {
+            target: MappingTarget::Midi(OutputDestination::Cc(11)), ..Default::default()
+        }]);
+        assert!(validate(&settings).is_err());
+        settings.mapping_cards[3].as_mut().unwrap()[0].enabled = false;
+        assert!(validate(&settings).is_ok());
+        settings.mapping_cards[0] = Some(vec![MappingCard {
+            source: MappingSource::Area, ..Default::default()
+        }]);
+        assert!(validate(&settings).is_err());
+    }
 
     #[test]
     fn legacy_window_settings_default_and_invalid_sizes_are_rejected() {
@@ -926,6 +1324,67 @@ mod tests {
     }
 
     #[test]
+    fn quantizer_settings_round_trip_default_and_validate() {
+        let directory = std::path::PathBuf::from(format!("quantizer-settings-test-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("settings.conf");
+        std::fs::write(&path, "sensitivity=2\nsmoothing_ms=80\n").unwrap();
+        let old = load(&path).unwrap().unwrap();
+        assert_eq!(old.quantizer, QuantizerSetting::default());
+        assert!(!old.quantizer.enabled);
+        let mut settings = old;
+        settings.quantizer = QuantizerSetting { enabled: true, subdivision: 32, quantize_release: true };
+        save(&path, settings.clone()).unwrap();
+        assert_eq!(load(&path).unwrap().unwrap().quantizer, settings.quantizer);
+        settings.quantizer.subdivision = 12;
+        assert!(save(&path, settings).unwrap_err().contains("quantizer subdivision"));
+        assert_eq!(load(&path).unwrap().unwrap().quantizer.subdivision, 32);
+        std::fs::write(&path, "sensitivity=2\nsmoothing_ms=80\nquantizer={\"enabled\":true,\"subdivision\":3,\"quantize_release\":false}\n").unwrap();
+        assert!(load(&path).unwrap_err().contains("quantizer subdivision"));
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn arpeggiator_settings_round_trip_and_reject_missing_patterns() {
+        let directory = std::env::temp_dir().join(format!("computharp-arp-settings-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("settings.conf");
+        let mut settings = Settings::default();
+        settings.saved_patterns.push(SavedPatternSetting { id: 17, name: "Test".into(), rows: [1, 0, 0, 0, 0] });
+        settings.arpeggiator = ArpeggiatorSetting {
+            clock: "midi".into(), bpm: 142, subdivision: 32, gate: 65,
+            gate_sources: ["x_inverted".into(), "y_inverted".into()], clock_input: MidiInputSetting::Virtual,
+            note_modes: ["literal".into(), "cyclic".into()],
+            selected: [Some(17), Some(17)],
+        };
+        settings.numpads[0].keys[1] = NumpadBinding::Pattern { id: 17 };
+        save(&path, settings.clone()).unwrap();
+        let loaded = load(&path).unwrap().unwrap();
+        assert_eq!(loaded.arpeggiator, settings.arpeggiator);
+        assert_eq!(loaded.arpeggiator.gate_sources().unwrap(), [GateSource::XInverted, GateSource::YInverted]);
+        assert_eq!(loaded.arpeggiator.note_modes().unwrap(), [NoteMode::Literal, NoteMode::Cyclic]);
+        assert_eq!(loaded.deck().effective().0[0].keys[1], NumpadBinding::Pattern { id: 17 });
+        settings.numpads[0].keys[1] = NumpadBinding::Pattern { id: 18 };
+        assert!(save(&path, settings.clone()).is_err());
+        settings.numpads[0].keys[1] = NumpadBinding::Pattern { id: 17 };
+        settings.arpeggiator.selected[1] = Some(18);
+        assert!(save(&path, settings).is_err());
+        assert_eq!(load(&path).unwrap().unwrap().arpeggiator.selected, [Some(17), Some(17)]);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn old_arpeggiator_settings_default_to_literal_and_reject_invalid_modes() {
+        let old = r#"{"clock":"internal","bpm":120,"subdivision":16,"gate":80,"selected":[null,null]}"#;
+        let mut settings: ArpeggiatorSetting = serde_json::from_str(old).unwrap();
+        assert_eq!(settings.note_modes().unwrap(), [NoteMode::Literal; 2]);
+        settings.note_modes[1] = "unknown".into();
+        assert!(settings.config().unwrap_err().contains("Invalid arpeggiator note mode"));
+    }
+
+    #[test]
     fn settings_survive_reopening_and_invalid_files_are_reported() {
         let directory = std::env::temp_dir().join(format!("computharp-settings-{}", std::process::id()));
         std::fs::create_dir(&directory).unwrap();
@@ -998,6 +1457,9 @@ mod tests {
             v_rule: -5,
             row_offsets: [-12, -1, 0, 1, 12],
             saved_layouts: vec![SavedLayoutSetting { name: "My thirds".into(), h_rule: 2, v_rule: 3 }],
+            saved_patterns: vec![SavedPatternSetting {
+                id: 7, name: "Chords".into(), rows: [1, 0, u64::MAX, 1 << 63, 0],
+            }],
             primary_keyboard_device: Some("/dev/input/by-id/keyboard-primary".into()),
             secondary_keyboard_device: Some("/dev/input/by-id/keyboard-secondary".into()),
             ..Settings::default()
@@ -1035,6 +1497,7 @@ mod tests {
         assert_eq!((loaded.h_rule, loaded.v_rule), (-2, -5));
         assert_eq!(loaded.row_offsets, settings.row_offsets);
         assert_eq!(loaded.saved_layouts, settings.saved_layouts);
+        assert_eq!(loaded.saved_patterns, settings.saved_patterns);
         assert_eq!(loaded.primary_keyboard_device, settings.primary_keyboard_device);
         assert_eq!(loaded.secondary_keyboard_device, settings.secondary_keyboard_device);
         for mode in ScaleCodes::ALL {
@@ -1153,6 +1616,10 @@ mod tests {
             "sensitivity=2\nsmoothing_ms=80\nh_rule=1\nh_rule=2",
             "sensitivity=2\nsmoothing_ms=80\nsaved_layouts=[{\"name\":\"bad\",\"h_rule\":0,\"v_rule\":3}]",
             "sensitivity=2\nsmoothing_ms=80\nsaved_layouts=[{\"name\":\"Computharp\",\"h_rule\":2,\"v_rule\":3}]",
+            "sensitivity=2\nsmoothing_ms=80\nsaved_patterns=[{\"id\":0,\"name\":\"A\",\"rows\":[0,0,0,0,0]}]",
+            "sensitivity=2\nsmoothing_ms=80\nsaved_patterns=[{\"id\":1,\"name\":\"A\",\"rows\":[0,0]}]",
+            "sensitivity=2\nsmoothing_ms=80\nsaved_patterns=[{\"id\":1,\"name\":\"A\",\"rows\":[0,0,0,0,0]},{\"id\":1,\"name\":\"B\",\"rows\":[0,0,0,0,0]}]",
+            "sensitivity=2\nsmoothing_ms=80\nsaved_patterns=[]\nsaved_patterns=[]",
             "sensitivity=2\nsmoothing_ms=80\nscale_root=0\nscale_root=1",
             "sensitivity=2\nsmoothing_ms=80\nkeyboard_primary_device=keyboard\nkeyboard_secondary_device=keyboard",
         ] {

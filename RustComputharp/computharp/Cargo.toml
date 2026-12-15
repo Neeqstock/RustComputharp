@@ -17,6 +17,7 @@ serde = { version = "1.0.229", features = ["derive"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 computharp-input-linux = { path = "../computharp-input-linux" }
+libloading = "0.8.9"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 computharp-input-windows = { path = "../computharp-input-windows" }

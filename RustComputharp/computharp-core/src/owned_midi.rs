@@ -15,6 +15,8 @@ impl OwnedMidi {
         Self { inner, source: ControlSource::Touchpad, channels: [1, 1], notes: [[[0; 128]; 16]; 5], multiplayer: false }
     }
 
+    pub(crate) fn source(&self) -> ControlSource { self.source }
+
     fn on(&mut self, owner: u64, note: u8, velocity: u8) {
         let channel = usize::from(self.channels[self.source.index()] - 1);
         let bank = if self.multiplayer || cfg!(target_os = "linux") { self.source.index() + 1 } else { 0 };
@@ -31,9 +33,38 @@ impl OwnedMidi {
         *mask &= !owner;
         if *mask == 0 { self.inner.note_off(note); }
     }
+
+    pub(crate) fn arpeggiator_events(&mut self, player: usize, events: &[crate::arpeggiator::NoteEvent])
+        -> Result<(), &'static str>
+    {
+        let Some(source) = ControlSource::ALL.get(player).copied() else { return Err("Invalid arpeggiator player") };
+        if events.iter().any(|event| match event {
+            crate::arpeggiator::NoteEvent::On { pitch, velocity } => *pitch > 127 || *velocity == 0 || *velocity > 127,
+            crate::arpeggiator::NoteEvent::Off { pitch } => *pitch > 127,
+        }) {
+            return Err("Invalid arpeggiator MIDI note");
+        }
+        if events.is_empty() { return Ok(()); }
+        let previous = self.source;
+        self.set_control_source(source);
+        let owner = 1u64 << (2 * crate::numpad::NUMPAD_KEYS + 1 + player);
+        for event in events {
+            match *event {
+                crate::arpeggiator::NoteEvent::On { pitch, velocity } => self.on(owner, pitch, velocity),
+                crate::arpeggiator::NoteEvent::Off { pitch } => self.off(owner, pitch),
+            }
+        }
+        self.set_control_source(previous);
+        Ok(())
+    }
 }
 
 impl MidiPort for OwnedMidi {
+    fn set_surface_mapping_enabled(&mut self, enabled: bool) { self.inner.set_surface_mapping_enabled(enabled); }
+    fn set_surface_controls(&mut self, controls: &[crate::midi::SurfaceControl]) {
+        self.inner.set_surface_controls(controls);
+    }
+    fn clear_surface_controls(&mut self) { self.inner.clear_surface_controls(); }
     fn numpad_output_choices(&self) -> Vec<String> { self.inner.numpad_output_choices() }
     fn configure_numpad_output(&mut self, player: usize, destination: Option<&str>) -> Result<(), String> {
         self.inner.configure_numpad_output(player, destination)

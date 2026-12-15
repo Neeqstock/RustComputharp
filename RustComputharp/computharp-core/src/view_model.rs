@@ -5,10 +5,39 @@ use crate::music::{AbsNotes, MidiNotes, ScaleCodes};
 use crate::pfp::PfpInputMonitor;
 use crate::midi::OutputMapping;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArpeggiatorEditorView {
+    pub player: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct MappingEditorView {
+    pub page: usize,
+    pub slots: Vec<MappingSlotView>,
+}
+
+#[derive(Debug, Clone)]
+pub struct MappingSlotView {
+    pub key_code: u16,
+    pub name: String,
+    pub enabled: bool,
+    pub selected: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlaybackView {
+    Normal,
+    Arpeggiator { pattern: String },
+    Quantizer { subdivision: u16 },
+}
+
 /// Read-only view of instrument state for GUI rendering.
 /// This is the deep module seam: the GUI depends on this, the core knows nothing about GUI.
 #[derive(Debug, Clone)]
 pub struct ViewModel {
+    pub clock: crate::clock_view::ClockView,
+    pub arpeggiator_editor: Option<ArpeggiatorEditorView>,
+    pub mapping_editor: Option<MappingEditorView>,
     pub primary_keyboard: KeyboardView,
     pub secondary_keyboard: KeyboardView,
     pub keyboard_display: KeyboardDisplay,
@@ -17,6 +46,7 @@ pub struct ViewModel {
     pub scale: Option<ScaleView>,
     pub last_note: Option<MidiNotes>,
     pub bow_mode: BowModeView,
+    pub playback: PlaybackView,
     pub players: Option<[(BowModeView, u8); 2]>,
     pub guitar_voicing: GuitarVoicing,
     pub console: crate::console::ConsoleView,
@@ -64,6 +94,13 @@ pub struct KeyView {
     pub background: RgbaColor,
     pub is_active_key: bool,
     pub is_drone: bool,
+    pub arp_cell: Option<ArpeggiatorCell>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArpeggiatorCell {
+    pub enabled: bool,
+    pub current: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -227,6 +264,15 @@ impl KeyboardLegends {
         Self::French, Self::Spanish, Self::Nordic, Self::Japanese,
     ];
 
+    pub fn shortcut_key(self, letter: u16) -> u16 {
+        match (self, letter) {
+            (Self::French, 0x41) => 0x51,
+            (Self::French, 0x4D) => 0xC0,
+            (Self::French, 0x51) => 0x41,
+            _ => letter,
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Italian => "Italian QWERTY",
@@ -368,6 +414,14 @@ impl std::fmt::Display for BowModeView {
 impl ViewModel {
     pub fn empty() -> Self {
         Self {
+            arpeggiator_editor: None,
+            mapping_editor: None,
+            clock: crate::clock_view::ClockView {
+                source: crate::arpeggiator::ClockSource::Internal,
+                phase: None,
+                meter: Default::default(),
+                state: crate::clock_view::ClockViewState::Waiting,
+            },
             primary_keyboard: KeyboardView {
                 selector_active: false,
                 id: KeyboardId::Primary,
@@ -398,6 +452,7 @@ impl ViewModel {
             scale: None,
             last_note: None,
             bow_mode: BowModeView::Off,
+            playback: PlaybackView::Normal,
             players: None,
             guitar_voicing: GuitarVoicing::default(),
             console: crate::console::ConsoleView {
