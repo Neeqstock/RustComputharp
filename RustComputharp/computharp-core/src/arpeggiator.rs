@@ -90,14 +90,27 @@ pub fn editor_cell(key_code: u16) -> Option<(usize, usize)> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Pattern {
     rows: [u64; ROWS],
+    muted_rows: [u64; ROWS],
 }
 
 impl Pattern {
-    pub fn from_rows(rows: [u64; ROWS]) -> Self { Self { rows } }
+    pub fn from_rows(rows: [u64; ROWS]) -> Self { Self { rows, muted_rows: [0; ROWS] } }
+    pub fn from_rows_and_muted(rows: [u64; ROWS], muted_rows: [u64; ROWS]) -> Self {
+        Self { rows, muted_rows }
+    }
     pub fn rows(self) -> [u64; ROWS] { self.rows }
+    pub fn muted_rows(self) -> [u64; ROWS] { self.muted_rows }
 
     pub fn get(self, row: usize, step: usize) -> Option<bool> {
         (row < ROWS && step < STEPS).then(|| self.rows[row] & (1u64 << step) != 0)
+    }
+
+    pub fn muted(self, row: usize, step: usize) -> Option<bool> {
+        (row < ROWS && step < STEPS).then(|| self.muted_rows[row] & (1u64 << step) != 0)
+    }
+
+    pub fn occupied_steps(self) -> u64 {
+        self.rows.into_iter().chain(self.muted_rows).fold(0, |all, row| all | row)
     }
 }
 
@@ -111,6 +124,9 @@ pub struct SavedPattern {
 pub fn validate_patterns(patterns: &[SavedPattern]) -> Result<(), String> {
     for (index, pattern) in patterns.iter().enumerate() {
         if pattern.id == 0 { return Err("Pattern ID must be nonzero".into()); }
+        if pattern.pattern.rows.iter().zip(pattern.pattern.muted_rows).any(|(row, muted)| row & muted != 0) {
+            return Err(format!("Pattern '{}' has overlapping muted and active notes", pattern.name));
+        }
         if pattern.name.trim().is_empty() || pattern.name.trim() != pattern.name
             || pattern.name.chars().count() > 40 || pattern.name.chars().any(char::is_control)
         {
@@ -130,24 +146,29 @@ pub fn validate_patterns(patterns: &[SavedPattern]) -> Result<(), String> {
 pub struct PatternEdit {
     saved: SavedPattern,
     live: Pattern,
+    name: String,
 }
 
 impl PatternEdit {
     pub fn new(saved: SavedPattern) -> Result<Self, String> {
         validate_patterns(std::slice::from_ref(&saved))?;
-        Ok(Self { live: saved.pattern, saved })
+        Ok(Self { live: saved.pattern, name: saved.name.clone(), saved })
     }
 
     pub fn id(&self) -> u64 { self.saved.id }
-    pub fn name(&self) -> &str { &self.saved.name }
+    pub fn name(&self) -> &str { &self.name }
     pub fn persisted(&self) -> &SavedPattern { &self.saved }
     pub fn live(&self) -> Pattern { self.live }
-    pub fn is_dirty(&self) -> bool { self.live != self.saved.pattern }
+    pub fn is_dirty(&self) -> bool { self.live != self.saved.pattern || self.name != self.saved.name }
+    pub fn rename(&mut self, name: String) { self.name = name; }
     pub fn toggle(&mut self, row: usize, step: usize) -> Result<bool, &'static str> {
         self.live.toggle(row, step)
     }
+    pub fn toggle_mute(&mut self, row: usize, step: usize) -> Result<(), &'static str> {
+        self.live.toggle_mute(row, step)
+    }
     pub fn pending_save(&self) -> SavedPattern {
-        SavedPattern { pattern: self.live, ..self.saved.clone() }
+        SavedPattern { pattern: self.live, name: self.name.clone(), ..self.saved.clone() }
     }
     pub fn persist(&mut self, write: impl FnOnce(&SavedPattern) -> Result<(), String>) -> Result<(), String> {
         let snapshot = self.pending_save();
@@ -160,7 +181,7 @@ impl PatternEdit {
         self.saved = persisted.clone();
         Ok(())
     }
-    pub fn discard(&mut self) { self.live = self.saved.pattern; }
+    pub fn discard(&mut self) { self.live = self.saved.pattern; self.name = self.saved.name.clone(); }
 }
 
 #[derive(Debug)]
@@ -185,13 +206,21 @@ impl PatternEditor {
 
     /// Returns whether the key belongs to the editor grid.
     pub fn key(&mut self, keyboard: usize, code: u16, down: bool) -> Result<bool, &'static str> {
+        self.key_with_selector(keyboard, code, down, false)
+    }
+
+    pub fn key_with_selector(&mut self, keyboard: usize, code: u16, down: bool, selector: bool) -> Result<bool, &'static str> {
         if keyboard >= 2 { return Err("Invalid keyboard"); }
         let Some((row, column)) = editor_cell(code) else { return Ok(false) };
         let key = (keyboard, code);
         if down {
             if !self.held.contains(&key) {
                 self.held.push(key);
-                self.edit.toggle(row, self.offset + column)?;
+                if selector {
+                    self.edit.toggle_mute(row, self.offset + column)?;
+                } else {
+                    self.edit.toggle(row, self.offset + column)?;
+                }
             }
         } else {
             self.held.retain(|held| *held != key);
@@ -280,13 +309,30 @@ impl EditorSession {
 impl Pattern {
     pub fn toggle(&mut self, row: usize, step: usize) -> Result<bool, &'static str> {
         if row >= ROWS || step >= STEPS { return Err("Pattern cell is out of bounds"); }
-        self.rows[row] ^= 1u64 << step;
-        Ok(self.rows[row] & (1u64 << step) != 0)
+        let bit = 1u64 << step;
+        if self.muted_rows[row] & bit != 0 {
+            self.muted_rows[row] &= !bit;
+        } else {
+            self.rows[row] ^= bit;
+        }
+        Ok(self.rows[row] & bit != 0)
+    }
+
+    pub fn toggle_mute(&mut self, row: usize, step: usize) -> Result<(), &'static str> {
+        if row >= ROWS || step >= STEPS { return Err("Pattern cell is out of bounds"); }
+        let bit = 1u64 << step;
+        if self.muted_rows[row] & bit != 0 {
+            self.muted_rows[row] &= !bit;
+            self.rows[row] |= bit;
+        } else {
+            self.rows[row] &= !bit;
+            self.muted_rows[row] |= bit;
+        }
+        Ok(())
     }
 
     pub fn len(self) -> usize {
-        let occupied = self.rows.into_iter().fold(0, |all, row| all | row);
-        STEPS - occupied.leading_zeros() as usize
+        STEPS - self.occupied_steps().leading_zeros() as usize
     }
 
     pub fn is_empty(self) -> bool { self.len() == 0 }
@@ -500,8 +546,9 @@ impl Player {
         let step = index % pattern.len();
         self.active_step = Some(step);
         if touch_active {
-            let notes: Vec<_> = self.drone.iter().chain(self.held.iter()
+            let mut notes: Vec<_> = self.drone.iter().chain(self.held.iter()
                 .filter(|held| !self.drone.iter().any(|drone| drone.pitch == held.pitch))).copied().collect();
+            notes.sort_by_key(|note| note.pitch);
             for row in 0..ROWS {
                 let note = match self.note_mode {
                     NoteMode::Literal => notes.get(row),
@@ -535,6 +582,33 @@ mod tests {
 
     fn note(key: u16) -> HeldNote {
         HeldNote { key, pitch: key as u8, velocity: 100 }
+    }
+
+    #[test]
+    fn muted_cells_extend_the_loop_without_sounding_and_toggle_independently() {
+        let mut pattern = Pattern::from_rows([1, 0, 0, 0, 0]);
+        pattern.toggle_mute(0, 3).unwrap();
+        assert_eq!(pattern.len(), 4);
+        assert_eq!(pattern.muted(0, 3), Some(true));
+        let mut player = Player::default();
+        player.press(note(60)).unwrap();
+        let duration = Duration::from_millis(100);
+        assert_eq!(player.step(pattern, 0, Duration::ZERO, duration, 100, true).unwrap(),
+            [NoteEvent::On { pitch: 60, velocity: 100 }]);
+        assert_eq!(player.step(pattern, 3, duration, duration, 100, true).unwrap(),
+            [NoteEvent::Off { pitch: 60 }]);
+        assert_eq!(player.active_step(), Some(3));
+        assert_eq!(player.step(pattern, 4, duration * 2, duration, 100, true).unwrap(),
+            [NoteEvent::On { pitch: 60, velocity: 100 }]);
+        pattern.toggle_mute(0, 0).unwrap();
+        assert_eq!(pattern.get(0, 0), Some(false));
+        pattern.toggle_mute(0, 0).unwrap();
+        assert_eq!(pattern.get(0, 0), Some(true));
+        pattern.toggle(0, 3).unwrap();
+        assert_eq!(pattern.muted(0, 3), Some(false));
+        assert_eq!(pattern.len(), 1);
+        assert!(pattern.toggle_mute(ROWS, 0).is_err());
+        assert!(pattern.toggle_mute(0, STEPS).is_err());
     }
 
     #[test]
@@ -642,7 +716,7 @@ mod tests {
     }
 
     #[test]
-    fn held_order_chords_releases_and_gate_are_deterministic() {
+    fn pitch_order_chords_releases_and_gate_are_deterministic() {
         let mut player = Player::default();
         let mut pattern = Pattern::default();
         for row in 0..5 { pattern.toggle(row, 0).unwrap(); }
@@ -658,6 +732,50 @@ mod tests {
         assert_eq!(next, [60, 62, 63, 64, 65].map(|pitch| NoteEvent::On { pitch, velocity: 100 }));
         assert_eq!(player.clear().len(), 5);
         assert!(player.stop().is_empty());
+    }
+
+    #[test]
+    fn editor_rows_follow_pitch_regardless_of_press_order() {
+        let mut player = Player::default();
+        for pitch in [67, 60, 72, 64] { player.press(note(pitch)).unwrap(); }
+        let pattern = Pattern::from_rows([0b0001010000, 0b1010000000, 0, 0b0000001011, 0]);
+        let expected = [Some(72), Some(72), None, Some(72), Some(60),
+            None, Some(60), Some(64), None, Some(64)];
+        for (index, pitch) in expected.into_iter().enumerate() {
+            let events = player.step(pattern, index, Duration::from_secs(index as u64),
+                Duration::from_secs(1), 80, true).unwrap();
+            let actual: Vec<_> = events.into_iter().filter_map(|event| match event {
+                NoteEvent::On { pitch, .. } => Some(pitch),
+                NoteEvent::Off { .. } => None,
+            }).collect();
+            assert_eq!(actual, pitch.into_iter().collect::<Vec<_>>(), "step {index}");
+        }
+    }
+
+    #[test]
+    fn rows_resort_after_retuning_release_and_with_drone_in_cyclic_mode() {
+        let mut player = Player::default();
+        player.press(HeldNote { key: 1, pitch: 72, velocity: 80 }).unwrap();
+        player.latch_drone();
+        player.release(1);
+        player.press(HeldNote { key: 2, pitch: 64, velocity: 90 }).unwrap();
+        player.press(HeldNote { key: 3, pitch: 60, velocity: 100 }).unwrap();
+        player.set_note_mode(NoteMode::Cyclic);
+        let pattern = Pattern::from_rows([1, 2, 4, 8, 16]);
+        let step = |player: &mut Player, index| {
+            player.stop();
+            player.step(pattern, index, Duration::ZERO, Duration::from_secs(1), 80, true).unwrap()
+        };
+        for (row, pitch, velocity) in [(0, 60, 100), (1, 64, 90), (2, 72, 80),
+            (3, 60, 100), (4, 64, 90)] {
+            assert_eq!(step(&mut player, row), [NoteEvent::On { pitch, velocity }]);
+        }
+        player.update(HeldNote { key: 3, pitch: 76, velocity: 100 }).unwrap();
+        assert_eq!(step(&mut player, 0), [NoteEvent::On { pitch: 64, velocity: 90 }]);
+        assert_eq!(step(&mut player, 2), [NoteEvent::On { pitch: 76, velocity: 100 }]);
+        player.release(2);
+        assert_eq!(step(&mut player, 0), [NoteEvent::On { pitch: 72, velocity: 80 }]);
+        assert_eq!(step(&mut player, 2), [NoteEvent::On { pitch: 72, velocity: 80 }]);
     }
 
     #[test]

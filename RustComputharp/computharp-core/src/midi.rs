@@ -24,6 +24,7 @@ pub struct SurfaceControl {
     pub destination: OutputDestination,
     pub value: u8,
     pub active: bool,
+    pub source: crate::view_model::ControlSource,
 }
 
 /// Trait for MIDI output ports.

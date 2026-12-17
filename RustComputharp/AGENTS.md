@@ -32,12 +32,23 @@ repository or stage the ignored reference files.
   Device hotplug currently requires restart.
 - Keyboard mode is direct fixed-velocity polyphony. The internal `Off` variant
   retains its historical name; its visible name is Keyboard.
-- Four modes: Keyboard, Bow, Pad, Guitar. PMP/touchpad share normalized processing
-  with independent gesture states and per-source/per-mode output banks.
+- Shared mapping banks own note modes and cards; solo, KB1 and KB2 select
+  banks independently. Defaults are Piano, Guitar, Pad, Pad Hold and Bow.
+  Bow uses Pad note behavior with onset Y velocity and swipe-speed pressure.
+  PMP/touchpad share normalized processing with independent gesture states.
+  Cards use explicit physical sources; KB2 interprets Touchpad sources as PMP.
   Both can be active; shared MIDI destinations follow the latest actual contact
   onset, restoring the other active source's cached value on release.
   Axis inversions are independent per source and persistent.
   No extra per-contact notes or automatic primary-contact handoff.
+- The saved Touchpad/PMP swap exchanges mapping roles only in singleplayer;
+  physical parsers, axis inversions, input plots and MIDI port selections stay
+  physical. Multiplayer ignores the preference without clearing it.
+- Menu (Apps) + I/M/A/Q selects Instrument/Mapping/Arpeggiator/Clock.
+  Menu + F/W/D/T/B controls fullscreen/frame/multitouch/transparency/background
+  capture. Modifiers belong to the originating keyboard. Do not revive AltGr
+  view shortcuts, F11/F12 aliases or the former SEL window/capture bindings.
+  Mapping bank shortcuts display Map > / Map <, not MIDI Bank labels.
 - Optional multiplayer routes KB1/touchpad and KB2/PMP to distinct MIDI
   outputs and channels and independent play modes, modifiers, drones and note state.
   Scale and H/V remain shared.
@@ -45,11 +56,12 @@ repository or stage the ignored reference files.
   two existing destinations. Route delayed controller messages by their
   originating player, and silence old outputs before changing routing.
 - Two touchpad contacts drive clipped normalized distance; three or more drive
-  convex-hull area instead. Both have dedicated per-mode MIDI routes, default
-  Disabled, and share the output guard. Per-mode release behavior independently
+  convex-hull area instead. Mapping cards route these sources through the output
+  guard; default banks have no distance/area cards. Card release behavior independently
   holds each value or sends its saved 0-127 default on last-finger lift.
   Focus suspension preserves area/distance rather than invoking controller panic.
-  PMP does not provide these sources. Old settings/presets default them to Disabled.
+  PMP can supply distance/area through optional CCs and a finger-count CC;
+  old settings/presets default those input CCs to Disabled.
 - Guitar uses last-held-key priority/fallback per physical keyboard row.
   Empty rows stop immediately; only explicitly latched Drone notes sustain.
 - Backspace/TOUCH is a virtual note gate in Bow/Pad/Guitar: velocity 127,
@@ -77,14 +89,14 @@ repository or stage the ignored reference files.
   confirms; 0/Backspace goes back; Esc cancels a text prompt or closes.
   Keep numbered menus within the ten numpad shortcuts (1-9 and 0); use submenus
   for additional controls. Surface mapping cards own their release settings.
-- Scale-root shortcuts retain scale type. Numpad +/- cycles the type. Musical
+- Scale-root shortcuts retain scale type. SEL + numpad +/- cycles the originating
+  player's mapping banks in instrument and editor views. Musical
   H/V and five row pitch offsets are shared by both keyboards; H/V exclude zero.
   Offsets are -12..12 and default to zero; named presets reset them to zero.
   Ctrl+Shift+numpad +/- cycles built-in and saved H/V layouts without changing
   scale or row offsets, repeating while held, or latching a drone on Ctrl release.
   Music > 7 saves named H/V pairs; preserve the saved library on General reset.
-  Scale shortcuts show the selected scale list in the closed-console context.
-- Enter + BOW cycles play modes; Enter + number selects the note's scale root
+- Enter + BOW cycles mapping banks; Enter + number selects the note's scale root
   without altering H/V. Space is a momentary octave pedal (per player in multiplayer) and must
   reconcile held notes on transitions, including overlapping pitches.
 - MUSIC retains the last effective note key pressed, ignoring menu/selectors.

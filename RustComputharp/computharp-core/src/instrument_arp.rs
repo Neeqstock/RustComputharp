@@ -14,6 +14,8 @@ pub(crate) struct ArpConsoleContext {
     screen: crate::console::ConsoleScreen,
     cursor: usize,
     active: bool,
+    player: usize,
+    pattern_cursor: usize,
 }
 
 pub struct ArpEditor {
@@ -31,12 +33,42 @@ impl Instrument {
         &mut self, id: KeyboardId, code: u16, state: KeyPressState, selector: bool,
     ) -> bool {
         let legends = self.keyboard_display.legends;
+        if id != KeyboardId::NaK && !selector && !self.console_editing()
+            && self.arpeggiator_editor_pending().is_none()
+            && matches!(code, 0x6B | 0x6D)
+            && self.find_key(id, 0x5D).is_some_and(|(_, _, old)| old == KeyPressState::Down)
+        {
+            if state != KeyPressState::Down { return false; }
+            if !self.find_key(id, code).is_some_and(|(_, _, old)| old == KeyPressState::Up) { return true; }
+            self.shortcut_keys.push((id, code));
+            self.set_key_state(id, code, state);
+            self.cycle_scale_type(if code == 0x6B { 1 } else { -1 });
+            self.preview_scale_shortcut();
+            self.console.events.push(crate::console::ConsoleEvent::SettingsChanged);
+            return true;
+        }
+        if id != KeyboardId::NaK && !selector && !self.console_editing()
+            && (0x70..=0x7B).contains(&code)
+            && self.find_key(id, 0x5D).is_some_and(|(_, _, old)| old == KeyPressState::Down)
+        {
+            if state != KeyPressState::Down { return false; }
+            if !self.find_key(id, code).is_some_and(|(_, _, old)| old == KeyPressState::Up) { return true; }
+            self.shortcut_keys.push((id, code));
+            self.set_key_state(id, code, state);
+            let player = usize::from(id == KeyboardId::Secondary);
+            let index = usize::from(code - 0x70);
+            let result = self.saved_patterns.get(index).map(|pattern| pattern.id)
+                .ok_or_else(|| format!("No saved arpeggio in slot {}", index + 1))
+                .and_then(|pattern| self.select_arpeggiator_pattern(player, pattern).map(|_| ()));
+            if let Err(error) = result { eprintln!("{error}"); self.set_console_message(Some(error)); }
+            return true;
+        }
         let instrument_key = legends.shortcut_key(0x49);
         let mapping_key = legends.shortcut_key(0x4D);
         let arp_key = legends.shortcut_key(0x41);
         if id == KeyboardId::NaK || selector || self.console_editing()
-            || ![instrument_key, mapping_key, arp_key].contains(&code)
-            || !self.find_key(id, 0xA5).is_some_and(|(_, _, old)| old == KeyPressState::Down)
+            || ![instrument_key, mapping_key, arp_key, legends.shortcut_key(0x51), legends.shortcut_key(0x44)].contains(&code)
+            || !self.find_key(id, 0x5D).is_some_and(|(_, _, old)| old == KeyPressState::Down)
         {
             return false;
         }
@@ -50,6 +82,18 @@ impl Instrument {
             Err("A pattern save is in progress".into())
         } else {
             match code {
+                key if key == legends.shortcut_key(0x51) => {
+                    self.open_clock_menu();
+                    Ok(())
+                }
+                key if key == legends.shortcut_key(0x44) => {
+                    let player = usize::from(id == KeyboardId::Secondary);
+                    let enabled = !self.multitouch_enabled()[player];
+                    self.set_multitouch_enabled(player, enabled).map(|()| {
+                        self.preview_multitouch(player, enabled);
+                        self.console.events.push(crate::console::ConsoleEvent::SettingsChanged);
+                    })
+                }
                 key if key == instrument_key && self.arpeggiator_editor_open() =>
                     self.request_arpeggiator_transition(EditorTransition::Instrument).map(|_| ()),
                 key if key == instrument_key => {
@@ -91,39 +135,13 @@ impl Instrument {
     ) -> bool {
         if id == KeyboardId::NaK { return false; }
         let down = state == KeyPressState::Down;
-        let altgr = self.find_key(id, 0xA5).is_some_and(|(_, _, old)| old == KeyPressState::Down);
-        if !self.console_editing() && altgr && code == self.keyboard_display.legends.shortcut_key(0x51) && down
-            && self.find_key(id, code).is_some_and(|(_, _, old)| old == KeyPressState::Up)
-        {
-            self.shortcut_keys.push((id, code));
-            self.set_key_state(id, code, state);
-            self.open_clock_menu();
-            return true;
-        }
         if !self.console_editing() && self.arpeggiator_editor_pending().is_none()
-            && ((selector && code == 0xA2) || (!selector && altgr && matches!(code, 0x7A | 0x7B)))
+            && selector && code == 0xA2
         {
             if down && self.find_key(id, code).is_some_and(|(_, _, old)| old == KeyPressState::Up) {
                 self.shortcut_keys.push((id, code));
                 self.set_key_state(id, code, state);
-                let result = match code {
-                    0x7A if self.arpeggiator_editor_open() => {
-                        // A pending save keeps play focus for the numpad prompt; the
-                        // context is restored when the transition is applied.
-                        let result = self.request_arpeggiator_transition(EditorTransition::Close);
-                        if result == Ok(false) { self.set_console_active(false); }
-                        result.map(|_| ())
-                    }
-                    0x7A => { self.set_console_active(false); Ok(()) }
-                    0x7B if !self.arpeggiator_editor_open() => {
-                        let result = self.open_arpeggiator_editor(self.console.arp_player);
-                        if result.is_ok() { self.set_console_active(false); }
-                        result
-                    }
-                    0x7B => { self.set_console_active(false); Ok(()) }
-                    0xA2 => self.cycle_live_playback(),
-                    _ => Ok(()),
-                };
+                let result = self.cycle_live_playback();
                 if let Err(error) = result {
                     eprintln!("{error}");
                     self.set_console_message(Some(error));
@@ -189,11 +207,9 @@ impl Instrument {
             return true;
         }
         if crate::arpeggiator::editor_cell(code).is_some() {
-            if !selector || !down {
-                if let Err(error) = self.arpeggiator_editor_key(keyboard, code, down) {
-                    eprintln!("{error}");
-                    self.set_console_message(Some(error));
-                }
+            if let Err(error) = self.arpeggiator_editor_key_with_selector(keyboard, code, down, selector) {
+                eprintln!("{error}");
+                self.set_console_message(Some(error));
             }
             self.set_key_state(id, code, state);
             if !down { self.selector_keys.retain(|key| *key != (id, code)); }
@@ -219,6 +235,7 @@ impl Instrument {
         let step = editor.session.editor().offset() + column;
         Some(crate::view_model::ArpeggiatorCell {
             enabled: editor.session.editor().edit().live().get(row, step)?,
+            muted: editor.session.editor().edit().live().muted(row, step)?,
             current: self.arpeggiator_position(editor.player) == Some(step),
         })
     }
@@ -231,7 +248,7 @@ impl Instrument {
             format!("KB{}: {}{}", editor.player + 1, edit.name(), if session.is_dirty() { " *" } else { "" }),
             format!("Steps {}-{}", session.editor().offset() + 1, session.editor().offset() + 10),
         ];
-        entries.push("Auto-save; AltGr+I instrument".into());
+        entries.push("Auto-save; MENU+I instrument".into());
         entries.push("Left/Right: scroll".into());
         Some(crate::console::ConsolePreview { title: "ARPEGGIATOR".into(), entries, selected: 0 })
     }
@@ -535,6 +552,7 @@ impl Instrument {
         self.arp_pattern_ids[player] = Some(saved.id);
         let context = self.enter_arpeggiator_context();
         self.arp_editor = Some(ArpEditor { player, session, context });
+        self.console.arp_player = player;
         if creating {
             self.console.events.push(crate::console::ConsoleEvent::SaveArpeggiator { resolve_transition: false });
         }
@@ -544,13 +562,47 @@ impl Instrument {
     pub fn arpeggiator_editor_open(&self) -> bool { self.arp_editor.is_some() }
 
     pub fn arpeggiator_editor_view(&self) -> Option<crate::view_model::ArpeggiatorEditorView> {
-        self.arp_editor.as_ref().map(|editor| crate::view_model::ArpeggiatorEditorView { player: editor.player })
+        self.arp_editor.as_ref().map(|editor| {
+            let edit = editor.session.editor().edit();
+            let pattern = edit.live();
+            let offset = editor.session.editor().offset();
+            let occupied = pattern.occupied_steps();
+            let clock = self.clock_view_at(Instant::now());
+            crate::view_model::ArpeggiatorEditorView {
+                player: editor.player, name: edit.name().into(), offset, length: pattern.len(),
+                hidden_left: occupied & ((1u64 << offset) - 1) != 0,
+                hidden_right: offset + crate::arpeggiator::WINDOW_STEPS < crate::arpeggiator::STEPS
+                    && occupied >> (offset + crate::arpeggiator::WINDOW_STEPS) != 0,
+                subdivision: self.arp_config.subdivision,
+                meter: if clock.source == ClockSource::Jack { clock.meter } else { self.clock_meter() },
+            }
+        })
+    }
+
+    pub fn rename_arpeggiator_pattern(&mut self, player: usize, name: String) -> Result<(), String> {
+        let id = self.arpeggiator_pattern_id(player).ok_or("No pattern selected")?;
+        let mut patterns = self.saved_patterns.clone();
+        let pattern = patterns.iter_mut().find(|pattern| pattern.id == id).ok_or("Pattern is not saved")?;
+        pattern.name = name.clone();
+        crate::arpeggiator::validate_patterns(&patterns)?;
+        if let Some(editor) = &mut self.arp_editor {
+            if editor.session.editor().edit().id() != id {
+                return Err("Select this pattern in the editor first".into());
+            }
+            editor.session.editor_mut().edit_mut().rename(name);
+            self.console.events.push(crate::console::ConsoleEvent::SaveArpeggiator { resolve_transition: false });
+        } else {
+            self.saved_patterns = patterns;
+            self.console.events.push(crate::console::ConsoleEvent::SettingsChanged);
+        }
+        Ok(())
     }
 
     /// Snapshots the console once and selects the Arpeggiator panel.
     fn enter_arpeggiator_context(&mut self) -> ArpConsoleContext {
         let context = ArpConsoleContext {
             screen: self.console.screen, cursor: self.console.cursor, active: self.console.active,
+            player: self.console.arp_player, pattern_cursor: self.console.arp_pattern_cursor,
         };
         self.console.screen = crate::console::ConsoleScreen::Arpeggiator;
         self.console.cursor = 0;
@@ -562,6 +614,8 @@ impl Instrument {
         self.set_console_active(context.active);
         self.console.screen = context.screen;
         self.console.cursor = context.cursor;
+        self.console.arp_player = context.player;
+        self.console.arp_pattern_cursor = context.pattern_cursor;
         self.set_console_message(None);
     }
 
@@ -600,6 +654,7 @@ impl Instrument {
         self.arp_pattern_ids[player] = Some(saved.id);
         let context = self.enter_arpeggiator_context();
         self.arp_editor = Some(ArpEditor { player, session, context });
+        self.console.arp_player = player;
         self.console.events.push(crate::console::ConsoleEvent::SaveArpeggiator { resolve_transition: false });
         Ok(())
     }
@@ -622,10 +677,14 @@ impl Instrument {
     }
 
     pub fn arpeggiator_editor_key(&mut self, keyboard: usize, code: u16, down: bool) -> Result<bool, String> {
+        self.arpeggiator_editor_key_with_selector(keyboard, code, down, false)
+    }
+
+    fn arpeggiator_editor_key_with_selector(&mut self, keyboard: usize, code: u16, down: bool, selector: bool) -> Result<bool, String> {
         let Some(editor) = &mut self.arp_editor else { return Ok(false) };
         if down && editor.session.pending().is_some() { return Ok(false); }
         let previous = editor.session.editor().edit().live();
-        let handled = editor.session.editor_mut().key(keyboard, code, down).map_err(str::to_string)?;
+        let handled = editor.session.editor_mut().key_with_selector(keyboard, code, down, selector).map_err(str::to_string)?;
         let current = editor.session.editor().edit().live();
         let player = editor.player;
         if current != previous {
@@ -708,6 +767,9 @@ impl Instrument {
                 self.set_arpeggiator_pattern(player, saved.pattern, true)?;
                 self.arp_pattern_ids[player] = Some(pattern_id);
                 self.arp_editor = Some(ArpEditor { player, session, context });
+                self.console.arp_player = player;
+                self.console.arp_pattern_cursor = self.saved_patterns.iter()
+                    .position(|pattern| pattern.id == pattern_id).expect("selected pattern");
                 self.console.events.push(crate::console::ConsoleEvent::SettingsChanged);
             }
         }

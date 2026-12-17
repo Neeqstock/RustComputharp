@@ -487,10 +487,11 @@ impl Instrument {
 
     pub fn set_numpad_deck(&mut self, deck: NumpadDeck) -> Result<(), String> {
         deck.validate_patterns(self.saved_patterns())?;
-        crate::surface_mapping::validate_card_routing(&self.mapping_card_banks(), &deck,
+        let banks = self.effective_mapping_card_banks(self.multiplayer_enabled());
+        crate::surface_mapping::validate_card_routing(&banks, &deck,
             self.multiplayer_enabled() || cfg!(target_os = "linux"),
             self.numpad_keyboard_channels(self.multiplayer_enabled()), &self.numpad.routes)?;
-        validate_deck_routing(&deck, crate::surface_mapping::legacy_mappings(self.output_mappings(), &self.mapping_card_banks()), self.multiplayer_enabled() || cfg!(target_os = "linux"),
+        validate_deck_routing(&deck, crate::surface_mapping::legacy_mappings(self.output_mappings(), &banks), self.multiplayer_enabled() || cfg!(target_os = "linux"),
             self.numpad_keyboard_channels(self.multiplayer_enabled()), &self.numpad.routes)?;
         let (configs, appearance) = deck.effective();
         for player in 0..2 {
@@ -615,10 +616,11 @@ impl Instrument {
         if self.numpad.routes[player] == route { return Ok(()); }
         let mut routes = self.numpad.routes.clone();
         routes[player] = route.clone();
-        crate::surface_mapping::validate_card_routing(&self.mapping_card_banks(), &self.numpad.deck,
+        let banks = self.effective_mapping_card_banks(self.multiplayer_enabled());
+        crate::surface_mapping::validate_card_routing(&banks, &self.numpad.deck,
             self.multiplayer_enabled() || cfg!(target_os = "linux"),
             self.numpad_keyboard_channels(self.multiplayer_enabled()), &routes)?;
-        validate_deck_routing(&self.numpad.deck, crate::surface_mapping::legacy_mappings(self.output_mappings(), &self.mapping_card_banks()), self.multiplayer_enabled() || cfg!(target_os = "linux"),
+        validate_deck_routing(&self.numpad.deck, crate::surface_mapping::legacy_mappings(self.output_mappings(), &banks), self.multiplayer_enabled() || cfg!(target_os = "linux"),
             self.numpad_keyboard_channels(self.multiplayer_enabled()), &routes)?;
         self.reset_numpad_player(player);
         if self.numpad.routes[player].destination != route.destination {
@@ -673,10 +675,11 @@ impl Instrument {
                 target.cc_events[key] = configs[player].cc_events[key];
             }
         }
-        crate::surface_mapping::validate_card_routing(&self.mapping_card_banks(), &deck,
+        let banks = self.effective_mapping_card_banks(multiplayer);
+        crate::surface_mapping::validate_card_routing(&banks, &deck,
             multiplayer || cfg!(target_os = "linux"), self.numpad_keyboard_channels(multiplayer),
             &self.numpad.routes)?;
-        validate_deck_routing(&deck, crate::surface_mapping::legacy_mappings(mappings, &self.mapping_card_banks()), multiplayer || cfg!(target_os = "linux"),
+        validate_deck_routing(&deck, crate::surface_mapping::legacy_mappings(mappings, &banks), multiplayer || cfg!(target_os = "linux"),
             self.numpad_keyboard_channels(multiplayer),
             &self.numpad.routes)
     }

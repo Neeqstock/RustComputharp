@@ -8,7 +8,7 @@ use computharp_core::music::{AbsNotes, ScaleCodes};
 use computharp_core::layout::{validate_rules, validate_row_offsets, ROW_COUNT};
 use computharp_core::arpeggiator::{ArpeggiatorConfig, ClockSource, GateSource, NoteMode};
 use computharp_core::quantizer::QuantizerConfig;
-use computharp_core::surface_mapping::{MappingCard, validate_cards};
+use computharp_core::surface_mapping::{MappingBank, MappingCard, MappingLibrary, validate_cards};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
@@ -37,10 +37,12 @@ pub struct Settings {
     pub window: WindowSettings,
     pub touchpad: TouchpadSettings,
     pub multitouch_enabled: [bool; 2],
+    pub surface_sources_swapped: bool,
     pub expression_hz: u16,
     pub pfp_mappings: [PfpConfig; 4],
     pub output_mappings: [OutputMapping; 8],
     pub mapping_cards: [Option<Vec<MappingCard>>; 8],
+    pub mapping_library: MappingLibrary,
     pub axis_inversions: [AxisInversion; 2],
     pub guitar_voicing: GuitarVoicing,
     pub x_output: bool,
@@ -140,6 +142,48 @@ impl TryFrom<MappingCardSetting> for MappingCard {
 
 pub(crate) type CardBankSettings = [Option<Vec<MappingCardSetting>>; 8];
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MappingLibrarySetting {
+    banks: Vec<MappingBankSetting>,
+    selected: [u64; 3],
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MappingBankSetting {
+    id: u64,
+    name: String,
+    note_mode: String,
+    cards: Vec<MappingCardSetting>,
+}
+
+impl From<&MappingLibrary> for MappingLibrarySetting {
+    fn from(library: &MappingLibrary) -> Self {
+        Self {
+            banks: library.banks.iter().map(|bank| MappingBankSetting {
+                id: bank.id, name: bank.name.clone(), note_mode: bank.note_mode.key().into(),
+                cards: bank.cards.iter().map(Into::into).collect(),
+            }).collect(),
+            selected: library.selected,
+        }
+    }
+}
+
+impl TryFrom<MappingLibrarySetting> for MappingLibrary {
+    type Error = String;
+    fn try_from(value: MappingLibrarySetting) -> Result<Self, String> {
+        let banks = value.banks.into_iter().map(|bank| Ok(MappingBank {
+            id: bank.id, name: bank.name,
+            note_mode: BowModeView::from_key(&bank.note_mode).ok_or("Invalid bank note mode")?,
+            cards: bank.cards.into_iter().map(TryInto::try_into).collect::<Result<_, _>>()?,
+        })).collect::<Result<_, String>>()?;
+        let library = Self { banks, selected: value.selected };
+        library.validate()?;
+        Ok(library)
+    }
+}
+
 pub(crate) fn encode_card_banks(banks: &[Option<Vec<MappingCard>>; 8]) -> CardBankSettings {
     std::array::from_fn(|index| banks[index].as_ref()
         .map(|cards| cards.iter().map(Into::into).collect()))
@@ -166,6 +210,8 @@ pub struct SavedPatternSetting {
     pub id: u64,
     pub name: String,
     pub rows: [u64; computharp_core::arpeggiator::ROWS],
+    #[serde(default)]
+    pub muted_rows: [u64; computharp_core::arpeggiator::ROWS],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -286,13 +332,14 @@ impl ArpeggiatorSetting {
 
 impl From<computharp_core::arpeggiator::SavedPattern> for SavedPatternSetting {
     fn from(value: computharp_core::arpeggiator::SavedPattern) -> Self {
-        Self { id: value.id, name: value.name, rows: value.pattern.rows() }
+        Self { id: value.id, name: value.name, rows: value.pattern.rows(), muted_rows: value.pattern.muted_rows() }
     }
 }
 
 impl From<SavedPatternSetting> for computharp_core::arpeggiator::SavedPattern {
     fn from(value: SavedPatternSetting) -> Self {
-        Self { id: value.id, name: value.name, pattern: computharp_core::arpeggiator::Pattern::from_rows(value.rows) }
+        Self { id: value.id, name: value.name, pattern:
+            computharp_core::arpeggiator::Pattern::from_rows_and_muted(value.rows, value.muted_rows) }
     }
 }
 
@@ -490,10 +537,12 @@ impl Default for Settings {
             window: WindowSettings::default(),
             touchpad: TouchpadSettings::default(),
             multitouch_enabled: [true; 2],
+            surface_sources_swapped: false,
             expression_hz: DEFAULT_EXPRESSION_HZ,
             pfp_mappings: [PfpConfig::default(); 4],
             output_mappings: [OutputMapping::default(); 8],
             mapping_cards: Default::default(),
+            mapping_library: Default::default(),
             axis_inversions: [AxisInversion::default(); 2],
             guitar_voicing: GuitarVoicing::default(),
             x_output: true,
@@ -526,6 +575,23 @@ impl Default for Settings {
     }
 }
 
+impl Settings {
+    pub(crate) fn migrated_mapping_library(&self) -> MappingLibrary {
+        let mut library = self.mapping_library.clone();
+        if library == MappingLibrary::default() {
+            let id = |mode| match mode {
+                BowModeView::Off => 1,
+                BowModeView::Guitar => 2,
+                BowModeView::Pad => 3,
+                BowModeView::PadHold => 4,
+                BowModeView::Bow => 5,
+            };
+            library.selected = [id(self.solo_mode), id(self.player_modes[0]), id(self.player_modes[1])];
+        }
+        library
+    }
+}
+
 pub fn path() -> Result<PathBuf, String> {
     #[cfg(target_os = "linux")]
     let base = std::env::var_os("XDG_CONFIG_HOME").filter(|value| !value.is_empty())
@@ -554,10 +620,12 @@ pub fn load(path: &Path) -> Result<Option<Settings>, String> {
         let mut mappings = [None; 4];
         let mut output_mappings = [None; 8];
         let mut mapping_cards = None;
+        let mut mapping_library = None;
         let mut axis_inversions = [AxisInversion::default(); 2];
         let mut inversion_seen = [false; 4];
         let mut guitar_voicing = None;
         let mut x_output = None;
+        let mut surface_sources_swapped = None;
         let mut note_labels = None;
         let mut labels = None;
         let mut centered = None;
@@ -568,6 +636,7 @@ pub fn load(path: &Path) -> Result<Option<Settings>, String> {
         let mut transparency = [None; 4];
         let mut transparency_enabled = None;
         let mut wood_border = None;
+        let mut wood_plank = None;
         let mut window = None;
         let mut scale_root = None;
         let mut scale_mode = None;
@@ -635,6 +704,10 @@ pub fn load(path: &Path) -> Result<Option<Settings>, String> {
                 "x_output" if x_output.is_none() => {
                     x_output = Some(value.trim().parse::<bool>().map_err(|_| "Invalid X output")?);
                 }
+                "surface_sources_swapped" if surface_sources_swapped.is_none() => {
+                    surface_sources_swapped = Some(value.trim().parse::<bool>()
+                        .map_err(|_| "Invalid surface source swap")?);
+                }
                 "keyboard_note_labels" if note_labels.is_none() => {
                     note_labels = Some(value.trim().parse::<bool>().map_err(|_| "Invalid keyboard note labels")?);
                 }
@@ -679,6 +752,12 @@ pub fn load(path: &Path) -> Result<Option<Settings>, String> {
                 }
                 "wood_border" if wood_border.is_none() => {
                     wood_border = Some(value.trim().parse::<bool>().map_err(|_| "Invalid wood border")?);
+                }
+                "wood_plank" if wood_plank.is_none() => {
+                    wood_plank = Some(match value.trim() {
+                        "auto" => None, "on" => Some(true), "off" => Some(false),
+                        _ => return Err("Invalid wooden plank setting".into()),
+                    });
                 }
                 "scale_root" if scale_root.is_none() => {
                     let value = value.trim();
@@ -784,6 +863,11 @@ pub fn load(path: &Path) -> Result<Option<Settings>, String> {
                         .map_err(|error| format!("Invalid mapping cards: {error}"))?;
                     mapping_cards = Some(decode_card_banks(banks)?);
                 }
+                "mapping_library" if mapping_library.is_none() => {
+                    let library: MappingLibrarySetting = serde_json::from_str(value.trim())
+                        .map_err(|error| format!("Invalid mapping library: {error}"))?;
+                    mapping_library = Some(library.try_into()?);
+                }
                 "keyboard1_octave" | "keyboard2_octave" | "keyboard1_transpose" | "keyboard2_transpose" => {
                     let index = usize::from(key.starts_with("keyboard2"));
                     let values = if key.ends_with("octave") { &mut octaves } else { &mut transposes };
@@ -831,13 +915,18 @@ pub fn load(path: &Path) -> Result<Option<Settings>, String> {
                         return Err(format!("Duplicate setting: {key}"));
                     }
                     let values = value.trim().split(',').map(str::trim).collect::<Vec<_>>();
-                    let [channel, x_cc, y_cc] = values.as_slice() else {
-                        return Err(format!("{key} must contain channel,X CC,Y CC"));
+                    let (channel, x_cc, y_cc, fingers, distance, area) = match values.as_slice() {
+                        [channel, x, y] => (*channel, *x, *y, "off", "off", "off"),
+                        [channel, x, y, fingers, distance, area] =>
+                            (*channel, *x, *y, *fingers, *distance, *area),
+                        _ => return Err(format!("{key} must contain channel,X CC,Y CC[,fingers CC,distance CC,area CC]")),
                     };
                     let parse = |value: &str| value.parse::<u8>()
                         .map_err(|_| format!("Invalid MIDI mapping in {key}"));
+                    let optional = |value: &str| if value == "off" { Ok(None) } else { parse(value).map(Some) };
                     let config = PfpConfig {
                         channel: parse(channel)?, x_cc: parse(x_cc)?, y_cc: parse(y_cc)?,
+                        fingers_cc: optional(fingers)?, distance_cc: optional(distance)?, area_cc: optional(area)?,
                     };
                     config.validate()?;
                     mappings[slot] = Some(config);
@@ -876,9 +965,11 @@ pub fn load(path: &Path) -> Result<Option<Settings>, String> {
             pfp_mappings: mappings.map(|mapping| mapping.unwrap_or_default()),
             output_mappings,
             mapping_cards: mapping_cards.unwrap_or_default(),
+            mapping_library: mapping_library.unwrap_or_default(),
             axis_inversions,
             guitar_voicing: guitar_voicing.unwrap_or_default(),
             x_output: x_output.unwrap_or(true),
+            surface_sources_swapped: surface_sources_swapped.unwrap_or(false),
             keyboard_display: KeyboardDisplay {
                 labels: labels.unwrap_or_else(|| KeyLabels::from_legacy(note_labels.unwrap_or_default())),
                 centered: centered.unwrap_or_default(),
@@ -892,6 +983,7 @@ pub fn load(path: &Path) -> Result<Option<Settings>, String> {
                 colored_key_transparency: transparency[3].unwrap_or(transparency[2].unwrap_or_default()),
                 transparency_enabled: transparency_enabled.unwrap_or(true),
                 wood_border: wood_border.unwrap_or_default(),
+                wood_plank: wood_plank.unwrap_or_default(),
             },
             scale_root: scale_root.unwrap_or(None),
             scale_mode: scale_mode.unwrap_or(ScaleCodes::Maj),
@@ -939,6 +1031,7 @@ pub(crate) fn validate_common(settings: &Settings) -> Result<(), String> {
         PadAppearance::from(pad.clone()).validate()?;
     }
     settings.touchpad.validate()?;
+    settings.mapping_library.validate()?;
     validate_rate(settings.expression_hz)?;
     validate_rules(settings.h_rule, settings.v_rule)?;
     validate_row_offsets(settings.row_offsets)?;
@@ -1048,13 +1141,17 @@ pub fn save(path: &Path, settings: Settings) -> Result<(), String> {
             writeln!(file, "multitouch_player1={}\nmultitouch_player2={}",
                 settings.multitouch_enabled[0], settings.multitouch_enabled[1])?;
             for (key, config) in MAPPING_KEYS.iter().zip(settings.pfp_mappings) {
-                writeln!(file, "{key}={},{},{}", config.channel, config.x_cc, config.y_cc)?;
+                let cc = |value: Option<u8>| value.map_or_else(|| "off".into(), |value| value.to_string());
+                writeln!(file, "{key}={},{},{},{},{},{}", config.channel, config.x_cc, config.y_cc,
+                    cc(config.fingers_cc), cc(config.distance_cc), cc(config.area_cc))?;
             }
             for (key, mapping) in OUTPUT_KEYS.iter().zip(settings.output_mappings) {
                 writeln!(file, "{key}={},{},{},{},{},{}", mapping.expression, mapping.modulation,
                     mapping.multitouch_distance, mapping.multitouch_area, mapping.distance_release, mapping.area_release)?;
             }
             writeln!(file, "mapping_cards={}", serde_json::to_string(&encode_card_banks(&settings.mapping_cards))
+                .map_err(io::Error::other)?)?;
+            writeln!(file, "mapping_library={}", serde_json::to_string(&MappingLibrarySetting::from(&settings.mapping_library))
                 .map_err(io::Error::other)?)?;
             for (index, inversion) in settings.axis_inversions.iter().enumerate() {
                 writeln!(file, "{}={}\n{}={}", INVERSION_KEYS[index * 2], inversion.invert_x,
@@ -1065,6 +1162,7 @@ pub fn save(path: &Path, settings: Settings) -> Result<(), String> {
                 GuitarVoicing::RowMonophony => "per_row",
             })?;
             writeln!(file, "x_output={}", settings.x_output)?;
+            writeln!(file, "surface_sources_swapped={}", settings.surface_sources_swapped)?;
             writeln!(file, "keyboard_note_labels={}\nkeyboard_centered={}\nkeyboard_color_saturation={}\nkeyboard_profile={}\nkeyboard_legends={}",
                 settings.keyboard_display.labels == KeyLabels::Notes, settings.keyboard_display.centered,
                 settings.keyboard_display.color_saturation, settings.keyboard_display.profile.key(),
@@ -1076,6 +1174,9 @@ pub fn save(path: &Path, settings: Settings) -> Result<(), String> {
                 settings.keyboard_display.key_transparency, settings.keyboard_display.colored_key_transparency)?;
             writeln!(file, "transparency_enabled={}", settings.keyboard_display.transparency_enabled)?;
             writeln!(file, "wood_border={}", settings.keyboard_display.wood_border)?;
+            writeln!(file, "wood_plank={}", match settings.keyboard_display.wood_plank {
+                None => "auto", Some(true) => "on", Some(false) => "off",
+            })?;
             writeln!(file, "scale_root={}\nscale_mode={}",
                 settings.scale_root.map_or_else(|| "off".into(), |root| (root as u8).to_string()),
                 settings.scale_mode.key())?;
@@ -1131,6 +1232,24 @@ mod tests {
     use super::*;
     use computharp_core::midi::OutputDestination;
     use computharp_core::numpad::{NumpadBinding, PadSources, ValueSource};
+
+    #[test]
+    fn mapping_library_round_trip_and_validation() {
+        let directory = PathBuf::from(format!("mapping-library-settings-test-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("settings.conf");
+        let mut settings = Settings::default();
+        let id = settings.mapping_library.create("My Bank".into(), BowModeView::Pad).unwrap();
+        settings.mapping_library.selected = [1, id, id];
+        save(&path, settings.clone()).unwrap();
+        assert_eq!(load(&path).unwrap().unwrap().mapping_library, settings.mapping_library);
+        let mut invalid = settings.mapping_library.clone();
+        invalid.selected[0] = u64::MAX;
+        settings.mapping_library = invalid;
+        assert!(save(&path, settings).is_err());
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+    }
 
     #[test]
     fn clock_meter_settings_round_trip_legacy_default_and_reject_invalid_values() {
@@ -1226,7 +1345,7 @@ mod tests {
         settings.mapping_cards[0] = Some(vec![MappingCard {
             source: MappingSource::Area, ..Default::default()
         }]);
-        assert!(validate(&settings).is_err());
+        assert!(validate(&settings).is_ok());
     }
 
     #[test]
@@ -1351,7 +1470,9 @@ mod tests {
         std::fs::create_dir(&directory).unwrap();
         let path = directory.join("settings.conf");
         let mut settings = Settings::default();
-        settings.saved_patterns.push(SavedPatternSetting { id: 17, name: "Test".into(), rows: [1, 0, 0, 0, 0] });
+        settings.saved_patterns.push(SavedPatternSetting {
+            id: 17, name: "Test".into(), rows: [1, 0, 0, 0, 0], muted_rows: [8, 0, 0, 0, 0],
+        });
         settings.arpeggiator = ArpeggiatorSetting {
             clock: "midi".into(), bpm: 142, subdivision: 32, gate: 65,
             gate_sources: ["x_inverted".into(), "y_inverted".into()], clock_input: MidiInputSetting::Virtual,
@@ -1361,6 +1482,13 @@ mod tests {
         settings.numpads[0].keys[1] = NumpadBinding::Pattern { id: 17 };
         save(&path, settings.clone()).unwrap();
         let loaded = load(&path).unwrap().unwrap();
+        assert_eq!(loaded.saved_patterns, settings.saved_patterns);
+        let legacy: SavedPatternSetting = serde_json::from_str(
+            r#"{"id":17,"name":"Old","rows":[1,0,0,0,0]}"#).unwrap();
+        assert_eq!(legacy.muted_rows, [0; 5]);
+        let mut invalid = settings.clone();
+        invalid.saved_patterns[0].muted_rows[0] |= 1;
+        assert!(save(&path, invalid).unwrap_err().contains("overlapping"));
         assert_eq!(loaded.arpeggiator, settings.arpeggiator);
         assert_eq!(loaded.arpeggiator.gate_sources().unwrap(), [GateSource::XInverted, GateSource::YInverted]);
         assert_eq!(loaded.arpeggiator.note_modes().unwrap(), [NoteMode::Literal, NoteMode::Cyclic]);
@@ -1401,6 +1529,7 @@ mod tests {
         let settings = Settings {
             numpads,
             multitouch_enabled: [false, true],
+            surface_sources_swapped: true,
             numpad_appearance: {
                 let mut pads: [[PadAppearanceSetting; NUMPAD_KEYS]; 2] = Default::default();
                 pads[1][2] = PadAppearanceSetting { name: "Record".into(), color: Some([10, 20, 200]) };
@@ -1428,6 +1557,7 @@ mod tests {
                 colored_key_transparency: 35,
                 transparency_enabled: false,
                 wood_border: true,
+                wood_plank: Some(true),
             },
             touchpad: TouchpadSettings { sensitivity: 2.4, smoothing_ms: 300, border_deadzone_percent: 10, multitouch_guard_ms: 250 },
             expression_hz: 20,
@@ -1436,10 +1566,11 @@ mod tests {
                 AxisInversion { invert_x: false, invert_y: true },
             ],
             pfp_mappings: [
-                PfpConfig { channel: 2, x_cc: 20, y_cc: 21 },
-                PfpConfig { channel: 3, x_cc: 30, y_cc: 31 },
-                PfpConfig { channel: 4, x_cc: 70, y_cc: 71 },
-                PfpConfig { channel: 5, x_cc: 72, y_cc: 73 },
+                PfpConfig { channel: 2, x_cc: 20, y_cc: 21,
+                    fingers_cc: Some(50), distance_cc: Some(51), area_cc: Some(52) },
+                PfpConfig { channel: 3, x_cc: 30, y_cc: 31, ..PfpConfig::default() },
+                PfpConfig { channel: 4, x_cc: 70, y_cc: 71, ..PfpConfig::default() },
+                PfpConfig { channel: 5, x_cc: 72, y_cc: 73, ..PfpConfig::default() },
             ],
             output_mappings: [
                 OutputMapping { expression: OutputDestination::PitchBend, modulation: OutputDestination::ChannelPressure, ..Default::default() },
@@ -1458,7 +1589,7 @@ mod tests {
             row_offsets: [-12, -1, 0, 1, 12],
             saved_layouts: vec![SavedLayoutSetting { name: "My thirds".into(), h_rule: 2, v_rule: 3 }],
             saved_patterns: vec![SavedPatternSetting {
-                id: 7, name: "Chords".into(), rows: [1, 0, u64::MAX, 1 << 63, 0],
+                id: 7, name: "Chords".into(), rows: [1, 0, u64::MAX, 1 << 63, 0], muted_rows: [0; 5],
             }],
             primary_keyboard_device: Some("/dev/input/by-id/keyboard-primary".into()),
             secondary_keyboard_device: Some("/dev/input/by-id/keyboard-secondary".into()),
@@ -1480,6 +1611,7 @@ mod tests {
         assert_eq!(loaded.numpad_routes, settings.numpad_routes);
         assert_eq!(loaded.touchpad, settings.touchpad);
         assert_eq!(loaded.multitouch_enabled, [false, true]);
+        assert!(loaded.surface_sources_swapped);
         assert_eq!(loaded.expression_hz, 20);
         assert_eq!(loaded.guitar_voicing, GuitarVoicing::FullPolyphony);
         assert_eq!(loaded.keyboard_display, settings.keyboard_display);
@@ -1492,6 +1624,7 @@ mod tests {
             (true, settings.player_modes, settings.player_channels));
         assert_eq!(loaded.pfp_mappings.map(|c| (c.channel, c.x_cc, c.y_cc)),
             [(2, 20, 21), (3, 30, 31), (4, 70, 71), (5, 72, 73)]);
+        assert_eq!(loaded.pfp_mappings, settings.pfp_mappings);
         assert_eq!(loaded.scale_root, settings.scale_root);
         assert_eq!(loaded.scale_mode, settings.scale_mode);
         assert_eq!((loaded.h_rule, loaded.v_rule), (-2, -5));
@@ -1523,6 +1656,7 @@ mod tests {
         assert_eq!(loaded.touchpad, updated);
         assert_eq!(loaded.expression_hz, DEFAULT_EXPRESSION_HZ);
         assert_eq!(loaded.multitouch_enabled, [true; 2]);
+        assert!(!loaded.surface_sources_swapped);
         assert_eq!(loaded.guitar_voicing, GuitarVoicing::RowMonophony);
         assert_eq!(loaded.keyboard_display, KeyboardDisplay::default());
         for key in ["background_transparency", "screen_transparency", "key_transparency", "colored_key_transparency"] {
@@ -1539,6 +1673,10 @@ mod tests {
         std::fs::write(&path, "sensitivity=1.7\nsmoothing_ms=200\ntransparency_enabled=invalid").unwrap();
         assert!(load(&path).is_err());
         std::fs::write(&path, "sensitivity=1.7\nsmoothing_ms=200\nwood_border=invalid").unwrap();
+        assert!(load(&path).is_err());
+        std::fs::write(&path, "sensitivity=1.7\nsmoothing_ms=200\nwood_plank=invalid").unwrap();
+        assert!(load(&path).is_err());
+        std::fs::write(&path, "sensitivity=1.7\nsmoothing_ms=200\nwood_plank=auto\nwood_plank=off").unwrap();
         assert!(load(&path).is_err());
         assert_eq!(loaded.output_mappings, [OutputMapping::default(); 8]);
         assert_eq!(loaded.axis_inversions, [AxisInversion::default(); 2]);
@@ -1563,6 +1701,8 @@ mod tests {
         assert_eq!((legacy.multitouch_distance, legacy.multitouch_area),
             (OutputDestination::Disabled, OutputDestination::Disabled));
         for contents in [
+            "sensitivity=2\nsmoothing_ms=80\nsurface_sources_swapped=invalid",
+            "sensitivity=2\nsmoothing_ms=80\nsurface_sources_swapped=true\nsurface_sources_swapped=false",
             "sensitivity=2\nsmoothing_ms=80\npmp_invert_x=invalid",
             "sensitivity=2\nsmoothing_ms=80\ntouchpad_invert_y=true\ntouchpad_invert_y=false",
             "sensitivity=NaN\nsmoothing_ms=80",

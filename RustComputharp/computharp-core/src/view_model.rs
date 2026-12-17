@@ -5,9 +5,23 @@ use crate::music::{AbsNotes, MidiNotes, ScaleCodes};
 use crate::pfp::PfpInputMonitor;
 use crate::midi::OutputMapping;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArpeggiatorEditorView {
     pub player: usize,
+    pub name: String,
+    pub offset: usize,
+    pub length: usize,
+    pub hidden_left: bool,
+    pub hidden_right: bool,
+    pub subdivision: u16,
+    pub meter: crate::clock_view::ClockMeter,
+}
+
+impl Default for ArpeggiatorEditorView {
+    fn default() -> Self {
+        Self { player: 0, name: String::new(), offset: 0, length: 0, hidden_left: false,
+            hidden_right: false, subdivision: 16, meter: Default::default() }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -20,6 +34,7 @@ pub struct MappingEditorView {
 pub struct MappingSlotView {
     pub key_code: u16,
     pub name: String,
+    pub automatic_label: Option<[String; 2]>,
     pub enabled: bool,
     pub selected: bool,
 }
@@ -31,10 +46,17 @@ pub enum PlaybackView {
     Quantizer { subdivision: u16 },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SurfaceOutputView {
+    pub label: String,
+    pub value: Option<u8>,
+}
+
 /// Read-only view of instrument state for GUI rendering.
 /// This is the deep module seam: the GUI depends on this, the core knows nothing about GUI.
 #[derive(Debug, Clone)]
 pub struct ViewModel {
+    pub surface_sources_swapped: bool,
     pub clock: crate::clock_view::ClockView,
     pub arpeggiator_editor: Option<ArpeggiatorEditorView>,
     pub mapping_editor: Option<MappingEditorView>,
@@ -46,6 +68,8 @@ pub struct ViewModel {
     pub scale: Option<ScaleView>,
     pub last_note: Option<MidiNotes>,
     pub bow_mode: BowModeView,
+    pub mapping_bank: Option<String>,
+    pub surface_outputs: [Vec<SurfaceOutputView>; 2],
     pub playback: PlaybackView,
     pub players: Option<[(BowModeView, u8); 2]>,
     pub guitar_voicing: GuitarVoicing,
@@ -72,6 +96,7 @@ pub struct ViewModel {
 pub struct KeyboardView {
     pub id: KeyboardId,
     pub selector_active: bool,
+    pub mapping_banks_active: bool,
     pub octave: i32,
     pub transp: i32,
     pub is_active: bool,
@@ -100,6 +125,7 @@ pub struct KeyView {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ArpeggiatorCell {
     pub enabled: bool,
+    pub muted: bool,
     pub current: bool,
 }
 
@@ -118,6 +144,8 @@ pub struct KeyboardDisplay {
     pub colored_key_transparency: u8,
     pub transparency_enabled: bool,
     pub wood_border: bool,
+    /// None preserves the legacy background-linked opacity; Some overrides it.
+    pub wood_plank: Option<bool>,
 }
 
 impl Default for KeyboardDisplay {
@@ -135,6 +163,7 @@ impl Default for KeyboardDisplay {
             colored_key_transparency: 0,
             transparency_enabled: true,
             wood_border: false,
+            wood_plank: None,
         }
     }
 }
@@ -269,6 +298,7 @@ impl KeyboardLegends {
             (Self::French, 0x41) => 0x51,
             (Self::French, 0x4D) => 0xC0,
             (Self::French, 0x51) => 0x41,
+            (Self::French, 0x57) => 0x5A,
             _ => letter,
         }
     }
@@ -414,6 +444,7 @@ impl std::fmt::Display for BowModeView {
 impl ViewModel {
     pub fn empty() -> Self {
         Self {
+            surface_sources_swapped: false,
             arpeggiator_editor: None,
             mapping_editor: None,
             clock: crate::clock_view::ClockView {
@@ -423,6 +454,7 @@ impl ViewModel {
                 state: crate::clock_view::ClockViewState::Waiting,
             },
             primary_keyboard: KeyboardView {
+                mapping_banks_active: false,
                 selector_active: false,
                 id: KeyboardId::Primary,
                 octave: 0,
@@ -435,6 +467,7 @@ impl ViewModel {
                 numpad_appearance: Default::default(),
             },
             secondary_keyboard: KeyboardView {
+                mapping_banks_active: false,
                 selector_active: false,
                 id: KeyboardId::Secondary,
                 octave: 0,
@@ -452,6 +485,8 @@ impl ViewModel {
             scale: None,
             last_note: None,
             bow_mode: BowModeView::Off,
+            mapping_bank: None,
+            surface_outputs: Default::default(),
             playback: PlaybackView::Normal,
             players: None,
             guitar_voicing: GuitarVoicing::default(),

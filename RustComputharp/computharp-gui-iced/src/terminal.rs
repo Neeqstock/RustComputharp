@@ -7,8 +7,8 @@ use iced::{Border, Color, Element, Font, Length};
 
 pub const FONT_REGULAR_BYTES: &[u8] = include_bytes!("../assets/fonts/Hack-Regular.ttf");
 pub const FONT_BOLD_BYTES: &[u8] = include_bytes!("../assets/fonts/Hack-Bold.ttf");
-/// Text size shared by every part of the interface, legends included.
-pub const TEXT_PX: f32 = 14.0;
+/// Text size shared by the interface's screens.
+pub const TEXT_PX: f32 = 12.0;
 pub const MONO: Font = Font::with_name("Hack");
 
 pub const SCREEN: Color = Color::BLACK;
@@ -37,8 +37,9 @@ pub fn bar_cells(value: f32, width: usize) -> BarCells {
     BarCells { full, partial, empty: width - full - usize::from(partial.is_some()) }
 }
 
-/// Width and height of one bar block.
-const BAR_CELL: (f32, f32) = (8.0, 17.0);
+const BAR_CELL: (f32, f32) = (5.0, 10.0);
+const BAR_GAP: f32 = 2.0;
+pub const LEVEL_ROW_HEIGHT: f32 = 16.0;
 
 fn with_alpha(color: Color, alpha: f32) -> Color {
     Color { a: alpha, ..color }
@@ -48,33 +49,39 @@ fn screen_background(transparency: u8) -> Color {
     with_alpha(SCREEN, 1.0 - f32::from(transparency) / 100.0)
 }
 
-/// Solid bar whose last filled block fades in with the value.
-pub fn bar<'a, M: 'a>(value: f32, width: usize, color: Color) -> Element<'a, M> {
-    let cells = bar_cells(value, width);
-    let mut cells_row = row![].spacing(3);
-    for _ in 0..cells.full {
-        cells_row = cells_row.push(container(Space::new(BAR_CELL.0, BAR_CELL.1))
-            .style(move |_| container::Style::default().background(color)));
+struct LevelBar(f32);
+
+impl<Message> canvas::Program<Message> for LevelBar {
+    type State = ();
+
+    fn draw(&self, _: &(), renderer: &iced::Renderer, _: &iced::Theme, bounds: iced::Rectangle,
+        _: iced::mouse::Cursor) -> Vec<canvas::Geometry>
+    {
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        let width = ((bounds.width + BAR_GAP) / (BAR_CELL.0 + BAR_GAP)).floor().max(0.0) as usize;
+        let cells = bar_cells(self.0, width);
+        for index in 0..cells.full + usize::from(cells.partial.is_some()) {
+            let alpha = if index < cells.full { 1.0 } else { cells.partial.unwrap() };
+            frame.fill_rectangle(iced::Point::new(index as f32 * (BAR_CELL.0 + BAR_GAP), 0.0),
+                iced::Size::new(BAR_CELL.0, BAR_CELL.1), with_alpha(TEXT, alpha));
+        }
+        vec![frame.into_geometry()]
     }
-    if let Some(alpha) = cells.partial {
-        cells_row = cells_row.push(container(Space::new(BAR_CELL.0, BAR_CELL.1))
-            .style(move |_| container::Style::default().background(with_alpha(color, alpha))));
-    }
-    for _ in 0..cells.empty {
-        cells_row = cells_row.push(Space::new(BAR_CELL.0, BAR_CELL.1));
-    }
-    container(cells_row).padding(4).into()
 }
 
 /// Level 0..=127 with its label and numeric value, as one console line.
-pub fn level<'a, M: 'a>(label: &str, value: Option<u8>, width: usize) -> Element<'a, M> {
+pub fn level<'a, M: 'a>(label: &str, value: Option<u8>) -> Element<'a, M> {
     let label: String = label.chars().take(LEVEL_LABEL).collect();
     row![
-        text(format!("{label:<LEVEL_LABEL$} ")).font(MONO).size(TEXT_PX).color(DIM),
-        bar(value.map_or(0.0, |value| f32::from(value) / 127.0), width, TEXT),
-        text(value.map_or_else(|| "   -".into(), |value| format!(" {value:>3}")))
-            .font(MONO).size(TEXT_PX).color(TEXT),
-    ].align_y(iced::Alignment::Center).into()
+        text(label).font(MONO).size(TEXT_PX).color(DIM).width(Length::FillPortion(1))
+            .wrapping(iced::widget::text::Wrapping::None),
+        row![
+            canvas::Canvas::new(LevelBar(value.map_or(0.0, |value| f32::from(value) / 127.0)))
+                .width(Length::Fill).height(BAR_CELL.1),
+            text(value.map_or_else(|| "  -".into(), |value| format!("{value:>3}")))
+                .font(MONO).size(TEXT_PX).color(TEXT),
+        ].spacing(3).align_y(iced::Alignment::Center).width(Length::FillPortion(1)),
+    ].spacing(3).align_y(iced::Alignment::Center).width(Length::Fill).height(LEVEL_ROW_HEIGHT).into()
 }
 
 /// Characters reserved for a level's name.
@@ -121,7 +128,7 @@ pub fn frame<'a, M: 'a>(body: Element<'a, M>, show_border: bool, transparency: u
 
 /// A screen with a dim title line above its content.
 pub fn titled<'a, M: 'a>(title: &'a str, body: Element<'a, M>, transparency: u8) -> Element<'a, M> {
-    screen_sized(column![text(title).font(MONO).size(TEXT_PX).color(ACCENT), body].spacing(4).into(),
+    screen_sized(column![text(title).font(MONO).size(TEXT_PX).color(ACCENT), body].spacing(2).into(),
         Length::Fill, Length::Fill, transparency)
 }
 
@@ -265,13 +272,30 @@ pub fn xy_pad_contacts<'a, M: 'a>(
             .width(Length::Fill).height(Length::Fill));
     }
     let pad = container(layers).width(size).height(size);
-    screen_sized(column![text(label).font(MONO).size(TEXT_PX).color(DIM), pad].spacing(4).into(),
+    screen_sized(column![text(label).font(MONO).size(TEXT_PX).color(ACCENT), pad].spacing(2).into(),
         Length::Shrink, Length::Shrink, transparency)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn level_divides_its_width_equally_between_label_and_bar() {
+        use iced::advanced::{layout::Limits, widget::Tree};
+        let renderer = iced::Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT, 14.0.into()));
+        for width in [200.0, 400.0] {
+            let element: Element<'_, ()> = level("A long mapping label", Some(64));
+            let widget = element.as_widget();
+            let mut tree = Tree::new(widget);
+            let node = widget.layout(&mut tree, &renderer, &Limits::new(iced::Size::ZERO, iced::Size::new(width, 50.0)));
+            let label = &node.children()[0];
+            let bar = &node.children()[1];
+            assert!((label.size().width - bar.size().width).abs() < 0.1);
+            assert!(bar.children()[0].size().width > 0.0);
+            assert_eq!(node.size().height, LEVEL_ROW_HEIGHT);
+        }
+    }
 
     #[test]
     fn clock_sector_sweeps_clockwise_from_twelve_and_clears_without_phase() {

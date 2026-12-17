@@ -27,6 +27,8 @@ struct MappingFile {
     outputs: BTreeMap<String, Output>,
     #[serde(default)]
     mapping_cards: settings::CardBankSettings,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mapping_library: Option<settings::MappingLibrarySetting>,
     #[serde(default)]
     touchpad_invert_x: bool,
     #[serde(default)]
@@ -50,6 +52,8 @@ struct MappingFile {
 struct Configuration {
     solo_mode: String,
     x_output: bool,
+    #[serde(default)]
+    surface_sources_swapped: bool,
     midi_input: settings::MidiInputSetting,
     midi_outputs: Option<settings::MidiOutputs>,
     #[serde(default)]
@@ -77,6 +81,8 @@ struct Configuration {
     transparency_enabled: bool,
     #[serde(default)]
     wood_border: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    wood_plank: Option<bool>,
     scale_root: Option<u8>,
     scale_mode: String,
     h_rule: i32,
@@ -118,6 +124,12 @@ struct Input {
     channel: u8,
     x_cc: u8,
     y_cc: u8,
+    #[serde(default)]
+    fingers_cc: Option<u8>,
+    #[serde(default)]
+    distance_cc: Option<u8>,
+    #[serde(default)]
+    area_cc: Option<u8>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -222,7 +234,8 @@ fn encode(name: &str, settings: &Settings, complete: bool) -> Result<String, Str
             GuitarVoicing::RowMonophony => "per_row",
         }.into(),
         inputs: MAPPING_KEYS.iter().zip(settings.pfp_mappings).map(|(key, config)| {
-            (key.to_string(), Input { channel: config.channel, x_cc: config.x_cc, y_cc: config.y_cc })
+            (key.to_string(), Input { channel: config.channel, x_cc: config.x_cc, y_cc: config.y_cc,
+                fingers_cc: config.fingers_cc, distance_cc: config.distance_cc, area_cc: config.area_cc })
         }).collect(),
         outputs: OUTPUT_KEYS.iter().zip(settings.output_mappings).map(|(key, mapping)| {
             (key.to_string(), Output {
@@ -234,6 +247,7 @@ fn encode(name: &str, settings: &Settings, complete: bool) -> Result<String, Str
             })
         }).collect(),
         mapping_cards: settings::encode_card_banks(&settings.mapping_cards),
+        mapping_library: Some((&settings.mapping_library).into()),
         touchpad_invert_x: settings.axis_inversions[0].invert_x,
         touchpad_invert_y: settings.axis_inversions[0].invert_y,
         pmp_invert_x: settings.axis_inversions[1].invert_x,
@@ -244,6 +258,7 @@ fn encode(name: &str, settings: &Settings, complete: bool) -> Result<String, Str
         configuration: complete.then(|| Configuration {
             solo_mode: settings.solo_mode.key().into(),
             x_output: settings.x_output,
+            surface_sources_swapped: settings.surface_sources_swapped,
             midi_input: settings.midi_input.clone(),
             midi_outputs: settings.midi_outputs.clone(),
             numpad_routes: settings.numpad_routes.clone(),
@@ -263,6 +278,7 @@ fn encode(name: &str, settings: &Settings, complete: bool) -> Result<String, Str
             colored_key_transparency: Some(settings.keyboard_display.colored_key_transparency),
             transparency_enabled: settings.keyboard_display.transparency_enabled,
             wood_border: settings.keyboard_display.wood_border,
+            wood_plank: settings.keyboard_display.wood_plank,
             scale_root: settings.scale_root.map(|root| root as u8),
             scale_mode: settings.scale_mode.key().into(),
             h_rule: settings.h_rule,
@@ -314,6 +330,7 @@ fn read_mapping(path: &Path) -> Result<(String, Settings, bool), String> {
     let name = validate_name(&contents.name).map_err(&invalid)?;
     let take_input = |key: &str| contents.inputs.get(key).map(|input| PfpConfig {
         channel: input.channel, x_cc: input.x_cc, y_cc: input.y_cc,
+        fingers_cc: input.fingers_cc, distance_cc: input.distance_cc, area_cc: input.area_cc,
     }).ok_or_else(|| invalid(format!("missing input {key}")));
     let mut pfp_mappings = [PfpConfig::default(); 4];
     for (slot, key) in MAPPING_KEYS.iter().enumerate() {
@@ -349,6 +366,7 @@ fn read_mapping(path: &Path) -> Result<(String, Settings, bool), String> {
         pfp_mappings,
         output_mappings,
         mapping_cards: settings::decode_card_banks(contents.mapping_cards).map_err(&invalid)?,
+        mapping_library: contents.mapping_library.map(TryInto::try_into).transpose().map_err(&invalid)?.unwrap_or_default(),
         numpads: match contents.numpads {
             Some(values) => [values[0].parse().map_err(&invalid)?, values[1].parse().map_err(&invalid)?],
             None => Default::default(),
@@ -370,6 +388,7 @@ fn read_mapping(path: &Path) -> Result<(String, Settings, bool), String> {
     if let Some(config) = contents.configuration {
         settings.solo_mode = BowModeView::from_key(&config.solo_mode).ok_or_else(|| invalid("invalid solo mode".into()))?;
         settings.x_output = config.x_output;
+        settings.surface_sources_swapped = config.surface_sources_swapped;
         settings.midi_input = config.midi_input;
         settings.midi_outputs = config.midi_outputs;
         settings.numpad_routes = config.numpad_routes;
@@ -392,6 +411,7 @@ fn read_mapping(path: &Path) -> Result<(String, Settings, bool), String> {
             colored_key_transparency: config.colored_key_transparency.unwrap_or(config.key_transparency),
             transparency_enabled: config.transparency_enabled,
             wood_border: config.wood_border,
+            wood_plank: config.wood_plank,
         };
         settings.scale_root = match config.scale_root {
             Some(root) if root < AbsNotes::COUNT as u8 => Some(AbsNotes::from_index(root)),
@@ -570,6 +590,7 @@ mod tests {
             player_channels: [4, 9],
             solo_mode: BowModeView::Bow,
             x_output: false,
+            surface_sources_swapped: true,
             midi_input: settings::MidiInputSetting::Port("PMP loopback".into()),
             midi_outputs: Some(settings::MidiOutputs {
                 shared: Some("main synth".into()), players: Some(["synth 1".into(), "synth 2".into()]),
@@ -588,7 +609,7 @@ mod tests {
                 color_saturation: 42, color_scheme: KeyColorScheme::Neutral,
                 profile: KeyboardProfile::Tkl, legends: KeyboardLegends::Us,
                 background_transparency: 25, screen_transparency: 50, key_transparency: 100,
-                colored_key_transparency: 30, transparency_enabled: false, wood_border: true },
+                colored_key_transparency: 30, transparency_enabled: false, wood_border: true, wood_plank: Some(false) },
             guitar_voicing: GuitarVoicing::FullPolyphony,
             touchpad: TouchpadSettings { sensitivity: 2.4, smoothing_ms: 300, border_deadzone_percent: 10, multitouch_guard_ms: 250 },
             expression_hz: 45,
@@ -597,10 +618,11 @@ mod tests {
                 AxisInversion { invert_x: false, invert_y: true },
             ],
             pfp_mappings: [
-                PfpConfig { channel: 2, x_cc: 20, y_cc: 21 },
-                PfpConfig { channel: 3, x_cc: 30, y_cc: 31 },
-                PfpConfig { channel: 4, x_cc: 70, y_cc: 71 },
-                PfpConfig { channel: 5, x_cc: 72, y_cc: 73 },
+                PfpConfig { channel: 2, x_cc: 20, y_cc: 21,
+                    fingers_cc: Some(50), distance_cc: Some(51), area_cc: Some(52) },
+                PfpConfig { channel: 3, x_cc: 30, y_cc: 31, ..PfpConfig::default() },
+                PfpConfig { channel: 4, x_cc: 70, y_cc: 71, ..PfpConfig::default() },
+                PfpConfig { channel: 5, x_cc: 72, y_cc: 73, ..PfpConfig::default() },
             ],
             output_mappings: [
                 OutputMapping { expression: OutputDestination::PitchBend, modulation: OutputDestination::ChannelPressure, ..Default::default() },
@@ -644,6 +666,7 @@ mod tests {
         assert_eq!((loaded.solo_mode, loaded.keyboard_octaves, loaded.keyboard_transposes),
             (settings.solo_mode, settings.keyboard_octaves, settings.keyboard_transposes));
         assert_eq!(loaded.x_output, settings.x_output);
+        assert!(loaded.surface_sources_swapped);
         assert_eq!(loaded.midi_input, settings.midi_input);
         assert_eq!(loaded.midi_outputs, settings.midi_outputs);
         assert_eq!(loaded.row_offsets, settings.row_offsets);
@@ -676,14 +699,18 @@ mod tests {
         std::fs::create_dir(&directory).unwrap();
         let mut settings = Settings::default();
         settings.clock_meter = settings::ClockMeterSetting { numerator: 3, denominator: 4 };
+        settings.surface_sources_swapped = true;
         save(&directory, "full", &settings).unwrap();
         assert_eq!(load(&directory, "full").unwrap().clock_meter, settings.clock_meter);
+        assert!(load(&directory, "full").unwrap().surface_sources_swapped);
 
         let path = directory.join("full.json");
         let mut json: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         json["configuration"].as_object_mut().unwrap().remove("clock_meter");
+        json["configuration"].as_object_mut().unwrap().remove("surface_sources_swapped");
         std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
         assert_eq!(load(&directory, "full").unwrap().clock_meter, settings::ClockMeterSetting::default());
+        assert!(!load(&directory, "full").unwrap().surface_sources_swapped);
 
         json["configuration"]["clock_meter"] = serde_json::json!({"numerator": 6, "denominator": 8});
         std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
@@ -726,6 +753,7 @@ mod tests {
         }
         contents["configuration"].as_object_mut().unwrap().remove("transparency_enabled");
         contents["configuration"].as_object_mut().unwrap().remove("wood_border");
+        contents["configuration"].as_object_mut().unwrap().remove("wood_plank");
         contents["configuration"]["colored_key_transparency"] = serde_json::Value::Null;
         std::fs::write(&path, serde_json::to_vec(&contents).unwrap()).unwrap();
         assert!(load(&dir, "old").is_err());
@@ -735,6 +763,7 @@ mod tests {
         assert_eq!((display.background_transparency, display.screen_transparency, display.key_transparency), (0, 0, 0));
         assert!(display.transparency_enabled);
         assert!(!display.wood_border);
+        assert_eq!(display.wood_plank, None);
         contents["configuration"]["key_transparency"] = serde_json::json!(65);
         std::fs::write(&path, serde_json::to_vec(&contents).unwrap()).unwrap();
         let display = load(&dir, "old").unwrap().keyboard_display;
@@ -963,6 +992,8 @@ mod tests {
         use computharp_core::surface_mapping::MappingCard;
         let directory = PathBuf::from(format!("mapping-card-presets-test-{}", std::process::id()));
         let mut settings = Settings::default();
+        let id = settings.mapping_library.create("Shared".into(), BowModeView::Pad).unwrap();
+        settings.mapping_library.selected = [1, id, id];
         settings.mapping_cards[0] = Some(Vec::new());
         settings.mapping_cards[3] = Some((0..32).map(|index| MappingCard {
             name: format!("Card {index}"), enabled: index % 2 == 0,
@@ -973,6 +1004,7 @@ mod tests {
         settings.mapping_cards[0] = Some(vec![settings.mapping_cards[3].as_ref().unwrap()[0].clone()]);
         save(&directory, "cards", &settings).unwrap();
         assert_eq!(load(&directory, "cards").unwrap().mapping_cards, settings.mapping_cards);
+        assert_eq!(load(&directory, "cards").unwrap().mapping_library, settings.mapping_library);
 
         let path = directory.join("cards.json");
         std::fs::write(&path, encode("cards", &settings, false).unwrap()).unwrap();
@@ -982,6 +1014,7 @@ mod tests {
         std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
         assert!(load(&directory, "cards").is_err());
         json.as_object_mut().unwrap().remove("mapping_cards");
+        json.as_object_mut().unwrap().remove("mapping_library");
         json["version"] = 1.into();
         json.as_object_mut().unwrap().remove("configuration");
         std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();

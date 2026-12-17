@@ -46,11 +46,14 @@ pub struct PfpConfig {
     pub channel: u8,
     pub x_cc: u8,
     pub y_cc: u8,
+    pub fingers_cc: Option<u8>,
+    pub distance_cc: Option<u8>,
+    pub area_cc: Option<u8>,
 }
 
 impl Default for PfpConfig {
     fn default() -> Self {
-        Self { channel: 1, x_cc: 40, y_cc: 41 }
+        Self { channel: 1, x_cc: 40, y_cc: 41, fingers_cc: None, distance_cc: None, area_cc: None }
     }
 }
 
@@ -59,8 +62,13 @@ impl PfpConfig {
         if !(1..=16).contains(&self.channel) {
             return Err("PMP MIDI channel must be between 1 and 16".into());
         }
-        if self.x_cc > 127 || self.y_cc > 127 || self.x_cc == self.y_cc {
-            return Err("PMP X/Y CCs must be distinct numbers between 0 and 127".into());
+        let ccs = [Some(self.x_cc), Some(self.y_cc), self.fingers_cc, self.distance_cc, self.area_cc];
+        for (index, cc) in ccs.iter().enumerate() {
+            if let Some(cc) = cc {
+                if *cc > 127 || ccs[..index].contains(&Some(*cc)) {
+                    return Err("Enabled PMP CCs must be distinct numbers between 0 and 127".into());
+                }
+            }
         }
         Ok(())
     }
@@ -73,6 +81,9 @@ pub struct PfpInputMonitor {
     pub y: Option<u8>,
     pub note: Option<u8>,
     pub velocity: Option<u8>,
+    pub fingers: u8,
+    pub distance: Option<u8>,
+    pub area: Option<u8>,
     pub received_count: u64,
     pub last_message: Option<[u8; 3]>,
     pub last_message_len: usize,
@@ -123,6 +134,7 @@ pub struct PfpState {
     held: Vec<(KeyboardId, u16)>,
     virtual_touches: Vec<KeyboardId>,
     blocked_pmp_note: Option<u8>,
+    blocked_pmp_fingers: bool,
     blocked_touchpad: bool,
     surface: SurfaceState,
     other_surface: SurfaceState,
@@ -204,7 +216,7 @@ impl Default for PfpState {
     fn default() -> Self {
         Self {
             input: PfpInputMonitor::default(), vibrato: true, error: None, held: Vec::new(),
-            virtual_touches: Vec::new(), blocked_pmp_note: None, blocked_touchpad: false,
+            virtual_touches: Vec::new(), blocked_pmp_note: None, blocked_pmp_fingers: false, blocked_touchpad: false,
             surface: SurfaceState::default(), other_surface: SurfaceState::default(),
             source: ControlSource::Touchpad, held_source: None, inversions: [AxisInversion::default(); 2],
             touchpad_settings: TouchpadSettings::default(),
@@ -359,6 +371,7 @@ impl Instrument {
     pub fn reset_pfp_input(&mut self) {
         if self.multiplayer.enabled && self.multiplayer.active_player.is_none() {
             self.with_player(1, |instrument| instrument.reset_pfp_input());
+            self.with_player(0, |instrument| instrument.update_surface_mapping());
             return;
         }
         if let Some(player) = self.multiplayer.active_player { self.reset_numpad_player(player); }
@@ -366,12 +379,21 @@ impl Instrument {
         if self.bow_mode.is_touch_gated() {
             self.select_surface(ControlSource::Pmp);
             self.reset_surface();
+        } else if self.multiplayer.enabled || self.mapping_library_active {
+            self.select_surface(ControlSource::Pmp);
+            if self.pfp.surface.touch_note.is_some() { self.release_pmp_physical_only(); }
         }
+        let block_fingers = self.multiplayer.enabled && self.pfp.input.fingers > 0;
         self.pfp.input = PfpInputMonitor {
             config: self.pfp.input.config,
             ..PfpInputMonitor::default()
         };
         self.pfp.blocked_pmp_note = None;
+        self.pfp.blocked_pmp_fingers |= block_fingers;
+        if self.mapping_library_active && !self.multiplayer.enabled {
+            self.select_surface(ControlSource::Touchpad);
+            self.update_surface_mapping();
+        }
     }
 
     /// X/modulation for the current touch, or the last held value in Pad Hold.
@@ -387,13 +409,17 @@ impl Instrument {
         self.pfp.vibrato = enabled;
         if self.multiplayer.enabled && self.multiplayer.active_player.is_none() {
             for player in 0..2 {
-                self.with_player(player, |instrument| instrument.update_pfp_modulation());
+                self.with_player(player, |instrument| {
+                    instrument.update_pfp_modulation();
+                    if instrument.mapping_library_active { instrument.update_surface_mapping(); }
+                });
             }
             return;
         }
         for source in ControlSource::ALL {
             self.select_surface(source);
             self.update_pfp_modulation();
+            if self.mapping_library_active { self.update_surface_mapping(); }
         }
     }
 
@@ -432,11 +458,23 @@ impl Instrument {
 
     pub fn reset_touchpad_touch(&mut self) {
         self.finish_touchpad_capture(false);
+        self.refresh_other_surface_after_touchpad(false);
     }
 
     /// Releases the touchpad and notes while preserving the last multitouch values.
     pub fn suspend_touchpad_touch(&mut self) {
         self.finish_touchpad_capture(true);
+        self.refresh_other_surface_after_touchpad(true);
+    }
+
+    fn refresh_other_surface_after_touchpad(&mut self, hold_multitouch: bool) {
+        if !self.mapping_library_active || self.multiplayer.enabled { return; }
+        let previous = self.selected_surface();
+        self.select_surface(ControlSource::Pmp);
+        self.pfp.hold_mapping_multitouch = hold_multitouch;
+        self.update_surface_mapping();
+        self.pfp.hold_mapping_multitouch = false;
+        self.select_surface(previous);
     }
 
     fn finish_touchpad_capture(&mut self, hold_multitouch: bool) {
@@ -459,7 +497,7 @@ impl Instrument {
             self.pfp.touchpad_contacts.clear();
             self.pfp.musical_contact = None;
         }
-        self.reset_numpad_player(self.pfp.source.index());
+        self.reset_numpad_player(self.mapping_input_source(self.pfp.source).index());
         if self.bow_mode.notes_require_touch()
             && (self.multiplayer.active_player.is_some() || !self.pfp.other_surface.active)
             && !self.virtual_touch_active()
@@ -502,8 +540,28 @@ impl Instrument {
 
     pub(crate) fn selected_surface(&self) -> ControlSource { self.pfp.source }
 
+    pub fn surface_sources_swapped(&self) -> bool { self.surface_sources_swapped }
+
+    pub fn surface_sources_swapped_active(&self) -> bool {
+        self.surface_sources_swapped && !self.multiplayer.enabled
+    }
+
+    pub fn set_surface_sources_swapped(&mut self, swapped: bool) {
+        if self.surface_sources_swapped == swapped { return; }
+        if !self.multiplayer.enabled { self.midi_panic(); }
+        self.surface_sources_swapped = swapped;
+    }
+
+    pub(crate) fn mapping_input_source(&self, source: ControlSource) -> ControlSource {
+        if !self.surface_sources_swapped_active() { return source; }
+        match source {
+            ControlSource::Touchpad => ControlSource::Pmp,
+            ControlSource::Pmp => ControlSource::Touchpad,
+        }
+    }
+
     pub(crate) fn numpad_axis(&self, source: ControlSource, x_axis: bool, hold: bool) -> Option<u8> {
-        let surface = self.surface(source);
+        let surface = self.surface(self.mapping_input_source(source));
         if !surface.active && !hold { return None; }
         let axis = if x_axis { &surface.x } else { &surface.y };
         axis.sample.map(|(value, _)| value.round().clamp(0.0, 127.0) as u8)
@@ -542,8 +600,56 @@ impl Instrument {
     }
 
     pub fn output_pressure(&self) -> u8 {
-        if self.mode_for_source(self.playing_source()) == BowModeView::Off { 127 }
+        if self.mode_for_source(self.playing_source()) == BowModeView::Off && !self.mapping_library_active { 127 }
         else { self.surface(self.playing_source()).pressure }
+    }
+
+    pub(crate) fn surface_output_views(&self) -> [Vec<crate::view_model::SurfaceOutputView>; 2] {
+        use crate::midi::OutputDestination;
+        use crate::surface_mapping::{MappingSource, MappingTarget};
+        use crate::view_model::SurfaceOutputView;
+
+        let mut outputs: [Vec<SurfaceOutputView>; 2] = Default::default();
+        let players: &[ControlSource] = if self.multiplayer_enabled() || !self.mapping_library_active {
+            &ControlSource::ALL
+        } else {
+            &[ControlSource::Touchpad]
+        };
+        for &player in players {
+            if !self.has_mapping_cards(self.mode_for_source(player), player) { continue; }
+            let cards = self.mapping_cards(self.mode_for_source(player), player);
+            for (index, card) in cards.iter().enumerate() {
+                if !card.enabled || card.target == MappingTarget::Midi(OutputDestination::Disabled) { continue; }
+                let source = card.source.physical_source(player,
+                    self.multiplayer_enabled() && player == ControlSource::Pmp,
+                    self.surface_sources_swapped_active());
+                let state_source = if self.multiplayer_enabled() || !self.mapping_library_active { player } else { source };
+                let x_suppressed = self.mapping_library_active && !self.pfp.vibrato
+                    && matches!(card.source, MappingSource::TouchpadX | MappingSource::PmpX)
+                    && matches!(card.target, MappingTarget::Midi(_));
+                let value = if x_suppressed { None } else { self.surface(state_source).mapping.card_value(index) };
+                let source_label = card.source.label_for(player);
+                let source_label = source_label.strip_prefix("Touchpad ")
+                    .or_else(|| source_label.strip_prefix("PMP ")).unwrap_or(source_label);
+                let name = if card.name.trim().is_empty() { source_label } else { card.name.as_str() };
+                let target = match card.target {
+                    MappingTarget::Midi(OutputDestination::Cc(cc)) => format!("CC{cc}"),
+                    MappingTarget::Midi(OutputDestination::PitchBend) => "Pitch bend".into(),
+                    MappingTarget::Midi(OutputDestination::ChannelPressure) => "Pressure".into(),
+                    MappingTarget::Midi(OutputDestination::Disabled) => unreachable!(),
+                    MappingTarget::Velocity => "Velocity".into(),
+                    MappingTarget::Gate => "Arp gate".into(),
+                };
+                let prefix = if self.multiplayer_enabled() {
+                    if player == ControlSource::Touchpad { "KB1 " } else { "KB2 " }
+                } else { "" };
+                outputs[source.index()].push(SurfaceOutputView {
+                    label: format!("{prefix}{name} > {target}"),
+                    value,
+                });
+            }
+        }
+        outputs
     }
 
     pub fn output_held(&self) -> bool {
@@ -658,7 +764,7 @@ impl Instrument {
         self.pfp.surface.modulation_reset = true;
         if !keep_contacts {
             self.pfp.surface.started_at = None;
-            if self.bow_mode.is_touch_gated() {
+            if self.bow_mode.is_touch_gated() || self.mapping_library_active {
                 if hold_multitouch { self.midi_port.end_control_touch_hold(); }
                 else { self.midi_port.set_control_touch(None); }
             }
@@ -767,7 +873,10 @@ impl Instrument {
             self.pfp.virtual_touches.retain(|keyboard| *keyboard != id);
             self.finish_surface(hold_multitouch && player == 0);
             if player == 0 { self.pfp.blocked_touchpad = touchpad_down; }
-            else { self.pfp.blocked_pmp_note = pmp_note; }
+            else {
+                self.pfp.blocked_pmp_note = pmp_note;
+                self.pfp.blocked_pmp_fingers = self.pfp.input.fingers > 0;
+            }
             let mut notes = std::mem::take(&mut self.notes_on);
             for note in std::mem::take(&mut self.drone_notes) {
                 if !notes.contains(&note) { notes.push(note); }
@@ -894,7 +1003,7 @@ impl Instrument {
             } else if self.bow_mode.is_speed_bow() {
                 surface.onset_velocity
             } else {
-                surface.y.sample.map_or(surface.onset_velocity, |(y, _)| (y as u8).max(1))
+                surface.y.sample.map_or(surface.onset_velocity, |(y, _)| (y.round() as u8).max(1))
             };
             let velocity = if virtual_touch { velocity } else {
                 let fallback = if self.has_mapping_cards(self.bow_mode, source) { 127 } else { velocity };
@@ -1018,7 +1127,7 @@ impl Instrument {
         } else if self.bow_mode.is_speed_bow() {
             surface.onset_velocity
         } else {
-            surface.y.sample.map_or(surface.onset_velocity, |(y, _)| (y as u8).max(1))
+            surface.y.sample.map_or(surface.onset_velocity, |(y, _)| (y.round() as u8).max(1))
         };
         let velocity = if self.virtual_touch_active() { velocity } else {
             let source = if self.multiplayer.active_player.is_some() { self.pfp.source } else { self.playing_source() };
@@ -1044,9 +1153,20 @@ impl Instrument {
     /// `at` is the event's receive time on the same monotonic clock as `tick_pfp`.
     pub fn process_pfp_midi(&mut self, message: &[u8], at: Duration) {
         if self.multiplayer.enabled && self.multiplayer.active_player.is_none() {
-            self.with_player(1, |instrument| instrument.process_pfp_midi(message, at));
+            self.with_player(1, |instrument| instrument.process_pfp_midi_inner(message, at));
+            self.with_player(0, |instrument| instrument.update_surface_mapping());
             return;
         }
+        self.process_pfp_midi_inner(message, at);
+        if self.mapping_library_active && !self.multiplayer.enabled {
+            let previous = self.selected_surface();
+            self.select_surface(ControlSource::Touchpad);
+            self.update_surface_mapping();
+            self.select_surface(previous);
+        }
+    }
+
+    fn process_pfp_midi_inner(&mut self, message: &[u8], at: Duration) {
         if message.is_empty() {
             return;
         }
@@ -1058,7 +1178,7 @@ impl Instrument {
         input.last_message = Some(preview);
         input.last_message_len = len;
         input.last_received_at = Some(at);
-        let [status, data1, data2] = *message else { return };
+        let [mut status, mut data1, mut data2] = *message else { return };
         let config = self.pfp.input.config;
         if status & 0x0F != config.channel - 1
             || data1 > 127 || data2 > 127
@@ -1066,18 +1186,54 @@ impl Instrument {
             return;
         }
         let input = &mut self.pfp.input;
+        let previous_fingers = input.fingers;
         match status & 0xF0 {
             0x90 if data2 > 0 => {
                 input.note = Some(data1);
                 input.velocity = Some(data2);
             }
-            0x80 | 0x90 if input.note == Some(data1) => input.note = None,
+            0x80 | 0x90 if input.note == Some(data1) => {
+                input.note = None;
+                if !self.multiplayer.enabled {
+                    input.distance = None;
+                    input.area = None;
+                }
+            }
             0xB0 if data1 == config.x_cc => input.x = Some(data2),
             0xB0 if data1 == config.y_cc => input.y = Some(data2),
+            0xB0 if Some(data1) == config.fingers_cc => {
+                input.fingers = data2;
+                if data2 != 2 { input.distance = None; }
+                if data2 < 3 { input.area = None; }
+            }
+            0xB0 if Some(data1) == config.distance_cc && input.fingers == 2 => input.distance = Some(data2),
+            0xB0 if Some(data1) == config.area_cc && input.fingers >= 3 => input.area = Some(data2),
             _ => {}
         }
         self.select_surface(ControlSource::Pmp);
-        if let Some(blocked) = self.pfp.blocked_pmp_note {
+        if self.multiplayer.enabled && self.multiplayer.active_player == Some(1) {
+            if config.fingers_cc.is_none() && self.bow_mode.is_touch_gated() {
+                let error = "PMP multiplayer: configure Fingers CC to enable touch";
+                if self.pfp.error.as_deref() != Some(error) { eprintln!("{error}"); }
+                self.pfp.error = Some(error.into());
+            }
+            if self.pfp.blocked_pmp_fingers && status & 0xF0 == 0xB0 && Some(data1) == config.fingers_cc {
+                if data2 == 0 {
+                    self.pfp.blocked_pmp_fingers = false;
+                    self.pfp.surface.midi_position = [None; 2];
+                }
+                return;
+            }
+            if status & 0xF0 == 0xB0 && Some(data1) == config.fingers_cc {
+                match (previous_fingers, data2) {
+                    (0, 1..=127) => { status = 0x90; data1 = 0; data2 = 127; }
+                    (1..=127, 0) => { status = 0x80; data1 = 0; }
+                    _ => {}
+                }
+            } else if matches!(status & 0xF0, 0x80 | 0x90) {
+                return;
+            }
+        } else if let Some(blocked) = self.pfp.blocked_pmp_note {
             match status & 0xF0 {
                 0x90 if data2 > 0 && data1 == blocked => return,
                 0x80 | 0x90 if data1 == blocked => {
@@ -1089,7 +1245,13 @@ impl Instrument {
                 _ => {}
             }
         }
-        if !self.bow_mode.is_touch_gated() { return; }
+        if !self.bow_mode.is_touch_gated() {
+            if self.multiplayer.enabled || self.mapping_library_active {
+                self.process_pmp_physical_only(status, data1, data2, config, at);
+            }
+            return;
+        }
+        self.update_pmp_multitouch();
         if self.check_pfp_onset_timeout(at) && status & 0xF0 != 0x90 {
             return;
         }
@@ -1128,6 +1290,106 @@ impl Instrument {
             }
             _ => {}
         }
+        self.update_pmp_multitouch();
+    }
+
+    fn process_pmp_physical_only(&mut self, status: u8, data1: u8, data2: u8, config: PfpConfig, at: Duration) {
+        if status & 0xF0 != 0x90
+            && self.pfp.surface.pending_since.is_some_and(|start| at.saturating_sub(start) > ONSET_TIMEOUT)
+        {
+            self.tick_pmp_physical_only(at);
+            if matches!(status & 0xF0, 0x80 | 0x90) && (status & 0xF0 == 0x80 || data2 == 0) {
+                if self.multiplayer.enabled { self.pfp.blocked_pmp_fingers = false; }
+                else { self.pfp.blocked_pmp_note = None; }
+            }
+            return;
+        }
+        match status & 0xF0 {
+            0x90 if data2 > 0 && self.pfp.surface.touch_note != Some(data1) => {
+                if self.pfp.surface.touch_note.is_some() { self.release_pmp_physical_only(); }
+                let position = self.pfp.surface.midi_position.map(|sample|
+                    sample.filter(|(_, time)| at.saturating_sub(*time) <= ONSET_TIMEOUT));
+                self.pfp.surface.touch_note = Some(data1);
+                self.pfp.surface.started_at = Some(at);
+                self.pfp.surface.pending_since = Some(at);
+                self.midi_port.set_control_touch(Some(at));
+                self.sample_physical_only(position[0].map(|(x, _)| x), position[1].map(|(y, _)| y), at);
+            }
+            0x80 | 0x90 if self.pfp.surface.touch_note == Some(data1) => self.release_pmp_physical_only(),
+            0xB0 if data1 == config.x_cc || data1 == config.y_cc => {
+                let x_axis = data1 == config.x_cc;
+                let value = f64::from(data2) / 127.0;
+                let value = if x_axis { value } else { 1.0 - value };
+                self.pfp.surface.midi_position[usize::from(!x_axis)] = Some((value, at));
+                if self.pfp.surface.touch_note.is_some() {
+                    self.sample_physical_only(x_axis.then_some(value), (!x_axis).then_some(value), at);
+                }
+            }
+            _ => {}
+        }
+        let surface = &mut self.pfp.surface;
+        let input = &self.pfp.input;
+        surface.multitouch_distance = if surface.active && input.fingers == 2 { input.distance } else { None };
+        surface.multitouch_area = if surface.active && input.fingers >= 3 { input.area } else { None };
+        surface.multitouch_values = [surface.multitouch_distance, surface.multitouch_area];
+        self.update_surface_mapping();
+    }
+
+    fn sample_physical_only(&mut self, x: Option<f64>, y: Option<f64>, at: Duration) {
+        let inversion = self.axis_inversion(self.pfp.source);
+        let border = f64::from(self.pfp.touchpad_settings.border_deadzone_percent) / 100.0;
+        let normalize = |value: f64| ((value - border) / (1.0 - 2.0 * border)).clamp(0.0, 1.0);
+        let x = x.map(|value| normalize(if inversion.invert_x { 1.0 - value } else { value }));
+        let y = y.map(|value| 1.0 - normalize(if inversion.invert_y { 1.0 - value } else { value }));
+        let surface = &mut self.pfp.surface;
+        if !surface.active {
+            if let Some(y) = y {
+                surface.onset_y = (y * 127.0).round() as u8;
+                surface.onset_velocity = surface.onset_y.max(1);
+                surface.active = true;
+                surface.pending_since = None;
+                surface.last_tick = Some(at);
+            }
+        }
+        if let Some(x) = x { surface.x.update(x * 127.0, at); }
+        if let Some(y) = y { surface.y.update(y * 127.0, at); }
+        if surface.active && (surface.bow_seeded_at.is_none() || surface.bow_seeded_at == Some(at))
+            && (surface.x.moved_at.is_some() || surface.y.moved_at.is_some())
+        {
+            surface.smoothed_pressure = (surface.x.speed.hypot(surface.y.speed)
+                * self.pfp.touchpad_settings.sensitivity).min(127.0);
+            surface.bow_seeded_at = Some(at);
+            surface.last_tick = Some(at);
+        }
+    }
+
+    fn release_pmp_physical_only(&mut self) {
+        let surface = &mut self.pfp.surface;
+        surface.active = false;
+        surface.touch_note = None;
+        surface.started_at = None;
+        surface.pending_since = None;
+        surface.midi_position = [None; 2];
+        surface.x = Axis::default();
+        surface.y = Axis::default();
+        surface.smoothed_pressure = 0.0;
+        surface.multitouch_values = [None; 2];
+        surface.multitouch_distance = None;
+        surface.multitouch_area = None;
+        surface.bow_seeded_at = None;
+        self.update_surface_mapping();
+        self.midi_port.end_control_touch_hold();
+    }
+
+    fn update_pmp_multitouch(&mut self) {
+        let input = &self.pfp.input;
+        let active = self.pfp.surface.active;
+        let distance = if active && input.fingers == 2 { input.distance } else { None };
+        let area = if active && input.fingers >= 3 { input.area } else { None };
+        self.pfp.surface.multitouch_values = [distance, area];
+        self.pfp.surface.multitouch_distance = distance;
+        self.pfp.surface.multitouch_area = area;
+        self.update_surface_mapping();
     }
 
     fn check_pfp_onset_timeout(&mut self, at: Duration) -> bool {
@@ -1148,18 +1410,39 @@ impl Instrument {
                     if instrument.bow_mode.is_touch_gated() {
                         if player == 1 { instrument.check_pfp_onset_timeout(at); }
                         instrument.tick_surface(at);
+                    } else if player == 1 {
+                        instrument.tick_pmp_physical_only(at);
+                    } else if instrument.mapping_library_active {
+                        if instrument.pfp.surface.active { instrument.tick_physical_speed(at); }
+                        instrument.update_surface_mapping();
                     }
                 });
+            }
+            for player in 0..2 {
+                self.with_player(player, |instrument| instrument.update_surface_mapping());
             }
             return;
         }
         if !self.bow_mode.is_touch_gated() {
+            if self.mapping_library_active {
+                self.select_surface(ControlSource::Pmp);
+                self.tick_pmp_physical_only(at);
+                self.select_surface(ControlSource::Touchpad);
+                if self.pfp.surface.active { self.tick_physical_speed(at); }
+                self.update_surface_mapping();
+            }
             return;
         }
         for source in ControlSource::ALL {
             self.select_surface(source);
             if source == ControlSource::Pmp { self.check_pfp_onset_timeout(at); }
             self.tick_surface(at);
+        }
+        if self.mapping_library_active {
+            for source in ControlSource::ALL {
+                self.select_surface(source);
+                self.update_surface_mapping();
+            }
         }
     }
 
@@ -1169,6 +1452,27 @@ impl Instrument {
             self.update_surface_mapping();
             return;
         }
+        self.tick_physical_speed(at);
+        if self.bow_mode.is_speed_bow() {
+            self.set_pfp_pressure(self.pfp.surface.smoothed_pressure.round().clamp(0.0, 127.0) as u8);
+        }
+        self.update_surface_mapping();
+    }
+
+    fn tick_pmp_physical_only(&mut self, at: Duration) {
+        if self.pfp.surface.pending_since.is_some_and(|start| at.saturating_sub(start) > ONSET_TIMEOUT) {
+            if self.multiplayer.enabled { self.pfp.blocked_pmp_fingers = true; }
+            else { self.pfp.blocked_pmp_note = self.pfp.surface.touch_note; }
+            self.release_pmp_physical_only();
+            let error = "PMP: no fresh Y within 20 ms of touch onset; check the Y CC and channel";
+            eprintln!("{error}");
+            self.pfp.error = Some(error.into());
+        }
+        if self.pfp.surface.active { self.tick_physical_speed(at); }
+        self.update_surface_mapping();
+    }
+
+    fn tick_physical_speed(&mut self, at: Duration) {
         let elapsed = self.pfp.surface.last_tick.map_or(0.0, |last| at.saturating_sub(last).as_secs_f64());
         self.pfp.surface.last_tick = Some(at);
         let sensitivity = self.pfp.touchpad_settings.sensitivity;
@@ -1183,10 +1487,6 @@ impl Instrument {
         if stopped {
             self.pfp.surface.smoothed_pressure = 0.0;
         }
-        if self.bow_mode.is_speed_bow() {
-            self.set_pfp_pressure(self.pfp.surface.smoothed_pressure.round().clamp(0.0, 127.0) as u8);
-        }
-        self.update_surface_mapping();
     }
 
     fn set_pfp_pressure(&mut self, pressure: u8) {
@@ -1273,9 +1573,22 @@ impl Instrument {
 
     pub fn process_touchpad(&mut self, frame: TouchpadFrame) -> Result<(), String> {
         if self.multiplayer.enabled && self.multiplayer.active_player.is_none() {
-            return self.with_player(0, |instrument| instrument.process_touchpad(frame));
+            let result = self.with_player(0, |instrument| instrument.process_touchpad_inner(frame));
+            self.with_player(1, |instrument| instrument.update_surface_mapping());
+            return result;
         }
-        if !self.bow_mode.is_touch_gated() {
+        let result = self.process_touchpad_inner(frame);
+        if self.mapping_library_active && !self.multiplayer.enabled {
+            let previous = self.selected_surface();
+            self.select_surface(ControlSource::Pmp);
+            self.update_surface_mapping();
+            self.select_surface(previous);
+        }
+        result
+    }
+
+    fn process_touchpad_inner(&mut self, frame: TouchpadFrame) -> Result<(), String> {
+        if !self.bow_mode.is_touch_gated() && !self.mapping_library_active {
             return Ok(());
         }
         self.select_surface(ControlSource::Touchpad);
@@ -1456,6 +1769,14 @@ impl Instrument {
     }
 
     fn process_surface_position(&mut self, x: Option<f64>, y: Option<f64>, at: Duration) {
+        if !self.bow_mode.is_touch_gated() {
+            self.sample_physical_only(x, y, at);
+            if self.pfp.surface.active {
+                self.update_numpad_axes(self.mapping_input_source(self.pfp.source));
+                self.update_surface_mapping();
+            }
+            return;
+        }
         let inversion = self.axis_inversion(self.pfp.source);
         let x = x.map(|value| if inversion.invert_x { 1.0 - value } else { value });
         let y = y.map(|value| if inversion.invert_y { 1.0 - value } else { value });
@@ -1476,7 +1797,7 @@ impl Instrument {
         if bow && self.pfp.surface.active && self.pfp.surface.expression_reset {
             self.set_pfp_pressure(0);
         }
-        let value = |position: f64| if bow { position * 127.0 } else { (position * 127.0).round() };
+        let value = |position: f64| position * 127.0;
         if let Some(x) = x {
             self.pfp.surface.x.update(value(x), at);
         }
@@ -1486,13 +1807,8 @@ impl Instrument {
         if !self.pfp.surface.active {
             return;
         }
-        self.update_numpad_axes(self.pfp.source);
-        if !bow {
-            if let Some(y) = y {
-                self.set_pfp_pressure(value(y) as u8);
-            }
-            self.update_pfp_modulation();
-        } else if (self.pfp.surface.bow_seeded_at.is_none()
+        self.update_numpad_axes(self.mapping_input_source(self.pfp.source));
+        if (self.pfp.surface.bow_seeded_at.is_none()
             || self.pfp.surface.bow_seeded_at == Some(at))
             && (self.pfp.surface.x.moved_at.is_some() || self.pfp.surface.y.moved_at.is_some())
         {
@@ -1502,16 +1818,52 @@ impl Instrument {
             self.pfp.surface.smoothed_pressure = pressure;
             self.pfp.surface.bow_seeded_at = Some(at);
             self.pfp.surface.last_tick = Some(at);
-            self.set_pfp_pressure(pressure.round() as u8);
+            if bow { self.set_pfp_pressure(pressure.round() as u8); }
+        }
+        if !bow {
+            if let Some(y) = y {
+                self.set_pfp_pressure(value(y).round() as u8);
+            }
+            self.update_pfp_modulation();
         }
         self.update_surface_mapping();
         self.sync_pfp_notes();
     }
 
     fn update_surface_mapping(&mut self) {
-        let Some(index) = BowModeView::MAPPING_SLOTS.iter().position(|slot| *slot == (self.bow_mode, self.pfp.source))
-            else { return };
-        let Some(cards) = &self.mapping_cards[index] else { return };
+        use crate::surface_mapping::MappingSource;
+        if !self.has_mapping_cards(self.bow_mode, self.pfp.source) { return; }
+        let mut cards = self.mapping_cards(self.bow_mode, self.pfp.source);
+        if self.mapping_library_active && !self.pfp.vibrato {
+            for card in &mut cards {
+                if matches!(card.source, MappingSource::TouchpadX | MappingSource::PmpX)
+                    && matches!(card.target, crate::surface_mapping::MappingTarget::Midi(_))
+                {
+                    card.enabled = false;
+                }
+            }
+        }
+        let physical_samples = |surface: &SurfaceState| {
+            let active = surface.active;
+            [
+                surface.x.sample.filter(|_| active).map(|(value, _)| value.round() as u8),
+                surface.y.sample.filter(|_| active).map(|(value, _)| value.round() as u8),
+                active.then_some(surface.onset_y),
+                active.then_some(surface.smoothed_pressure.round().clamp(0.0, 127.0) as u8),
+                surface.multitouch_values[0].and(surface.multitouch_distance),
+                surface.multitouch_values[1].and(surface.multitouch_area),
+            ]
+        };
+        let (touchpad, pmp) = if self.pfp.source == ControlSource::Touchpad {
+            (&self.pfp.surface, &self.pfp.other_surface)
+        } else {
+            (&self.pfp.other_surface, &self.pfp.surface)
+        };
+        let swapped = self.surface_sources_swapped_active();
+        let (touchpad, pmp) = if swapped { (pmp, touchpad) } else { (touchpad, pmp) };
+        let touchpad = if self.multiplayer.active_player == Some(1) { pmp } else { touchpad };
+        let touchpad_samples = physical_samples(touchpad);
+        let pmp_samples = physical_samples(pmp);
         let surface = &mut self.pfp.surface;
         let active = surface.active;
         let x = surface.x.sample.filter(|_| active).map(|(value, _)| value.round() as u8);
@@ -1520,16 +1872,31 @@ impl Instrument {
         let distance = surface.multitouch_values[0].and(surface.multitouch_distance);
         let area = surface.multitouch_values[1].and(surface.multitouch_area);
         let modulation = (active && self.pfp.vibrato && !self.bow_mode.is_speed_bow()).then_some(surface.modulation);
-        let samples = [x, y, active.then_some(surface.onset_y), speed,
-            active.then_some(surface.pressure), modulation, distance, area];
+        let mut samples = [None; MappingSource::ALL.len()];
+        samples[..8].copy_from_slice(&[x, y, active.then_some(surface.onset_y), speed,
+            active.then_some(surface.pressure), modulation, distance, area]);
+        samples[8..14].copy_from_slice(&touchpad_samples);
+        samples[14..20].copy_from_slice(&pmp_samples);
         if self.pfp.hold_mapping_multitouch {
-            surface.mapping.update_with_hold(cards, samples, true);
+            surface.mapping.update_with_hold(&cards, samples, true);
         } else {
-            surface.mapping.update(cards, samples);
+            surface.mapping.update(&cards, samples);
         }
-        let controls: Vec<_> = surface.mapping.resolved.iter().filter_map(|&(target, value, active)| {
+        if self.mapping_library_active {
+            use crate::midi::OutputDestination;
+            use crate::surface_mapping::MappingTarget;
+            let pressure = surface.mapping.resolved.iter().find_map(|&(target, value, active, _)| {
+                (active && matches!(target, MappingTarget::Midi(OutputDestination::ChannelPressure | OutputDestination::Cc(11))))
+                    .then_some(value)
+            }).unwrap_or(0);
+            surface.pressure = pressure;
+            self.pressure = if self.multiplayer.active_player.is_some() { pressure }
+                else { pressure.max(self.pfp.other_surface.pressure) };
+        }
+        let controls: Vec<_> = surface.mapping.resolved.iter().filter_map(|&(target, value, active, source)| {
             if let crate::surface_mapping::MappingTarget::Midi(destination) = target {
-                Some(crate::midi::SurfaceControl { destination, value, active })
+                Some(crate::midi::SurfaceControl { destination, value, active,
+                    source: source.physical_source(self.pfp.source, self.multiplayer.active_player == Some(1), swapped) })
             } else { None }
         }).collect();
         self.midi_port.set_surface_controls(&controls);
@@ -1551,7 +1918,7 @@ impl Instrument {
             return;
         }
         let Some((x, _)) = self.pfp.surface.x.sample else { return };
-        let value = x as u8;
+        let value = x.round() as u8;
         if self.pfp.surface.modulation != value || self.pfp.surface.modulation_reset
         {
             self.midi_port.set_modulation(value);
@@ -1603,6 +1970,8 @@ mod tests {
     }
 
     impl MidiPort for RecordingMidi {
+        fn set_multiplayer_outputs(&mut self, _: bool) -> Result<(), String> { Ok(()) }
+        fn set_output_channel(&mut self, _: u8) -> Result<(), String> { Ok(()) }
         fn set_multitouch_distance(&mut self, value: u8) {
             self.1.lock().unwrap().push(MultitouchOutput::Distance(value));
         }
@@ -3193,6 +3562,122 @@ mod tests {
     }
 
     #[test]
+    fn pad_speed_mapping_starts_on_first_movement_and_stops() {
+        use crate::surface_mapping::{MappingCard, MappingSource, MappingTarget};
+        for source in ControlSource::ALL {
+            let (mut instrument, _) = setup(BowModeView::Pad);
+            instrument.configure_mapping_cards(BowModeView::Pad, source, Some(vec![
+                MappingCard { source: MappingSource::Speed, target: MappingTarget::Gate,
+                    ..MappingCard::default() },
+            ])).unwrap();
+            if source == ControlSource::Touchpad {
+                pad(&mut instrument, Some((0.2, 0.5)), 0);
+                pad(&mut instrument, Some((0.21, 0.5)), 20);
+            } else {
+                touch(&mut instrument, 64, 0);
+                midi(&mut instrument, [0xB0, 40, 1], 20);
+            }
+            assert!(instrument.surface(source).mapping.value(MappingTarget::Gate).unwrap() > 0);
+            instrument.tick_pfp(Duration::from_millis(120));
+            assert_eq!(instrument.surface(source).mapping.value(MappingTarget::Gate), Some(0));
+        }
+    }
+
+    #[test]
+    fn pad_speed_mapping_matches_bow_for_sub_midi_step_movement() {
+        use crate::surface_mapping::{MappingCard, MappingSource, MappingTarget};
+        let speeds = [BowModeView::Bow, BowModeView::Pad].map(|mode| {
+            let (mut instrument, _) = setup(mode);
+            instrument.configure_mapping_cards(mode, ControlSource::Touchpad, Some(vec![
+                MappingCard { source: MappingSource::Speed, target: MappingTarget::Gate,
+                    ..MappingCard::default() },
+            ])).unwrap();
+            pad(&mut instrument, Some((0.2, 0.5)), 0);
+            pad(&mut instrument, Some((0.201, 0.5)), 20);
+            instrument.surface(ControlSource::Touchpad).mapping.value(MappingTarget::Gate).unwrap()
+        });
+        assert!(speeds[0] > 0);
+        assert_eq!(speeds[0], speeds[1]);
+    }
+
+    #[test]
+    fn multiplayer_finger_cc_gates_notes_and_blocks_stale_contact_after_panic() {
+        use crate::surface_mapping::{MappingCard, MappingSource, MappingTarget};
+        let (mut instrument, out) = setup(BowModeView::Pad);
+        instrument.set_multiplayer_enabled(true).unwrap();
+        instrument.configure_pfp(PfpConfig { fingers_cc: Some(50), distance_cc: Some(51),
+            area_cc: Some(52), ..Default::default() }).unwrap();
+        instrument.configure_mapping_cards(BowModeView::Pad, ControlSource::Pmp, Some(vec![
+            MappingCard { source: MappingSource::Area, target: MappingTarget::Gate, ..Default::default() },
+            MappingCard { source: MappingSource::Y, target: MappingTarget::Velocity, ..Default::default() },
+        ])).unwrap();
+        instrument.process_key_event("secondary", 0x5A, KeyPressState::Down);
+        out.take();
+        midi(&mut instrument, [0x90, 36, 100], 0);
+        midi(&mut instrument, [0xB0, 41, 90], 1);
+        assert!(out.notes().is_empty(), "PMP note messages do not gate multiplayer");
+        midi(&mut instrument, [0xB0, 50, 1], 2);
+        assert_eq!(out.notes(), [(60, 90)]);
+        midi(&mut instrument, [0xB0, 50, 2], 3);
+        assert!(out.notes().is_empty(), "additional fingers do not retrigger");
+        midi(&mut instrument, [0xB0, 50, 3], 3);
+        midi(&mut instrument, [0xB0, 52, 0], 3);
+        assert_eq!(instrument.surface(ControlSource::Pmp).mapping.value(MappingTarget::Gate), Some(0));
+        instrument.midi_panic();
+        assert_eq!(out.notes(), [(60, 0)]);
+        midi(&mut instrument, [0xB0, 50, 3], 4);
+        midi(&mut instrument, [0xB0, 41, 90], 5);
+        assert!(out.notes().is_empty());
+        midi(&mut instrument, [0xB0, 50, 0], 6);
+        assert_eq!(instrument.surface(ControlSource::Pmp).midi_position, [None; 2]);
+        instrument.process_key_event("secondary", 0x5A, KeyPressState::Up);
+        instrument.process_key_event("secondary", 0x5A, KeyPressState::Down);
+        midi(&mut instrument, [0xB0, 41, 80], 7);
+        midi(&mut instrument, [0xB0, 50, 1], 7);
+        assert_eq!(out.notes(), [(60, 80)]);
+        midi(&mut instrument, [0xB0, 50, 0], 9);
+        assert_eq!(out.notes(), [(60, 0)]);
+    }
+
+    #[test]
+    fn multiplayer_reports_missing_finger_cc_without_triggering_notes() {
+        let (mut instrument, out) = setup(BowModeView::Pad);
+        instrument.set_multiplayer_enabled(true).unwrap();
+        instrument.process_key_event("secondary", 0x5A, KeyPressState::Down);
+        out.take();
+        midi(&mut instrument, [0xB0, 41, 90], 0);
+        midi(&mut instrument, [0x90, 36, 100], 1);
+        assert!(out.notes().is_empty());
+        assert!(instrument.pfp.error.as_deref().is_some_and(|error| error.contains("Fingers CC")));
+    }
+
+    #[test]
+    fn pmp_multitouch_samples_require_matching_finger_count_and_accept_zero() {
+        use crate::surface_mapping::{MappingCard, MappingSource, MappingTarget};
+        let (mut instrument, _) = setup(BowModeView::Pad);
+        instrument.configure_pfp(PfpConfig { fingers_cc: Some(50), distance_cc: Some(51),
+            area_cc: Some(52), ..Default::default() }).unwrap();
+        instrument.configure_mapping_cards(BowModeView::Pad, ControlSource::Pmp, Some(vec![
+            MappingCard { source: MappingSource::Distance, target: MappingTarget::Gate, ..Default::default() },
+            MappingCard { source: MappingSource::Area, target: MappingTarget::Velocity, ..Default::default() },
+        ])).unwrap();
+        touch(&mut instrument, 80, 0);
+        midi(&mut instrument, [0xB0, 51, 40], 3);
+        assert_eq!(instrument.surface(ControlSource::Pmp).mapping.value(MappingTarget::Gate), None);
+        midi(&mut instrument, [0xB0, 50, 2], 4);
+        midi(&mut instrument, [0xB0, 51, 0], 5);
+        assert_eq!(instrument.surface(ControlSource::Pmp).mapping.value(MappingTarget::Gate), Some(0));
+        midi(&mut instrument, [0xB0, 50, 3], 6);
+        midi(&mut instrument, [0xB0, 52, 0], 7);
+        assert_eq!(instrument.surface(ControlSource::Pmp).mapping.value(MappingTarget::Velocity), Some(0));
+        midi(&mut instrument, [0xB0, 50, 2], 8);
+        assert_eq!(instrument.pfp.input.distance, None, "distance must be fresh after area");
+        midi(&mut instrument, [0xB0, 51, 42], 9);
+        midi(&mut instrument, [0x80, 36, 0], 10);
+        assert_eq!(instrument.pfp.input.distance, None, "release must discard old geometry");
+    }
+
+    #[test]
     fn touchpad_smoothing_rejects_brief_speed_spikes_and_resets_on_lift() {
         let (mut instrument, _) = setup(BowModeView::Bow);
         pad(&mut instrument, Some((0.1, 0.5)), 0);
@@ -3277,7 +3762,7 @@ mod tests {
         let onset = out.notes();
         touch(&mut instrument, 20, 1);
         instrument.reset_pfp_input();
-        instrument.configure_pfp(PfpConfig { channel: 2, x_cc: 20, y_cc: 21 }).unwrap();
+        instrument.configure_pfp(PfpConfig { channel: 2, x_cc: 20, y_cc: 21, ..PfpConfig::default() }).unwrap();
         assert!(out.notes().is_empty());
         assert_eq!(instrument.notes_on.len(), 1);
         instrument.set_bow_mode(BowModeView::Pad);
@@ -3334,7 +3819,7 @@ mod tests {
     #[test]
     fn raw_monitor_works_without_a_pfp_mode_and_filters_the_applied_mapping() {
         let (mut instrument, out) = setup(BowModeView::Off);
-        instrument.configure_pfp(PfpConfig { channel: 3, x_cc: 20, y_cc: 21 }).unwrap();
+        instrument.configure_pfp(PfpConfig { channel: 3, x_cc: 20, y_cc: 21, ..PfpConfig::default() }).unwrap();
         midi(&mut instrument, [0xB0, 20, 100], 0);
         midi(&mut instrument, [0xB2, 40, 100], 1);
         midi(&mut instrument, [0xB2, 20, 128], 2);
@@ -3379,7 +3864,7 @@ mod tests {
         assert_eq!(instrument.view_model().pfp_input.velocity, Some(111));
         instrument.set_bow_mode(BowModeView::Off);
         assert_eq!(instrument.view_model().pfp_input.y, Some(50));
-        instrument.configure_pfp(PfpConfig { channel: 4, x_cc: 30, y_cc: 31 }).unwrap();
+        instrument.configure_pfp(PfpConfig { channel: 4, x_cc: 30, y_cc: 31, ..PfpConfig::default() }).unwrap();
         let input = instrument.view_model().pfp_input;
         assert_eq!((input.x, input.y, input.note, input.velocity), (None, None, None, None));
         assert_eq!((input.config.channel, input.config.x_cc, input.config.y_cc), (4, 30, 31));
@@ -3563,14 +4048,17 @@ mod tests {
     fn configurable_channel_and_ccs_filter_input_and_reject_invalid_mappings() {
         let (mut instrument, out) = setup(BowModeView::Pad);
         for config in [
-            PfpConfig { channel: 0, x_cc: 40, y_cc: 41 },
-            PfpConfig { channel: 17, x_cc: 40, y_cc: 41 },
-            PfpConfig { channel: 1, x_cc: 128, y_cc: 41 },
-            PfpConfig { channel: 1, x_cc: 40, y_cc: 40 },
+            PfpConfig { channel: 0, x_cc: 40, y_cc: 41, ..PfpConfig::default() },
+            PfpConfig { channel: 17, x_cc: 40, y_cc: 41, ..PfpConfig::default() },
+            PfpConfig { channel: 1, x_cc: 128, y_cc: 41, ..PfpConfig::default() },
+            PfpConfig { channel: 1, x_cc: 40, y_cc: 40, ..PfpConfig::default() },
+            PfpConfig { fingers_cc: Some(40), ..PfpConfig::default() },
+            PfpConfig { distance_cc: Some(50), area_cc: Some(50), ..PfpConfig::default() },
+            PfpConfig { fingers_cc: Some(128), ..PfpConfig::default() },
         ] {
             assert!(instrument.configure_pfp(config).is_err());
         }
-        instrument.configure_pfp(PfpConfig { channel: 3, x_cc: 20, y_cc: 21 }).unwrap();
+        instrument.configure_pfp(PfpConfig { channel: 3, x_cc: 20, y_cc: 21, ..PfpConfig::default() }).unwrap();
         key(&mut instrument, 0x5A, KeyPressState::Down);
         touch(&mut instrument, 100, 0);
         assert!(out.notes().is_empty());

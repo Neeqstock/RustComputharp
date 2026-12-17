@@ -159,10 +159,10 @@ impl Instrument {
             return Ok(());
         }
         crate::numpad::validate_numpad_routing(
-            self.numpad_configs(), crate::surface_mapping::legacy_mappings(self.output_mappings(), &self.mapping_card_banks()), self.multiplayer.enabled,
+            self.numpad_configs(), crate::surface_mapping::legacy_mappings(self.output_mappings(), &self.effective_mapping_card_banks(self.multiplayer.enabled)), self.multiplayer.enabled,
             channels, &self.numpad_routes(),
         )?;
-        crate::surface_mapping::validate_card_routing(&self.mapping_card_banks(), self.numpad_deck(),
+        crate::surface_mapping::validate_card_routing(&self.effective_mapping_card_banks(self.multiplayer.enabled), self.numpad_deck(),
             self.multiplayer.enabled || cfg!(target_os = "linux"),
             if self.multiplayer.enabled { channels } else { [1, 1] }, &self.numpad_routes())?;
         if self.multiplayer.enabled {

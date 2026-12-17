@@ -18,7 +18,8 @@ const BLACK: Color = Color::BLACK;
 const SECONDARY: Color = Color::from_rgb(0.624, 0.624, 0.624);
 const CONFLICT_RED: Color = Color::from_rgb(1.0, 0.25, 0.25);
 pub const DESIGN_WIDTH: f32 = 1500.0;
-const UI_TEXT_PX: f32 = terminal::TEXT_PX;
+const UI_TEXT_PX: f32 = 14.0;
+const MENU_TEXT_PX: f32 = terminal::TEXT_PX;
 const CONSOLE_WIDTH: f32 = 280.0;
 const GAP: f32 = 12.0;
 const FRAME_PADDING: f32 = 12.0;
@@ -27,8 +28,19 @@ const BOTTOM_ROW_HEIGHT: f32 = 170.0;
 const STATUS_ROW_HEIGHT: f32 = 175.0;
 const XY_SIZE: f32 = 120.0;
 
+fn pmp_point(input: &computharp_core::pfp::PfpInputMonitor, multiplayer: bool) -> Option<(f64, f64)> {
+    let active = if multiplayer { input.config.fingers_cc.is_some() && input.fingers > 0 }
+        else { input.note.is_some() };
+    active.then_some(()).and(input.x.zip(input.y))
+        .map(|(x, y)| (f64::from(x) / 127.0, 1.0 - f64::from(y) / 127.0))
+}
+
 fn opacity(transparency: u8) -> f32 {
     1.0 - f32::from(transparency) / 100.0
+}
+
+fn wood_opacity(display: KeyboardDisplay) -> f32 {
+    display.wood_plank.map_or_else(|| opacity(display.background_transparency), |enabled| if enabled { 1.0 } else { 0.0 })
 }
 
 fn transparent_background(color: Color, transparency: u8) -> Color {
@@ -136,6 +148,9 @@ pub struct PfpControls {
 pub enum LearnTarget {
     X,
     Y,
+    Fingers,
+    Distance,
+    Area,
 }
 
 impl Default for PfpControls {
@@ -214,8 +229,8 @@ impl IcedAdapter {
         let physical_labels = editor_active || vm.mapping_editor.is_some();
         let main = if let Some(editor) = &vm.mapping_editor {
             render_mapping_rows(profile, primary, secondary, scale, display, editor, key_h)
-        } else if editor_active {
-            render_arpeggiator_rows(profile, primary, secondary, scale, display, key_h)
+        } else if let Some(editor) = &vm.arpeggiator_editor {
+            render_arpeggiator_rows(profile, primary, secondary, scale, display, editor, key_h)
         } else {
             render_rows(&main_layout(profile), primary, secondary, scale, display, false, false, key_h)
         };
@@ -240,12 +255,12 @@ impl IcedAdapter {
         };
         let keyboard = container(keyboard).width(Length::Fill).height(key_h * 6.0);
 
-        let pfp_point = vm.pfp_input.note.is_some()
-            .then_some(()).and(vm.pfp_input.x.zip(vm.pfp_input.y))
-            .map(|(x, y)| (f64::from(x) / 127.0, 1.0 - f64::from(y) / 127.0));
+        let pfp_point = pmp_point(&vm.pfp_input, vm.players.is_some());
         let (touchpad_label, touchpad_points, held) = touchpad_plot(vm, touchpad);
         let bottom = row![
-            terminal::screen_sized(levels_panel(vm), Length::Fill, Length::Fill, display.screen_transparency),
+            terminal::screen_sized(if let Some(editor) = &vm.arpeggiator_editor {
+                arpeggiator_info(editor)
+            } else { levels_panel(vm) }, Length::Fill, Length::Fill, display.screen_transparency),
             terminal::xy_pad_contacts(touchpad_label, touchpad_points, XY_SIZE, held, display.screen_transparency),
             terminal::xy_pad_contacts("PMP", pfp_point.as_slice(), XY_SIZE, false, display.screen_transparency),
         ].spacing(GAP).height(BOTTOM_ROW_HEIGHT);
@@ -259,7 +274,7 @@ impl IcedAdapter {
             image(self.light_wood.clone())
                 .width(Length::Fill)
                 .height(Length::Fill)
-                .opacity(opacity(display.background_transparency))
+                .opacity(wood_opacity(display))
                 .content_fit(ContentFit::Fill),
             container(column![main, status_row(vm, display.screen_transparency)].spacing(GAP)).padding(FRAME_PADDING),
         ]
@@ -301,34 +316,64 @@ fn touchpad_plot<'a>(
 ) -> (&'static str, &'a [(f64, f64)], bool) {
     if touchpad.contacts.is_empty() {
         if let Some(position) = &vm.touchpad_held_position {
-            return ("touchpad HOLD", std::slice::from_ref(position), true);
+            return ("Touchpad HOLD", std::slice::from_ref(position), true);
         }
     }
-    ("touchpad", &touchpad.contacts, false)
+    ("Touchpad", &touchpad.contacts, false)
 }
 
-fn output_levels(vm: &ViewModel) -> Vec<(String, Option<u8>)> {
-    let mut levels = Vec::new();
-    if vm.bow_mode.is_touch_gated() {
-        let held = if vm.output_held { " HOLD" } else { "" };
-        levels.push((format!("{} Y{} > {}", vm.output_source, held, vm.output_mapping.expression.label()), Some(vm.pressure)));
-        if !vm.bow_mode.is_speed_bow() {
-            levels.push((format!("X > {}", vm.output_mapping.modulation.label()), Some(vm.modulation)));
-        }
-        levels.push((format!("Distance > {}", vm.touchpad_output_mapping.multitouch_distance.label()), vm.multitouch_distance));
-        levels.push((format!("Area > {}", vm.touchpad_output_mapping.multitouch_area.label()), vm.multitouch_area));
-    } else {
-        levels.push(("Expression (CC11)".into(), Some(vm.pressure)));
+const OUTPUT_SPACING: f32 = 2.0;
+const OUTPUT_ROWS: usize = ((BOTTOM_ROW_HEIGHT - 20.0 - terminal::LEVEL_ROW_HEIGHT)
+    / (terminal::LEVEL_ROW_HEIGHT + OUTPUT_SPACING)) as usize;
+
+fn output_visible_count(total: usize, slots: usize) -> (usize, usize) {
+    if total <= slots { (total, 0) }
+    else {
+        let visible = slots.saturating_sub(1);
+        (visible, total - visible)
     }
-    levels
+}
+
+fn output_column(title: &'static str, levels: &[computharp_core::view_model::SurfaceOutputView]) -> Element<'static, Message> {
+    let mut panel = column![
+        container(text(title).font(terminal::MONO).size(terminal::TEXT_PX).color(terminal::ACCENT))
+            .height(terminal::LEVEL_ROW_HEIGHT),
+    ].spacing(OUTPUT_SPACING).width(Length::FillPortion(1));
+    let (visible, remaining) = output_visible_count(levels.len(), OUTPUT_ROWS);
+    for level in levels.iter().take(visible) {
+        panel = panel.push(terminal::level(&level.label, level.value));
+    }
+    if remaining > 0 {
+        panel = panel.push(container(text(format!("...{remaining} more"))
+            .font(terminal::MONO).size(terminal::TEXT_PX).color(terminal::DIM))
+            .height(terminal::LEVEL_ROW_HEIGHT));
+    }
+    panel.into()
 }
 
 fn levels_panel(vm: &ViewModel) -> Element<'static, Message> {
-    let mut panel = column![].spacing(6);
-    for (label, value) in output_levels(vm) {
-        panel = panel.push(terminal::level(&label, value, 20));
-    }
-    panel.into()
+    row![
+        output_column("Output Touchpad", &vm.surface_outputs[0]),
+        output_column("Output PMP", &vm.surface_outputs[1]),
+    ].spacing(12).width(Length::Fill).into()
+}
+
+fn arpeggiator_info(editor: &computharp_core::view_model::ArpeggiatorEditorView) -> Element<'static, Message> {
+    let hidden = match (editor.hidden_left, editor.hidden_right) {
+        (true, true) => "Steps hidden: left and right",
+        (true, false) => "Steps hidden: left",
+        (false, true) => "Steps hidden: right",
+        (false, false) => "All active steps visible",
+    };
+    column![
+        text("Arpeggio editor").font(terminal::MONO).size(terminal::TEXT_PX).color(terminal::ACCENT),
+        text(format!("KB{}: {}", editor.player + 1, editor.name))
+            .font(terminal::MONO).size(terminal::TEXT_PX).color(terminal::TEXT)
+            .wrapping(iced::widget::text::Wrapping::None),
+        text(format!("Length: {} steps | Grid: 1/{}", editor.length, editor.subdivision))
+            .font(terminal::MONO).size(terminal::TEXT_PX).color(terminal::TEXT),
+        text(hidden).font(terminal::MONO).size(terminal::TEXT_PX).color(terminal::DIM),
+    ].spacing(3).width(Length::Fill).clip(true).into()
 }
 
 fn octave_text(value: i32) -> String {
@@ -380,6 +425,9 @@ fn midi_status_lines(vm: &ViewModel) -> Vec<(&'static str, String)> {
     };
     lines.push(("master", vm.master_pitch.to_string()));
     lines.push(("program", format!("KB1 {} / KB2 {}", vm.numpad_programs[0], vm.numpad_programs[1])));
+    if vm.surface_sources_swapped {
+        lines.push(("sources", "Touchpad <-> PMP".into()));
+    }
     lines
 }
 
@@ -418,9 +466,9 @@ fn music_panel(vm: &ViewModel, transparency: u8) -> Element<'static, Message> {
         text("MUSIC").font(terminal::MONO).size(terminal::TEXT_PX).color(terminal::ACCENT),
         Space::with_width(Length::Fill),
         terminal::clock_dial(vm.clock.phase, 28.0),
-        text(clock_label(vm.clock)).font(terminal::MONO).size(11.0).color(terminal::TEXT),
+        text(clock_label(vm.clock)).font(terminal::MONO).size(terminal::TEXT_PX).color(terminal::TEXT),
     ].spacing(4).align_y(iced::Alignment::Center);
-    let mut music = column![header].spacing(0);
+    let mut music = column![header].spacing(2);
     for (label, value) in music_status_lines(vm) {
         music = music.push(terminal::line(label, value));
     }
@@ -455,15 +503,15 @@ fn console_menu(
     let active = console.active;
     let color = |focused| if active { focused } else { terminal::DIM };
     let mut menu = column![
-        text(console.breadcrumb.clone()).font(terminal::MONO).size(terminal::TEXT_PX).color(terminal::DIM),
+        text(console.breadcrumb.clone()).font(terminal::MONO).size(MENU_TEXT_PX).color(terminal::DIM),
     ].spacing(2);
     for (warning, color) in conflict_lines(console) {
         menu = menu.push(text(warning).font(terminal::MONO)
-            .size(terminal::TEXT_PX).color(color));
+            .size(MENU_TEXT_PX).color(color));
     }
     if let Some(message) = &console.message {
         menu = menu.push(text(message.clone()).font(terminal::MONO)
-            .size(terminal::TEXT_PX).color(terminal::WARN));
+            .size(MENU_TEXT_PX).color(terminal::WARN));
     }
     for (index, entry) in console.entries.iter().enumerate() {
         let selected = index == console.cursor;
@@ -471,12 +519,12 @@ fn console_menu(
         let mut lines = column![
             text(format!("{}{}{} {}", if selected { ">" } else { " " },
                 if index == 9 { 0 } else { index + 1 }, marker, entry.label))
-                .font(terminal::MONO).size(terminal::TEXT_PX)
+                .font(terminal::MONO).size(MENU_TEXT_PX)
                 .color(if selected && active { BLACK } else { color(terminal::TEXT) }),
         ].spacing(0);
         if let Some(value) = &entry.value {
             let value = if entry.editable && selected { format!("   < {value} >") } else { format!("     {value}") };
-            lines = lines.push(text(value).font(terminal::MONO).size(terminal::TEXT_PX)
+            lines = lines.push(text(value).font(terminal::MONO).size(MENU_TEXT_PX)
                 .color(if selected && active { BLACK } else { terminal::DIM }));
         }
         menu = menu.push(container(lines).width(Length::Fill).padding([2, 3])
@@ -487,26 +535,26 @@ fn console_menu(
             }));
     }
     for line in &console.footer {
-        menu = menu.push(text(line.clone()).font(terminal::MONO).size(terminal::TEXT_PX).color(terminal::DIM));
+        menu = menu.push(text(line.clone()).font(terminal::MONO).size(MENU_TEXT_PX).color(terminal::DIM));
     }
     let learning = pfp.learning.map(|target| format!("Move the controller's {target:?} control..."));
     for message in [learning, pfp.error.clone()].into_iter().flatten() {
-        menu = menu.push(text(message).font(terminal::MONO).size(terminal::TEXT_PX).color(color(terminal::WARN)));
+        menu = menu.push(text(message).font(terminal::MONO).size(MENU_TEXT_PX).color(color(terminal::WARN)));
     }
     if console.edit.is_some() {
         return scrollable(menu.push(text("edit in bottom-right screen").font(terminal::MONO)
-            .size(terminal::TEXT_PX).color(terminal::DIM))).height(Length::Fill).into();
+            .size(MENU_TEXT_PX).color(terminal::DIM))).height(Length::Fill).into();
     }
     if !active {
         return scrollable(menu
-            .push(text("playing  Esc to focus menu").font(terminal::MONO).size(terminal::TEXT_PX).color(terminal::DIM))
-            .push(text("INS / CANC assign KB1 / KB2").font(terminal::MONO).size(terminal::TEXT_PX).color(terminal::DIM)))
+            .push(text("playing  Esc to focus menu").font(terminal::MONO).size(MENU_TEXT_PX).color(terminal::DIM))
+            .push(text("INS / CANC assign KB1 / KB2").font(terminal::MONO).size(MENU_TEXT_PX).color(terminal::DIM)))
             .height(Length::Fill).into();
     }
     menu = menu
-        .push(text("1-9,0 open/apply  up/down move").font(terminal::MONO).size(terminal::TEXT_PX).color(terminal::DIM))
-        .push(text("left/right edit  numpad +/- step").font(terminal::MONO).size(terminal::TEXT_PX).color(terminal::DIM))
-        .push(text("Enter open  Backspace back").font(terminal::MONO).size(terminal::TEXT_PX).color(terminal::DIM));
+        .push(text("1-9,0 open/apply  up/down move").font(terminal::MONO).size(MENU_TEXT_PX).color(terminal::DIM))
+        .push(text("left/right edit  numpad +/- step").font(terminal::MONO).size(MENU_TEXT_PX).color(terminal::DIM))
+        .push(text("Enter open  Backspace back").font(terminal::MONO).size(MENU_TEXT_PX).color(terminal::DIM));
     scrollable(menu).height(Length::Fill).into()
 }
 
@@ -551,16 +599,16 @@ fn main_layout(profile: KeyboardProfile) -> [Vec<KeySpec>; 6] {
             KeySpec::unmapped("Scr"), KeySpec::unmapped("Pause"),
         ],
         vec![
-            KeySpec::fun("PMODE", 0xDC, 4),
+            KeySpec::fun("Play\nMode", 0xDC, 4),
             KeySpec::note("1", 0x31), KeySpec::note("2", 0x32),
             KeySpec::note("3", 0x33), KeySpec::note("4", 0x34),
             KeySpec::note("5", 0x35), KeySpec::note("6", 0x36),
             KeySpec::note("7", 0x37), KeySpec::note("8", 0x38),
             KeySpec::note("9", 0x39), KeySpec::note("0", 0x30),
             KeySpec::note("'", 0xDB), KeySpec::note("ì", 0xDD),
-            KeySpec::fun("TOUCH", 0x08, 8), KeySpec::space(2),
+            KeySpec::fun("Touch", 0x08, 8), KeySpec::space(2),
             KeySpec::fun("KB 1", 0x2D, 4), KeySpec::fun("Home", 0x24, 4),
-            KeySpec::fun("CARD-", 0x21, 4),
+            KeySpec::fun("Card-", 0x21, 4),
         ],
         vec![
             KeySpec::fun("Tab", 0x09, 6),
@@ -572,7 +620,7 @@ fn main_layout(profile: KeyboardProfile) -> [Vec<KeySpec>; 6] {
             KeySpec::note("è", 0xBA), KeySpec::note("+", 0xBB),
             KeySpec::fun("", 0x0D, 6), KeySpec::space(2),
             KeySpec::fun("KB 2", 0x2E, 4), KeySpec::fun("End", 0x23, 4),
-            KeySpec::fun("CARD+", 0x22, 4),
+            KeySpec::fun("Card+", 0x22, 4),
         ],
         vec![
             KeySpec::fun("Caps", 0x14, 7),
@@ -595,10 +643,10 @@ fn main_layout(profile: KeyboardProfile) -> [Vec<KeySpec>; 6] {
             KeySpec::fun("O +", 0x26, 4), KeySpec::space(4),
         ],
         vec![
-            KeySpec::fun("DRONE", 0xA2, 5), KeySpec::fun("Win", 0x5B, 5),
-            KeySpec::fun("Alt", 0xA4, 5), KeySpec::fun("OCTAVE", 0x20, 25),
+            KeySpec::fun("Drone", 0xA2, 5), KeySpec::fun("Win", 0x5B, 5),
+            KeySpec::fun("Alt", 0xA4, 5), KeySpec::fun("Octave", 0x20, 25),
             KeySpec::fun("AltGr", 0xA5, 5), KeySpec::fun("Win", 0x5C, 5),
-            KeySpec::fun("Menu", 0x5D, 5), KeySpec::fun("SEL", 0xA3, 5),
+            KeySpec::fun("Menu", 0x5D, 5), KeySpec::fun("Sel", 0xA3, 5),
             KeySpec::space(2), KeySpec::fun("T -", 0x25, 4),
             KeySpec::fun("O -", 0x28, 4), KeySpec::fun("T +", 0x27, 4),
         ],
@@ -610,12 +658,12 @@ fn main_layout(profile: KeyboardProfile) -> [Vec<KeySpec>; 6] {
         }
         KeyboardProfile::FullSizeJis => {
             rows[5] = vec![
-                KeySpec::fun("DRONE", 0xA2, 4), KeySpec::fun("Win", 0x5B, 4),
+                KeySpec::fun("Drone", 0xA2, 4), KeySpec::fun("Win", 0x5B, 4),
                 KeySpec::fun("Alt", 0xA4, 4), KeySpec::unmapped("NoConv"),
-                KeySpec::fun("OCTAVE", 0x20, 20), KeySpec::unmapped("Conv"),
+                KeySpec::fun("Octave", 0x20, 20), KeySpec::unmapped("Conv"),
                 KeySpec::unmapped("Kana"), KeySpec::fun("AltGr", 0xA5, 4),
                 KeySpec::fun("Win", 0x5C, 4), KeySpec::fun("Menu", 0x5D, 4),
-                KeySpec::fun("SEL", 0xA3, 4), KeySpec::space(2),
+                KeySpec::fun("Sel", 0xA3, 4), KeySpec::space(2),
                 KeySpec::fun("T -", 0x25, 4), KeySpec::fun("O -", 0x28, 4),
                 KeySpec::fun("T +", 0x27, 4),
             ];
@@ -648,10 +696,10 @@ fn main_layout(profile: KeyboardProfile) -> [Vec<KeySpec>; 6] {
             rows[4][12] = KeySpec::fun("Shift", 0xA1, 7);
             rows[4].push(KeySpec::fun("O +", 0x26, 4));
             rows[5] = vec![
-                KeySpec::fun("DRONE", 0xA2, 4), KeySpec::unmapped("Fn"),
+                KeySpec::fun("Drone", 0xA2, 4), KeySpec::unmapped("Fn"),
                 KeySpec::fun("Win", 0x5B, 4), KeySpec::fun("Alt", 0xA4, 4),
-                KeySpec::fun("OCTAVE", 0x20, 22), KeySpec::fun("AltGr", 0xA5, 4),
-                KeySpec::fun("Menu", 0x5D, 4), KeySpec::fun("SEL", 0xA3, 6),
+                KeySpec::fun("Octave", 0x20, 22), KeySpec::fun("AltGr", 0xA5, 4),
+                KeySpec::fun("Menu", 0x5D, 4), KeySpec::fun("Sel", 0xA3, 6),
                 KeySpec::fun("T -", 0x25, 4), KeySpec::fun("O -", 0x28, 4),
             ];
         }
@@ -670,15 +718,15 @@ fn numpad_layout(profile: KeyboardProfile) -> [Vec<KeySpec>; 6] {
     let top = match profile {
         KeyboardProfile::LaptopNumpadNav => vec![
             KeySpec::fun("Home", 0x24, 3), KeySpec::fun("End", 0x23, 3),
-            KeySpec::fun("CARD-", 0x21, 3), KeySpec::fun("CARD+", 0x22, 3),
+            KeySpec::fun("Card-", 0x21, 3), KeySpec::fun("Card+", 0x22, 3),
         ],
         KeyboardProfile::Compact96 => vec![
             KeySpec::fun("Home", 0x24, 3), KeySpec::fun("End", 0x23, 3),
-            KeySpec::fun("CARD-", 0x21, 3), KeySpec::fun("CARD+", 0x22, 3),
+            KeySpec::fun("Card-", 0x21, 3), KeySpec::fun("Card+", 0x22, 3),
         ],
         KeyboardProfile::LaptopIntegratedIso => vec![
             KeySpec::fun("Home", 0x24, 4), KeySpec::fun("End", 0x23, 4),
-            KeySpec::fun("CARD-", 0x21, 4),
+            KeySpec::fun("Card-", 0x21, 4),
         ],
         _ => vec![KeySpec::space(12)],
     };
@@ -823,8 +871,6 @@ fn arpeggiator_layout(profile: KeyboardProfile) -> ArpeggiatorLayout {
     ArpeggiatorLayout { leading, cells, trailing, bottom: rows[5].clone() }
 }
 
-const MAPPING_ENABLED: Color = Color::from_rgb(0.13, 0.32, 0.25);
-const MAPPING_DISABLED: Color = Color::from_rgb(0.25, 0.21, 0.19);
 const MAPPING_EMPTY: Color = Color::from_rgb(0.08, 0.08, 0.08);
 const MAPPING_SELECTED: Color = Color::from_rgb(1.0, 0.85, 0.35);
 
@@ -833,14 +879,15 @@ fn mapping_char_width(ch: char) -> usize {
 }
 
 fn mapping_label(slot: Option<&MappingSlotView>, key_h: f32, units: u16) -> String {
-    let Some(slot) = slot else { return "·".into() };
+    let Some(slot) = slot else { return String::new() };
+    if let Some(lines) = &slot.automatic_label { return lines.join("\n"); }
     // Keep at least eight pixels per glyph at the narrowest supported size.
     let width = (key_h * f32::from(units) / 4.0 - 8.0).max(0.0);
     let per_line = ((width / (0.65 * 8.0)) as usize).clamp(3, 10);
     let name = slot.name.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut lines = vec![String::new()];
     let mut widths = vec![0];
-    for ch in format!("{}{}", if slot.enabled { "+" } else { "-" }, name).chars() {
+    for ch in name.chars() {
         let char_width = mapping_char_width(ch);
         let last = lines.len() - 1;
         if widths[last] + char_width > per_line {
@@ -864,39 +911,38 @@ fn mapping_label(slot: Option<&MappingSlotView>, key_h: f32, units: u16) -> Stri
 }
 
 fn render_mapping_key(
-    slot: Option<&MappingSlotView>, key: KeySpec, key_h: f32, legends: KeyboardLegends, altgr: bool, edit: bool,
+    slot: Option<&MappingSlotView>, key: KeySpec, key_h: f32, display: KeyboardDisplay, menu: bool, edit: bool,
 ) -> Element<'static, Message> {
+    let legends = display.legends;
     let background = match slot {
-        Some(slot) if slot.enabled => MAPPING_ENABLED,
-        Some(_) => MAPPING_DISABLED,
+        Some(slot) => with_intensity(SCALE_COLORS[if slot.enabled { 3 } else { 0 }], display.color_saturation),
         None => MAPPING_EMPTY,
     };
+    let foreground = idle_key_text_color(background);
     let border = iced::Border {
         color: if slot.is_some_and(|slot| slot.selected) { MAPPING_SELECTED } else { Color::from_rgb(0.35, 0.35, 0.35) },
         width: if slot.is_some_and(|slot| slot.selected) { 3.0 } else { 1.0 },
         radius: 2.0.into(),
     };
-    let legend = if altgr {
-        key.code.filter(|code| [0x49, 0x4D, 0x41].into_iter()
-            .any(|letter| legends.shortcut_key(letter) == *code))
-            .and_then(|code| view_shortcut(code, legends)).map(str::to_string)
+    let legend = if menu {
+        key.code.and_then(|code| view_shortcut(code, legends)).map(str::to_string)
             .unwrap_or_else(|| mapping_label(slot, key_h, key.width))
     } else { mapping_label(slot, key_h, key.width) };
     let chars = legend.lines().map(|line| line.chars().map(mapping_char_width).sum()).max().unwrap_or(1);
-    let size = label_px(key_h, key.width, chars).min(((key_h - 18.0) / 2.4).max(6.0));
+    let size = numpad_label_px(key_h, key.width, chars).min(((key_h - 18.0) / 2.4).max(6.0));
     let physical = physical_key_legend(key, legends);
     let header_size = numpad_label_px(key_h, key.width, physical.chars().count() + if edit { 4 } else { 0 })
         .min((key_h * 0.19).clamp(7.0, 12.0));
     let mut header = row![
-        container(text(physical).font(terminal::MONO).size(header_size).color(WHITE))
+        container(text(physical).font(terminal::MONO).size(header_size).color(foreground))
             .width(Length::Fill),
     ];
     if edit {
-        header = header.push(text("EDIT").font(terminal::MONO).size(header_size).color(WHITE));
+        header = header.push(text("Edit").font(terminal::MONO).size(header_size).color(foreground));
     }
     let contents = column![
         container(header).width(Length::Fill).height(Length::Shrink),
-        container(text(legend).font(terminal::MONO).size(size).color(WHITE)
+        container(text(legend).font(terminal::MONO).size(size).color(foreground)
         .align_x(iced::alignment::Horizontal::Center)
         .wrapping(iced::widget::text::Wrapping::None))
             .width(Length::Fill).height(Length::Fill)
@@ -920,7 +966,7 @@ fn render_mapping_rows(
             let content = match key.code {
                 Some(code) if computharp_core::surface_mapping::mapping_editor_key(code) => {
                     render_mapping_key(editor.slots.iter().find(|slot| slot.key_code == code), key, key_h,
-                        display.legends, altgr_active(primary, secondary),
+                        display, menu_active(primary, secondary),
                         primary.selector_active || secondary.selector_active)
                 }
                 _ => render_key(key, primary, secondary, scale, display, false, true, key_h, key_h),
@@ -933,20 +979,98 @@ fn render_mapping_rows(
 }
 
 const ARP_REGION_BORDER: f32 = 3.0;
+const ARP_HEADER: f32 = 16.0;
+
+struct ArpeggiatorGridOverlay {
+    editor: computharp_core::view_model::ArpeggiatorEditorView,
+    color_saturation: u8,
+}
+
+fn arp_bar(step: usize, subdivision: u16, meter: computharp_core::clock_view::ClockMeter) -> usize {
+    step * usize::from(meter.denominator) / (usize::from(subdivision) * usize::from(meter.numerator)) + 1
+}
+
+fn arp_beat_boundary(step: usize, subdivision: u16, meter: computharp_core::clock_view::ClockMeter) -> bool {
+    (step * usize::from(meter.denominator)) % usize::from(subdivision) == 0
+}
+
+fn arp_line_color(
+    step: usize, subdivision: u16, meter: computharp_core::clock_view::ClockMeter, saturation: u8,
+) -> Option<Color> {
+    let position = step * usize::from(meter.denominator);
+    if position % (usize::from(subdivision) * usize::from(meter.numerator)) == 0 {
+        Some(with_intensity(SCALE_COLORS[0], saturation))
+    } else if arp_beat_boundary(step, subdivision, meter) {
+        Some(WHITE)
+    } else {
+        None
+    }
+}
+
+fn arp_position_label(step: usize, subdivision: u16, meter: computharp_core::clock_view::ClockMeter) -> String {
+    let beat = step * usize::from(meter.denominator) / usize::from(subdivision)
+        % usize::from(meter.numerator) + 1;
+    format!("{}.{}", arp_bar(step, subdivision, meter), beat)
+}
+
+impl<Message> canvas::Program<Message> for ArpeggiatorGridOverlay {
+    type State = ();
+
+    fn draw(&self, _: &(), renderer: &iced::Renderer, _: &iced::Theme, bounds: iced::Rectangle,
+        _: iced::mouse::Cursor) -> Vec<canvas::Geometry>
+    {
+        let editor = &self.editor;
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        let width = bounds.width / 10.0;
+        for column in 0..10 {
+            let step = editor.offset + column;
+            let x = column as f32 * width;
+            let beat = arp_beat_boundary(step, editor.subdivision, editor.meter);
+            if let Some(color) = arp_line_color(step, editor.subdivision, editor.meter, self.color_saturation) {
+                frame.fill_rectangle(iced::Point::new(x, ARP_HEADER),
+                    iced::Size::new(2.0, bounds.height - ARP_HEADER), color);
+            }
+            if column == 0 || beat {
+                frame.fill_text(canvas::Text {
+                    content: arp_position_label(step, editor.subdivision, editor.meter),
+                    position: iced::Point::new(x + if column == 0 && editor.hidden_left { 14.0 } else { 4.0 }, 1.0),
+                    color: terminal::TEXT, size: 11.0.into(), font: terminal::MONO,
+                    ..Default::default()
+                });
+            }
+        }
+        for (visible, label, x) in [(editor.hidden_left, "<", 0.0),
+            (editor.hidden_right, ">", bounds.width - 10.0)] {
+            if visible {
+                frame.fill_text(canvas::Text { content: label.into(), position: iced::Point::new(x, 1.0),
+                    color: WHITE, size: 12.0.into(), font: terminal::MONO, ..Default::default() });
+            }
+        }
+        vec![frame.into_geometry()]
+    }
+}
 
 fn render_arpeggiator_rows(
     profile: KeyboardProfile, primary: &KeyboardView, secondary: &KeyboardView,
-    scale: Option<&ScaleView>, display: KeyboardDisplay, key_h: f32,
+    scale: Option<&ScaleView>, display: KeyboardDisplay,
+    editor: &computharp_core::view_model::ArpeggiatorEditorView, key_h: f32,
 ) -> Element<'static, Message> {
     let layout = arpeggiator_layout(profile);
-    let cell_h = key_h - 2.0 * ARP_REGION_BORDER / 5.0;
+    let cell_h = key_h - (2.0 * ARP_REGION_BORDER + ARP_HEADER) / 5.0;
     let side = |keys: &[Vec<KeySpec>]| {
         let width = keys[0].iter().map(|key| key.width).sum();
         container(render_rows(keys, primary, secondary, scale, display, true, true, cell_h))
-            .padding(iced::Padding { top: ARP_REGION_BORDER, bottom: ARP_REGION_BORDER, left: 0.0, right: 0.0 })
+            .padding(iced::Padding { top: ARP_REGION_BORDER + ARP_HEADER, bottom: ARP_REGION_BORDER, left: 0.0, right: 0.0 })
             .width(Length::FillPortion(width)).height(key_h * 5.0)
     };
-    let grid = container(render_rows(&layout.cells, primary, secondary, scale, display, true, true, cell_h))
+    let cells = container(render_rows(&layout.cells, primary, secondary, scale, display, true, true, cell_h))
+        .padding(iced::Padding { top: ARP_HEADER, ..iced::Padding::ZERO });
+    let grid = container(stack![
+        cells,
+        canvas::Canvas::new(ArpeggiatorGridOverlay {
+            editor: editor.clone(), color_saturation: display.color_saturation,
+        }).width(Length::Fill).height(Length::Fill),
+    ])
         .padding(ARP_REGION_BORDER)
         .width(Length::FillPortion(40))
         .height(key_h * 5.0)
@@ -984,7 +1108,7 @@ fn render_numpad(
 ) -> Element<'static, Message> {
     let right = column![
         if display.profile == KeyboardProfile::LaptopIntegratedIso {
-            render_key(KeySpec::fun("CARD+", 0x22, 4), primary, secondary, scale, display, editor_active, physical_labels, key_h, key_h)
+            render_key(KeySpec::fun("Card+", 0x22, 4), primary, secondary, scale, display, editor_active, physical_labels, key_h, key_h)
         } else {
             Space::with_height(key_h).into()
         },
@@ -1058,15 +1182,26 @@ fn physical_key_legend(key: KeySpec, legends: KeyboardLegends) -> String {
 }
 
 fn view_shortcut(code: u16, legends: KeyboardLegends) -> Option<&'static str> {
-    if code == legends.shortcut_key(0x49) || code == 0x7A { Some("INSTRU\nMENT") }
-    else if code == legends.shortcut_key(0x4D) { Some("MAPPING") }
-    else if code == legends.shortcut_key(0x41) || code == 0x7B { Some("ARP\nEDITOR") }
-    else if code == legends.shortcut_key(0x51) { Some("CLOCK") }
+    if code == 0x6B { Some("Scale >") }
+    else if code == 0x6D { Some("Scale <") }
+    else if code == legends.shortcut_key(0x49) { Some("Instru\nment") }
+    else if code == legends.shortcut_key(0x4D) { Some("Mapping") }
+    else if code == legends.shortcut_key(0x41) { Some("Arp\nEditor") }
+    else if code == legends.shortcut_key(0x51) { Some("Clock") }
+    else if code == legends.shortcut_key(0x46) { Some("Full\nscreen") }
+    else if code == legends.shortcut_key(0x57) { Some("Frame") }
+    else if code == legends.shortcut_key(0x44) { Some("Multi\ntouch") }
+    else if code == legends.shortcut_key(0x54) { Some("Trans\nparency") }
+    else if code == legends.shortcut_key(0x42) { Some("Back\nground") }
+    else if (0x70..=0x7B).contains(&code) {
+        Some(["Arp 1", "Arp 2", "Arp 3", "Arp 4", "Arp 5", "Arp 6",
+            "Arp 7", "Arp 8", "Arp 9", "Arp 10", "Arp 11", "Arp 12"][usize::from(code - 0x70)])
+    }
     else { None }
 }
 
-fn editor_key_legend(key: KeySpec, legends: KeyboardLegends, altgr: bool) -> String {
-    if altgr {
+fn editor_key_legend(key: KeySpec, legends: KeyboardLegends, menu: bool) -> String {
+    if menu {
         if let Some(shortcut) = key.code.and_then(|code| view_shortcut(code, legends)) {
             return shortcut.into();
         }
@@ -1074,23 +1209,22 @@ fn editor_key_legend(key: KeySpec, legends: KeyboardLegends, altgr: bool) -> Str
     physical_key_legend(key, legends)
 }
 
-fn selector_shortcut(code: u16) -> Option<&'static str> {
+fn selector_shortcut(code: u16, banks_active: bool) -> Option<&'static str> {
     match code {
-        0x6A => Some("PANIC"),
-        0x6B => Some("SCL+"),
-        0x6D => Some("SCL-"),
+        0x6A => Some("Panic"),
+        0x6B => Some(if banks_active { "Map >" } else { "Scl+" }),
+        0x6D => Some(if banks_active { "Map <" } else { "Scl-" }),
         0x21 => Some("MIDI+"),
         0x22 => Some("MIDI-"),
-        0xA5 => Some("MULTI"),
-        0xA2 => Some("ARP\nQUANT"),
+        0xA2 => Some("Arp\nQuant"),
         _ => None,
     }
 }
 
-fn altgr_active(primary: &KeyboardView, secondary: &KeyboardView) -> bool {
+fn menu_active(primary: &KeyboardView, secondary: &KeyboardView) -> bool {
     [primary, secondary].iter().any(|keyboard| {
         keyboard.device_name.is_some() && !keyboard.selector_active
-            && keyboard.fun_keys.iter().any(|key| key.key_code == 0xA5 && key.state == KeyPressState::Down)
+            && keyboard.fun_keys.iter().any(|key| key.key_code == 0x5D && key.state == KeyPressState::Down)
     })
 }
 
@@ -1098,7 +1232,7 @@ fn selector_aware_legend(
     key: KeySpec, first: Option<&KeyView>, second: Option<&KeyView>,
     primary: &KeyboardView, secondary: &KeyboardView, display: KeyboardDisplay,
 ) -> String {
-    if altgr_active(primary, secondary) {
+    if menu_active(primary, secondary) {
         if let Some(shortcut) = key.code.and_then(|code| view_shortcut(code, display.legends)) {
             return shortcut.into();
         }
@@ -1109,17 +1243,9 @@ fn selector_aware_legend(
                 return view.and_then(|key| key.midi_note)
                     .map_or_else(|| "-".into(), |note| note.to_abs_note().to_standard_string());
             }
-            if matches!(key.code, Some(0x5D | 0x1B)) {
-                let shift = keyboard.fun_keys.iter().any(|key| matches!(key.key_code, 0xA0 | 0xA1)
-                    && key.state == KeyPressState::Down);
-                return match (key.code, shift) {
-                    (Some(0x5D), true) => "FULL\nSCREEN",
-                    (Some(0x5D), false) => "FRAME\nSHIFT+\nFULL\nSCREEN",
-                    (Some(0x1B), true) => "TRANS\nPARENCY",
-                    _ => "CAPTURE\nSHIFT+\nTRANS\nPARENCY",
-                }.into();
+            if let Some(shortcut) = key.code.and_then(|code| selector_shortcut(code, keyboard.mapping_banks_active)) {
+                return shortcut.into();
             }
-            if let Some(shortcut) = key.code.and_then(selector_shortcut) { return shortcut.into(); }
         }
         key_legend(key, view, None, false, false, display, display.legends)
     };
@@ -1136,7 +1262,8 @@ fn selector_aware_legend(
     }
 }
 
-const ARP_ACTIVE: Color = Color::from_rgb(0.42, 0.42, 0.42);
+const ARP_ACTIVE: Color = WHITE;
+const ARP_MUTED: Color = Color::from_rgb(0.22, 0.22, 0.22);
 const ARP_CURRENT: Color = Color::from_rgb(0.8, 0.8, 0.8);
 
 fn arpeggiator_note_appearance(
@@ -1144,7 +1271,7 @@ fn arpeggiator_note_appearance(
 ) -> Option<Color> {
     if !editor_active || !key.note { return None; }
     Some(match cell {
-        Some(cell) => if cell.enabled { ARP_ACTIVE } else { BLACK },
+        Some(cell) => if cell.enabled { ARP_ACTIVE } else if cell.muted { ARP_MUTED } else { BLACK },
         None => BLACK,
     })
 }
@@ -1152,6 +1279,10 @@ fn arpeggiator_note_appearance(
 fn numpad_legend(code: u16, primary: &KeyboardView, secondary: &KeyboardView) -> Option<String> {
     use computharp_core::numpad::{numpad_index, NumpadBinding};
     let index = numpad_index(code)?;
+    if menu_active(primary, secondary) && matches!(code, 0x6B | 0x6D) {
+        let label = if code == 0x6B { "Scale >" } else { "Scale <" };
+        return Some(format!("{label}\n{label}"));
+    }
     let label = |binding| match binding {
         NumpadBinding::Disabled => String::new(),
         NumpadBinding::Note { note, .. } => format!("N{note}"),
@@ -1170,7 +1301,7 @@ fn numpad_legend(code: u16, primary: &KeyboardView, secondary: &KeyboardView) ->
     };
     let legend = |keyboard: &KeyboardView| {
         if keyboard.selector_active {
-            if let Some(shortcut) = selector_shortcut(code) { return shortcut.to_string(); }
+            if let Some(shortcut) = selector_shortcut(code, keyboard.mapping_banks_active) { return shortcut.to_string(); }
         }
         let name = &keyboard.numpad_appearance[index].name;
         if name.is_empty() { label(keyboard.numpad.keys[index]) } else { name.clone() }
@@ -1334,7 +1465,7 @@ fn render_key(
             .style(move |_| container::Style::default().background(right)),
     ].height(Length::Fill);
     let legend = if physical_labels {
-        editor_key_legend(key, display.legends, altgr_active(primary, secondary))
+        editor_key_legend(key, display.legends, menu_active(primary, secondary))
     } else {
         key.code.and_then(|code| numpad_legend(code, primary, secondary))
             .unwrap_or_else(|| selector_aware_legend(key, first, second, primary, secondary, display))
@@ -1367,7 +1498,8 @@ fn render_key(
     }
     let tile = stack![background, label].width(Length::Fill).height(Length::Fill);
     let border = if arp_cell.is_some_and(|cell| cell.current) {
-        iced::Border { color: ARP_CURRENT, width: 4.0, radius: 2.0.into() }
+        iced::Border { color: if arp_cell.is_some_and(|cell| cell.enabled) { BLACK } else { ARP_CURRENT },
+            width: 4.0, radius: 2.0.into() }
     } else {
         key_border(first, second, assignment)
     };
@@ -1392,9 +1524,9 @@ fn preview_window(total: usize, selected: usize, maximum: usize) -> std::ops::Ra
 fn context_preview(preview: &computharp_core::console::ConsolePreview, transparency: u8) -> Element<'static, Message> {
     const VISIBLE: usize = 5;
     let range = preview_window(preview.entries.len(), preview.selected, VISIBLE);
-    let mut list = column![].spacing(0);
+    let mut list = column![].spacing(2);
     if range.start > 0 {
-        list = list.push(text("  ...").font(terminal::MONO).size(terminal::TEXT_PX).color(terminal::DIM));
+        list = list.push(text("  ...").font(terminal::MONO).size(MENU_TEXT_PX).color(terminal::DIM));
     }
     for index in range.clone() {
         let selected = index == preview.selected;
@@ -1405,7 +1537,7 @@ fn context_preview(preview: &computharp_core::console::ConsolePreview, transpare
             entry.clone()
         };
         let item = text(format!("{} {}", if selected { ">" } else { " " }, shortened))
-            .font(terminal::MONO).size(terminal::TEXT_PX)
+            .font(terminal::MONO).size(MENU_TEXT_PX)
             .color(if selected { BLACK } else { terminal::DIM });
         list = list.push(container(item).width(Length::Fill)
             .style(move |_| if selected {
@@ -1415,13 +1547,13 @@ fn context_preview(preview: &computharp_core::console::ConsolePreview, transpare
             }));
     }
     if range.end < preview.entries.len() {
-        list = list.push(text("  ...").font(terminal::MONO).size(terminal::TEXT_PX).color(terminal::DIM));
+        list = list.push(text("  ...").font(terminal::MONO).size(MENU_TEXT_PX).color(terminal::DIM));
     }
     terminal::screen_sized(
         column![
-            text(preview.title.clone()).font(terminal::MONO).size(terminal::TEXT_PX).color(terminal::ACCENT),
+            text(preview.title.clone()).font(terminal::MONO).size(MENU_TEXT_PX).color(terminal::ACCENT),
             list,
-        ].spacing(4).into(),
+        ].spacing(2).into(),
         Length::Fill,
         Length::Fill,
         transparency,
@@ -1438,7 +1570,7 @@ fn context_panel(console: &computharp_core::console::ConsoleView, transparency: 
         text(prompt_with_cursor(value, console.edit_cursor.unwrap_or(value.len()))).font(terminal::MONO).size(terminal::TEXT_PX)
             .color(if console.active { terminal::TEXT } else { terminal::DIM }),
         text("Enter confirm / Esc cancel").font(terminal::MONO).size(terminal::TEXT_PX).color(terminal::DIM),
-    ].spacing(4);
+    ].spacing(2);
     if let Some(message) = &console.message {
         editor = editor.push(text(message.clone()).font(terminal::MONO).size(terminal::TEXT_PX)
             .color(if console.active { terminal::WARN } else { terminal::DIM }));
@@ -1538,7 +1670,7 @@ mod tests {
     fn selector_and_enter_legends_follow_keyboard_profiles() {
         for profile in KeyboardProfile::ALL {
             let rows = main_layout(profile);
-            assert!(rows.iter().flatten().any(|key| key.code == Some(0xA3) && key.label == "SEL"), "{profile:?}");
+            assert!(rows.iter().flatten().any(|key| key.code == Some(0xA3) && key.label == "Sel"), "{profile:?}");
             assert!(rows.iter().flatten().filter(|key| key.code == Some(0x0D)).all(|key| key.label.is_empty()), "{profile:?}");
         }
     }
@@ -1577,38 +1709,53 @@ mod tests {
     }
 
     #[test]
-    fn progress_levels_exclude_raw_pmp_inputs_but_keep_processed_output_values() {
+    fn wooden_plank_can_override_background_transparency() {
+        let display = KeyboardDisplay { background_transparency: 100, transparency_enabled: true, ..Default::default() };
+        assert_eq!(wood_opacity(effective_display(display)), 0.0);
+        assert_eq!(wood_opacity(effective_display(KeyboardDisplay { wood_plank: Some(true), ..display })), 1.0);
+        assert_eq!(wood_opacity(effective_display(KeyboardDisplay { wood_plank: Some(false), ..display })), 0.0);
+        let opaque = KeyboardDisplay { transparency_enabled: false, ..display };
+        assert_eq!(wood_opacity(effective_display(opaque)), 1.0);
+        assert_eq!(wood_opacity(effective_display(KeyboardDisplay { wood_plank: Some(false), ..opaque })), 0.0);
+    }
+
+    #[test]
+    fn output_levels_fit_in_two_compact_columns() {
+        use iced::advanced::{layout::Limits, widget::Tree};
+        use computharp_core::view_model::SurfaceOutputView;
         let mut view = ViewModel::empty();
-        view.bow_mode = BowModeView::Pad;
-        view.pressure = 30;
-        view.output_source = computharp_core::view_model::ControlSource::Pmp;
-        view.modulation = 20;
-        view.pfp_input.x = Some(100);
-        view.pfp_input.y = Some(100);
-        view.pfp_input.velocity = Some(100);
-        let levels = output_levels(&view);
-        assert_eq!(levels.len(), 4);
-        assert_eq!(levels.iter().map(|(_, value)| *value).collect::<Vec<_>>(), [Some(30), Some(20), None, None]);
-        view.bow_mode = BowModeView::PadHold;
-        view.output_held = true;
-        let levels = output_levels(&view);
-        assert!(levels[0].0.contains("HOLD"));
-        assert_eq!((levels[0].1, levels[1].1), (Some(30), Some(20)));
+        view.surface_outputs[0] = (0..OUTPUT_ROWS + 1).map(|i| SurfaceOutputView {
+            label: format!("Y > CC{i}"), value: Some(50),
+        }).collect();
+        view.surface_outputs[1] = vec![SurfaceOutputView { label: "X > CC1".into(), value: Some(80) }];
+        let element = levels_panel(&view);
+        let widget = element.as_widget();
+        let renderer = iced::Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT, 14.0.into()));
+        let mut tree = Tree::new(widget);
+        let node = widget.layout(&mut tree, &renderer, &Limits::new(iced::Size::ZERO, iced::Size::new(600.0, 150.0)));
+        assert_eq!(node.children().len(), 2);
+        assert_eq!(node.children()[0].children().len(), OUTPUT_ROWS + 1);
+        assert_eq!(node.children()[1].children().len(), 2);
+        assert!(node.size().height <= 150.0);
+        assert!(node.children()[1].bounds().x > node.children()[0].bounds().x);
+        assert_eq!(output_visible_count(OUTPUT_ROWS, OUTPUT_ROWS), (OUTPUT_ROWS, 0));
+        assert_eq!(output_visible_count(OUTPUT_ROWS + 1, OUTPUT_ROWS), (OUTPUT_ROWS - 1, 2));
+        assert_eq!(output_visible_count(OUTPUT_ROWS + 10, OUTPUT_ROWS), (OUTPUT_ROWS - 1, 11));
     }
 
     #[test]
     fn touchpad_plot_shows_held_position_only_without_live_contacts() {
         let mut view = ViewModel::empty();
         let mut touchpad = TouchpadControls::default();
-        assert_eq!(touchpad_plot(&view, &touchpad), ("touchpad", &[][..], false));
+        assert_eq!(touchpad_plot(&view, &touchpad), ("Touchpad", &[][..], false));
         view.touchpad_held_position = Some((0.2, 0.7));
-        assert_eq!(touchpad_plot(&view, &touchpad), ("touchpad HOLD", &[(0.2, 0.7)][..], true));
+        assert_eq!(touchpad_plot(&view, &touchpad), ("Touchpad HOLD", &[(0.2, 0.7)][..], true));
         touchpad.contacts = vec![(0.8, 0.3), (0.4, 0.5)];
         assert_eq!(touchpad_plot(&view, &touchpad),
-            ("touchpad", &[(0.8, 0.3), (0.4, 0.5)][..], false));
+            ("Touchpad", &[(0.8, 0.3), (0.4, 0.5)][..], false));
         touchpad.contacts.clear();
         view.touchpad_held_position = None;
-        assert_eq!(touchpad_plot(&view, &touchpad), ("touchpad", &[][..], false));
+        assert_eq!(touchpad_plot(&view, &touchpad), ("Touchpad", &[][..], false));
     }
 
     fn key(state: KeyPressState) -> KeyView {
@@ -1753,6 +1900,21 @@ mod tests {
     }
 
     #[test]
+    fn pmp_plot_uses_fingers_in_multiplayer_and_note_in_solo() {
+        let mut input = PfpInputMonitor { x: Some(0), y: Some(127), note: Some(36),
+            ..Default::default() };
+        assert_eq!(pmp_point(&input, false), Some((0.0, 0.0)));
+        assert_eq!(pmp_point(&input, true), None);
+        input.note = None;
+        input.fingers = 2;
+        input.config.fingers_cc = Some(50);
+        assert_eq!(pmp_point(&input, false), None);
+        assert_eq!(pmp_point(&input, true), Some((0.0, 0.0)));
+        input.fingers = 0;
+        assert_eq!(pmp_point(&input, true), None);
+    }
+
+    #[test]
     fn highlights_each_keyboard_independently_and_together() {
         let down = key(KeyPressState::Down);
         let up = key(KeyPressState::Up);
@@ -1825,47 +1987,50 @@ mod tests {
         assert_eq!(selector_aware_legend(spec, Some(&first), Some(&second), &primary, &secondary, display), "C\nD#");
         primary.selector_active = false;
         assert_eq!(selector_aware_legend(spec, Some(&first), Some(&second), &primary, &secondary, display), "Z\nD#");
-        assert_eq!(selector_aware_legend(KeySpec::fun("CARD-", 0x21, 4), None, None,
-            &primary, &secondary, display), "CARD-\nMIDI+");
+        assert_eq!(selector_aware_legend(KeySpec::fun("Card-", 0x21, 4), None, None,
+            &primary, &secondary, display), "Card-\nMIDI+");
         assert_eq!(selector_aware_legend(KeySpec::fun("AltGr", 0xA5, 4), None, None,
-            &primary, &secondary, display), "AltGr\nMULTI");
+            &primary, &secondary, display), "AltGr");
         assert_eq!(selector_aware_legend(KeySpec::fun("Esc", 0x1B, 4), None, None,
-            &primary, &secondary, display), "Esc\nCAPTURE\nSHIFT+\nTRANS\nPARENCY");
+            &primary, &secondary, display), "Esc");
         let menu = KeySpec::fun("Menu", 0x5D, 4);
         assert_eq!(selector_aware_legend(menu, None, None, &primary, &secondary, display),
-            "Menu\nFRAME\nSHIFT+\nFULL\nSCREEN");
+            "Menu");
         let mut shift = key(KeyPressState::Down);
         shift.key_code = 0xA1;
         secondary.fun_keys.push(shift);
         assert_eq!(selector_aware_legend(menu, None, None, &primary, &secondary, display),
-            "Menu\nFULL\nSCREEN");
-        assert_eq!(numpad_legend(0x6B, &primary, &secondary).as_deref(), Some("\nSCL+"));
-        assert_eq!(numpad_legend(0x6D, &primary, &secondary).as_deref(), Some("\nSCL-"));
-        assert_eq!(numpad_legend(0x6A, &primary, &secondary).as_deref(), Some("\nPANIC"));
+            "Menu");
+        assert_eq!(numpad_legend(0x6B, &primary, &secondary).as_deref(), Some("\nScl+"));
+        assert_eq!(numpad_legend(0x6D, &primary, &secondary).as_deref(), Some("\nScl-"));
+        secondary.mapping_banks_active = true;
+        assert_eq!(numpad_legend(0x6B, &primary, &secondary).as_deref(), Some("\nMap >"));
+        assert_eq!(numpad_legend(0x6D, &primary, &secondary).as_deref(), Some("\nMap <"));
+        assert_eq!(numpad_legend(0x6A, &primary, &secondary).as_deref(), Some("\nPanic"));
         secondary.device_name = None;
         secondary.selector_active = false;
         primary.selector_active = true;
         assert_eq!(selector_aware_legend(KeySpec::fun("AltGr", 0xA5, 4), None, None,
-            &primary, &secondary, display), "MULTI");
-        assert_eq!(selector_aware_legend(KeySpec::fun("DRONE", 0xA2, 5), None, None,
-            &primary, &secondary, display), "ARP\nQUANT");
+            &primary, &secondary, display), "AltGr");
+        assert_eq!(selector_aware_legend(KeySpec::fun("Drone", 0xA2, 5), None, None,
+            &primary, &secondary, display), "Arp\nQuant");
         assert_eq!(selector_aware_legend(KeySpec::fun("Esc", 0x1B, 4), None, None,
-            &primary, &secondary, display), "CAPTURE\nSHIFT+\nTRANS\nPARENCY");
+            &primary, &secondary, display), "Esc");
         assert_eq!(selector_aware_legend(menu, None, None, &primary, &secondary, display),
-            "FRAME\nSHIFT+\nFULL\nSCREEN");
+            "Menu");
         let mut shift = key(KeyPressState::Down);
         shift.key_code = 0xA0;
         primary.fun_keys.push(shift);
-        assert_eq!(selector_aware_legend(menu, None, None, &primary, &secondary, display), "FULL\nSCREEN");
+        assert_eq!(selector_aware_legend(menu, None, None, &primary, &secondary, display), "Menu");
         assert_eq!(selector_aware_legend(KeySpec::fun("Esc", 0x1B, 4), None, None,
-            &primary, &secondary, display), "TRANS\nPARENCY");
+            &primary, &secondary, display), "Esc");
         let notes = KeyboardDisplay { labels: computharp_core::view_model::KeyLabels::Notes, ..display };
         assert_eq!(selector_aware_legend(spec, Some(&first), None, &primary, &secondary, notes), "C");
         primary.selector_active = false;
         assert_eq!(selector_aware_legend(KeySpec::fun("AltGr", 0xA5, 4), None, None,
             &primary, &secondary, display), "AltGr");
-        assert_eq!(selector_aware_legend(KeySpec::fun("DRONE", 0xA2, 5), None, None,
-            &primary, &secondary, display), "DRONE");
+        assert_eq!(selector_aware_legend(KeySpec::fun("Drone", 0xA2, 5), None, None,
+            &primary, &secondary, display), "Drone");
         assert_eq!(selector_aware_legend(KeySpec::fun("Esc", 0x1B, 4), None, None,
             &primary, &secondary, display), "Esc");
         assert_eq!(selector_aware_legend(menu, None, None, &primary, &secondary, display), "Menu");
@@ -1899,17 +2064,59 @@ mod tests {
     }
 
     #[test]
+    fn mapping_automatic_labels_keep_source_and_target_separate() {
+        let slot = MappingSlotView {
+            key_code: 0x5A, name: String::new(),
+            automatic_label: Some(["Touch Y".into(), "CC11".into()]),
+            enabled: false, selected: true,
+        };
+        assert_eq!(mapping_label(Some(&slot), 60.0, 4), "Touch Y\nCC11");
+        let custom = MappingSlotView {
+            name: "My bow".into(), automatic_label: None, ..slot
+        };
+        assert_eq!(mapping_label(Some(&custom), 60.0, 4), "My bow");
+    }
+
+    #[test]
+    fn mapping_keys_draw_status_palette_with_configured_intensity_even_in_neutral() {
+        use iced::advanced::{layout::{Layout, Limits}, renderer, widget::Tree};
+        for intensity in [0, 20, 100] {
+            for enabled in [false, true] {
+                let display = KeyboardDisplay {
+                    color_scheme: KeyColorScheme::Neutral, color_saturation: intensity, ..Default::default()
+                };
+                let slot = MappingSlotView {
+                    key_code: 0x5A, name: String::new(), automatic_label: Some(["Touch Y".into(), "CC11".into()]),
+                    enabled, selected: true,
+                };
+                let element = render_mapping_key(Some(&slot), KeySpec::note("Z", 0x5A), 60.0, display, false, true);
+                let widget = element.as_widget();
+                let mut tree = Tree::new(widget);
+                let mut renderer = iced::Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT, 14.0.into()));
+                let size = iced::Size::new(60.0, 60.0);
+                let node = widget.layout(&mut tree, &renderer, &Limits::new(iced::Size::ZERO, size));
+                widget.draw(&tree, &mut renderer, &iced::Theme::Dark, &renderer::Style::default(),
+                    Layout::new(&node), iced::mouse::Cursor::Unavailable, &iced::Rectangle::with_size(size));
+                let iced::Renderer::Secondary(renderer) = &mut renderer else { unreachable!() };
+                let expected = iced::Background::Color(with_intensity(SCALE_COLORS[if enabled { 3 } else { 0 }], intensity));
+                assert!(renderer.layers().iter().flat_map(|layer| &layer.quads)
+                    .any(|(quad, background)| *background == expected && quad.border.color == MAPPING_SELECTED));
+            }
+        }
+    }
+
+    #[test]
     fn mapping_names_fit_two_lines_and_truncate_unicode_safely() {
         let mut slot = MappingSlotView {
-            key_code: 0x7a, name: "短い名前".into(), enabled: true, selected: false,
+            key_code: 0x7a, name: "短い名前".into(), automatic_label: None, enabled: true, selected: false,
         };
-        assert_eq!(mapping_label(None, 60.0, 4), "·");
-        assert_eq!(mapping_label(Some(&slot), 60.0, 4), "+短い名前");
+        assert_eq!(mapping_label(None, 60.0, 4), "");
+        assert_eq!(mapping_label(Some(&slot), 60.0, 4), "短い名前");
         slot.enabled = false;
         slot.name = "éèêë αβγδε ζηθικ long\nname".into();
         for height in [24.0, 40.0, 60.0] {
             let label = mapping_label(Some(&slot), height, 4);
-            assert!(label.starts_with('-'));
+            assert!(!label.starts_with('-'));
             assert!(label.ends_with('…'));
             assert_eq!(label.lines().count(), 2);
             let max_chars = (((height - 8.0) / (0.65 * 8.0)) as usize).clamp(3, 10);
@@ -1940,14 +2147,14 @@ mod tests {
             vm.mapping_editor = Some(MappingEditorView {
                 page: 0,
                 slots: vec![
-                    MappingSlotView { key_code: 0x7a, name: "F11".into(), enabled: true, selected: true },
-                    MappingSlotView { key_code: 0xbf, name: "Disabled".into(), enabled: false, selected: false },
+                    MappingSlotView { key_code: 0x7a, name: "F11".into(), automatic_label: None, enabled: true, selected: true },
+                    MappingSlotView { key_code: 0xbf, name: "Disabled".into(), automatic_label: None, enabled: false, selected: false },
                 ],
             });
             let editing = render(&vm);
             let count = |color| editing.iter().filter(|(_, _, background)| *background == iced::Background::Color(color)).count();
-            assert_eq!(count(MAPPING_ENABLED), 1, "{profile:?}");
-            assert_eq!(count(MAPPING_DISABLED), 1, "{profile:?}");
+            assert_eq!(count(with_intensity(SCALE_COLORS[3], vm.keyboard_display.color_saturation)), 1, "{profile:?}");
+            assert_eq!(count(with_intensity(SCALE_COLORS[0], vm.keyboard_display.color_saturation)), 1, "{profile:?}");
             assert_eq!(count(MAPPING_EMPTY), 56, "{profile:?}");
             assert_eq!(editing.iter().filter(|(_, border, _)| border.color == MAPPING_SELECTED && border.width == 3.0).count(), 1);
             vm.mapping_editor = None;
@@ -1984,9 +2191,10 @@ mod tests {
         use iced::advanced::{layout::{Layout, Limits}, renderer, widget::Tree};
         for profile in KeyboardProfile::ALL {
             let vm = ViewModel::empty();
+            let editor = computharp_core::view_model::ArpeggiatorEditorView::default();
             let key_h = 60.0;
             let view = render_arpeggiator_rows(profile, &vm.primary_keyboard, &vm.secondary_keyboard,
-                None, vm.keyboard_display, key_h);
+                None, vm.keyboard_display, &editor, key_h);
             let widget = view.as_widget();
             let mut tree = Tree::new(widget);
             let mut renderer = iced::Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT, 14.0.into()));
@@ -1996,7 +2204,7 @@ mod tests {
             let grid = &top.children()[1];
             assert!(grid.bounds().x > 0.0 && grid.bounds().x + grid.bounds().width < layout.bounds().width);
             assert_eq!(grid.bounds().height, key_h * 5.0);
-            let rows = grid.children()[0].children();
+            let rows = grid.children()[0].children()[0].children()[0].children();
             assert_eq!(rows.len(), 5);
             let reference: Vec<_> = rows[0].children().iter().map(|key| key.bounds()).collect();
             for row in rows {
@@ -2020,13 +2228,42 @@ mod tests {
     }
 
     #[test]
+    fn arpeggiator_position_labels_follow_subdivision_and_meter() {
+        use computharp_core::clock_view::ClockMeter;
+        let four_four = ClockMeter { numerator: 4, denominator: 4 };
+        assert_eq!((0..10).filter(|step| arp_beat_boundary(*step, 16, four_four))
+            .collect::<Vec<_>>(), [0, 4, 8]);
+        assert_eq!([0, 4, 8, 12, 16, 19].map(|step| arp_position_label(step, 16, four_four)),
+            ["1.1", "1.2", "1.3", "1.4", "2.1", "2.1"]);
+        let six_eight = ClockMeter { numerator: 6, denominator: 8 };
+        assert_eq!([0, 2, 10, 12].map(|step| arp_position_label(step, 16, six_eight)),
+            ["1.1", "1.2", "1.6", "2.1"]);
+        assert_eq!([0, 1, 2, 3].map(|step| arp_position_label(step, 4, six_eight)),
+            ["1.1", "1.3", "1.5", "2.1"]);
+    }
+
+    #[test]
+    fn arpeggiator_measure_lines_are_red_and_other_beats_are_white() {
+        use computharp_core::clock_view::ClockMeter;
+        let four_four = ClockMeter { numerator: 4, denominator: 4 };
+        let red = with_intensity(SCALE_COLORS[0], 50);
+        assert_eq!([0, 1, 4, 8, 12, 16, 20].map(|step|
+            arp_line_color(step, 16, four_four, 50)),
+            [Some(red), None, Some(WHITE), Some(WHITE), Some(WHITE), Some(red), Some(WHITE)]);
+        let six_eight = ClockMeter { numerator: 6, denominator: 8 };
+        assert_eq!([0, 2, 10, 12].map(|step| arp_line_color(step, 16, six_eight, 50)),
+            [Some(red), Some(WHITE), Some(WHITE), Some(red)]);
+    }
+
+    #[test]
     fn arpeggiator_layout_uses_explicit_editor_state_and_reverts_after_close() {
         use computharp_core::view_model::ArpeggiatorEditorView;
         use iced::advanced::{layout::{Layout, Limits}, renderer, widget::Tree};
         let mut vm = ViewModel::empty();
         let profile = vm.keyboard_display.profile;
-        for editor in [Some(ArpeggiatorEditorView { player: 0 }), Some(ArpeggiatorEditorView { player: 1 }), None] {
-            vm.arpeggiator_editor = editor;
+        for editor in [Some(ArpeggiatorEditorView::default()),
+            Some(ArpeggiatorEditorView { player: 1, ..Default::default() }), None] {
+            vm.arpeggiator_editor = editor.clone();
             let view = IcedAdapter::new().render(&vm, &PfpControls::default(), &TouchpadControls::default(), 1500.0);
             let widget = view.as_widget();
             let mut tree = Tree::new(widget);
@@ -2045,7 +2282,7 @@ mod tests {
     }
 
     #[test]
-    fn altgr_shows_instrument_and_arpeggiator_view_shortcuts() {
+    fn menu_shows_instrument_and_arpeggiator_view_shortcuts() {
         let view = ViewModel::empty();
         let mut primary = view.primary_keyboard;
         let mut secondary = view.secondary_keyboard;
@@ -2059,17 +2296,78 @@ mod tests {
         let m = KeySpec::note("M", 0x4D);
         let a = KeySpec::note("A", 0x41);
         assert_eq!(selector_aware_legend(f11, None, None, &primary, &secondary, display), "F11");
-        let mut altgr = key(KeyPressState::Down);
-        altgr.key_code = 0xA5;
-        secondary.fun_keys.push(altgr);
-        assert_eq!(selector_aware_legend(f11, None, None, &primary, &secondary, display), "INSTRU\nMENT");
-        assert_eq!(selector_aware_legend(f12, None, None, &primary, &secondary, display), "ARP\nEDITOR");
-        assert_eq!(selector_aware_legend(q, None, None, &primary, &secondary, display), "CLOCK");
-        assert_eq!(selector_aware_legend(i, None, None, &primary, &secondary, display), "INSTRU\nMENT");
-        assert_eq!(selector_aware_legend(m, None, None, &primary, &secondary, display), "MAPPING");
-        assert_eq!(selector_aware_legend(a, None, None, &primary, &secondary, display), "ARP\nEDITOR");
+        let mut menu = key(KeyPressState::Down);
+        menu.key_code = 0x5D;
+        secondary.fun_keys.push(menu);
+        assert_eq!(selector_aware_legend(f11, None, None, &primary, &secondary, display), "Arp 11");
+        assert_eq!(selector_aware_legend(f12, None, None, &primary, &secondary, display), "Arp 12");
+        assert_eq!(selector_aware_legend(q, None, None, &primary, &secondary, display), "Clock");
+        assert_eq!(selector_aware_legend(i, None, None, &primary, &secondary, display), "Instru\nment");
+        assert_eq!(selector_aware_legend(m, None, None, &primary, &secondary, display), "Mapping");
+        assert_eq!(selector_aware_legend(a, None, None, &primary, &secondary, display), "Arp\nEditor");
+        for (code, label) in [(0x46, "Full\nscreen"), (0x57, "Frame"), (0x44, "Multi\ntouch"),
+            (0x54, "Trans\nparency"), (0x42, "Back\nground")] {
+            assert_eq!(selector_aware_legend(KeySpec::note("?", code), None, None,
+                &primary, &secondary, display), label);
+        }
+        assert_eq!(numpad_legend(0x6B, &primary, &secondary).as_deref(), Some("Scale >\nScale >"));
+        assert_eq!(editor_key_legend(KeySpec::fun("-", 0x6D, 4), display.legends, true), "Scale <");
         secondary.fun_keys[0].state = KeyPressState::Up;
         assert_eq!(selector_aware_legend(f12, None, None, &primary, &secondary, display), "F12");
+    }
+
+    #[test]
+    fn menu_shortcuts_preserve_key_colors_in_all_views() {
+        use computharp_core::view_model::ArpeggiatorCell;
+        use iced::advanced::{layout::{Layout, Limits}, renderer, widget::Tree};
+        let vm = ViewModel::empty();
+        let mut primary = vm.primary_keyboard;
+        primary.device_name = Some("keyboard".into());
+        let mut menu = key(KeyPressState::Up);
+        menu.key_code = 0x5D;
+        primary.fun_keys.push(menu);
+        let mut cell = key(KeyPressState::Up);
+        cell.key_code = 0x49;
+        cell.arp_cell = Some(ArpeggiatorCell { enabled: true, muted: false, current: false });
+        primary.rows.push(vec![cell]);
+        let backgrounds = |view: Element<'static, Message>| {
+            let widget = view.as_widget();
+            let mut tree = Tree::new(widget);
+            let mut renderer = iced::Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT, 14.0.into()));
+            let size = iced::Size::new(60.0, 60.0);
+            let layout = widget.layout(&mut tree, &renderer, &Limits::new(iced::Size::ZERO, size));
+            widget.draw(&tree, &mut renderer, &iced::Theme::Dark, &renderer::Style::default(),
+                Layout::new(&layout), iced::mouse::Cursor::Unavailable, &iced::Rectangle::with_size(size));
+            let iced::Renderer::Secondary(renderer) = &mut renderer else { unreachable!() };
+            renderer.layers().iter().flat_map(|layer| &layer.quads)
+                .map(|(_, background)| *background).collect::<Vec<_>>()
+        };
+        for editor in [false, true] {
+            let render = |primary: &KeyboardView| backgrounds(render_key(
+                KeySpec::note("I", 0x49), primary, &vm.secondary_keyboard,
+                None, vm.keyboard_display, editor, editor, 60.0, 60.0));
+            let before = render(&primary);
+            if editor {
+                assert!(before.contains(&iced::Background::Color(
+                    key_fill(ARP_ACTIVE, ARP_ACTIVE, vm.keyboard_display))));
+            }
+            primary.fun_keys[0].state = KeyPressState::Down;
+            assert_eq!(render(&primary), before);
+            primary.fun_keys[0].state = KeyPressState::Up;
+        }
+        for enabled in [false, true] {
+            let slot = MappingSlotView {
+                key_code: 0x49, name: String::new(),
+                automatic_label: Some(["Touch Y".into(), "CC11".into()]),
+                enabled, selected: true,
+            };
+            let render = |menu| backgrounds(render_mapping_key(Some(&slot),
+                KeySpec::note("I", 0x49), 60.0, vm.keyboard_display, menu, false));
+            assert_eq!(render(true), render(false));
+        }
+        let render_empty = |menu| backgrounds(render_mapping_key(None,
+            KeySpec::note("I", 0x49), 60.0, vm.keyboard_display, menu, false));
+        assert_eq!(render_empty(true), render_empty(false));
     }
 
     #[test]
@@ -2085,9 +2383,10 @@ mod tests {
         for (key, legends, expected) in cases {
             assert_eq!(editor_key_legend(key, legends, false), expected);
         }
-        assert_eq!(editor_key_legend(KeySpec::note("Q", 0x51), KeyboardLegends::French, true), "ARP\nEDITOR");
-        assert_eq!(editor_key_legend(KeySpec::note("ò", 0xC0), KeyboardLegends::French, true), "MAPPING");
-        assert_eq!(editor_key_legend(KeySpec::note("A", 0x41), KeyboardLegends::French, true), "CLOCK");
+        assert_eq!(editor_key_legend(KeySpec::note("Q", 0x51), KeyboardLegends::French, true), "Arp\nEditor");
+        assert_eq!(editor_key_legend(KeySpec::note("ò", 0xC0), KeyboardLegends::French, true), "Mapping");
+        assert_eq!(editor_key_legend(KeySpec::note("A", 0x41), KeyboardLegends::French, true), "Clock");
+        assert_eq!(editor_key_legend(KeySpec::note("Z", 0x5A), KeyboardLegends::French, true), "Frame");
     }
 
     #[test]
@@ -2096,15 +2395,18 @@ mod tests {
         let cell = KeySpec::note("Z", 0x5A);
         let unused = KeySpec::note("-", 0xBD);
         let f11 = KeySpec::note("F11", 0x7A);
-        let enabled = ArpeggiatorCell { enabled: true, current: true };
-        let disabled = ArpeggiatorCell { enabled: false, current: false };
+        let enabled = ArpeggiatorCell { enabled: true, muted: false, current: true };
+        let disabled = ArpeggiatorCell { enabled: false, muted: false, current: false };
+        let muted = ArpeggiatorCell { enabled: false, muted: true, current: false };
         assert_eq!(arpeggiator_note_appearance(cell, true, Some(enabled)), Some(ARP_ACTIVE));
+        assert_eq!(arpeggiator_note_appearance(cell, true, Some(muted)), Some(ARP_MUTED));
+        assert_eq!(idle_key_text_color(ARP_ACTIVE), BLACK);
         assert_eq!(arpeggiator_note_appearance(cell, true, Some(disabled)), Some(BLACK));
         assert_eq!(arpeggiator_note_appearance(unused, true, None), Some(BLACK));
         assert_eq!(arpeggiator_note_appearance(f11, true, None), Some(BLACK));
         assert_eq!(arpeggiator_note_appearance(cell, false, None), None);
         let linear = |value: f32| ((value + 0.055) / 1.055).powf(2.4);
-        assert!((linear(ARP_CURRENT.r) + 0.05) / (linear(ARP_ACTIVE.r) + 0.05) >= 3.0);
+        assert!((linear(ARP_CURRENT.r) + 0.05) / (linear(ARP_MUTED.r) + 0.05) >= 3.0);
     }
 
     #[test]
@@ -2342,7 +2644,7 @@ mod tests {
         assert_eq!(position(&pad[5], 0x60), (0, 8));
         let laptop_pad = numpad_layout(KeyboardProfile::LaptopNumpadNav);
         assert_eq!(laptop_pad[0].iter().map(|key| key.label).collect::<Vec<_>>(),
-            ["Home", "End", "CARD-", "CARD+"]);
+            ["Home", "End", "Card-", "Card+"]);
         let ansi = main_layout(KeyboardProfile::FullSizeAnsi);
         assert_eq!(ansi[4][0].width, 9);
         assert!(!ansi.iter().flatten().any(|key| key.code == Some(0xE2)));

@@ -124,27 +124,32 @@ text entry, terminal exit or focus loss.
 Keyboard assignments and the current musical scale/root are restored on the
 next launch and are included in configuration presets.
 Keyboard input is ignored while the window is unfocused by default; focus loss
-stops notes and clears held keyboard state. While focused, **SEL + Esc** toggles
+stops notes and clears held keyboard state. While focused, **Menu + B** toggles
 background keyboard capture without changing terminal focus. The terminal
 reports whether it is on or off. It starts off on every launch and does not
 override touchpad focus restrictions. Keys held while capture is disabled must
 be released and pressed again.
 
-**SEL + Shift + Menu** toggles borderless fullscreen on the current monitor.
-**SEL + Shift + Esc** toggles transparency without changing the configured levels.
+**Menu + F** toggles borderless fullscreen on the current monitor.
+**Menu + W** shows or hides the window frame.
+**Menu + T** toggles transparency without changing the configured levels.
+These combinations use Menu (the application/context-menu key) and the letter
+on the same assigned keyboard. Holding Menu shows the available actions on the
+displayed keyboard. Command labels use Titlecase; physical letters, notes and
+technical identifiers such as MIDI, PMP and CC11 retain their standard spelling.
 
 While playing, **Right Ctrl (SEL) + note key** changes only
 the scale root, preserving the chosen scale type even when the same root is
-pressed again. **SEL + numpad +** selects the next scale type and **SEL + numpad -** the previous,
-wrapping through the Music menu's scale list without changing the root.
+pressed again. **SEL + numpad + / -** cycles mapping banks in either direction,
+including in the mapping and arpeggiator editors. In multiplayer it changes
+the originating player's bank. Their key labels are **Map >** and **Map <**,
+to distinguish mapping banks from MIDI Bank Select actions on keypad pads.
 **SEL + numpad \*** is MIDI panic/reset and leaves the scale unchanged. The menu's
-Scale root can still be set to Off; **+/-** can choose its remembered type while
-it is off. Inside the terminal, numpad **+/-** keep their
-menu-editing function.
-While playing, these scale-type shortcuts also show the scale list in the
-lower-right context, highlighting and scrolling to the selected type, even
-when the scale is off. Changing play mode or opening/closing the terminal
-returns the context to the corresponding menu or play-mode list.
+Scale root can still be set to Off; the scale type is selected in Music.
+**Menu + numpad + / -** cycles scale types while preserving the root; the
+context panel briefly shows the scale selector, including in editor views.
+Inside the terminal, numpad **+/-** without SEL retain their menu-editing
+function. Text prompts and pending arpeggiator decisions keep their own keys.
 
 While the terminal is open, the lower-right screen previews the active menu or
 choice list. Long lists scroll to keep the current item visible, including
@@ -226,7 +231,7 @@ Note-on velocity is 1-127; CC values and note numbers are 0-127. Multiple pads
 may share a CC; each sends independently and the last message sent sets the
 value. Conflicts with controller output mappings are rejected. The menu warns
 about channel mode CC120-127.
-Unmapped pads do nothing. SEL + numpad +/- changes scale type and SEL + * is
+Unmapped pads do nothing. SEL + numpad +/- changes mapping bank and SEL + * is
 global PANIC; without SEL those keys use their fixed mappings. The terminal retains its
 normal navigation regardless of these assignments.
 
@@ -330,13 +335,14 @@ when there are none. Panic clears the latched arpeggio too.
 Open **Music > Arpeggiator** (Esc, numpad 6, then 8). Turn it on,
 choose the shared clock/tempo, subdivision (1/4, 1/8, 1/16, 1/32 or
 1/64), gate from 1–100%, and the player to edit. Choose **New named
-pattern** or select a saved pattern and open its editor. **AltGr + A** opens
-the arpeggiator editor, **AltGr + M** opens the surface mapping editor, and
-**AltGr + I** returns to the instrument view. The mapping editor requires a
-touch play mode. **AltGr + F12/F11** also open/close the arpeggiator editor.
-Hold AltGr to see the shortcuts on the keyboard. **SEL + left Ctrl**
+pattern** or select a saved pattern and open its editor. **Menu + A** opens
+the arpeggiator editor, **Menu + M** opens the surface mapping editor, and
+**Menu + I** returns to the instrument view. The mapping editor requires a
+touch play mode. The former AltGr shortcuts and F11/F12 editor aliases are no
+longer used.
+Hold Menu to see the shortcuts on the keyboard. **SEL + left Ctrl**
 cycles normal play, arpeggiator and live quantizer; holding SEL labels the key
-**ARP / QUANT**.
+**Arp / Quant**.
 The MUSIC panel's **Quantize** line shows **ARP [pattern name]** for the selected
 player (or the open editor), **NO** for normal play, or the live quantizer's
 step size, such as **1/16**.
@@ -345,8 +351,11 @@ The editor uses the first ten keys of each of the five note rows as an
 orthogonal 5-by-10 grid, a 10-column window into 64 steps. Its continuous accent
 outline surrounds only the sequencer; the other keys and the selected profile's
 numpad remain visible. Leaving the editor restores the normal keyboard layout.
-Press cells to toggle them; gray means on,
-black means off, and the light outline marks the current step. Keys show the
+Press cells to toggle them; white means on, dark gray means muted and black
+means off. SEL + cell creates a muted note or toggles an existing note's mute.
+Press a muted cell without SEL to remove it. Muted notes are silent but count
+toward the loop length, allowing trailing rests. The outline marks the current
+step. Keys show the
 physical letters and symbols for the selected keyboard legends, including
 unavailable note keys. Left/Right
 scroll one step; Ctrl+Left/Right changes subdivision. Both assigned
@@ -359,22 +368,32 @@ playing mode to enter notes again.
 The right menu stays in the Arpeggiator section while the editor is open.
 Esc switches focus between editing cells and adjusting the menu; the Gate and
 note mode submenu remains available. Navigation to other sections is blocked
-with a warning, including **AltGr + Q**. **AltGr + F11** closes the editor
-and restores the previously selected menu, cursor and focus. **AltGr + I**
-returns directly to the instrument, and **AltGr + M** switches to mapping;
+with a warning, including **Menu + Q**. **Menu + I**
+returns directly to the instrument, and **Menu + M** switches to mapping;
 both first save any pending arpeggio edits. Changing pattern or player inside
 the editor does not replace the saved context.
 
-Rows follow the first five currently held notes in press order. Further notes
-wait until a row becomes available. Under **Gate and note mode** (row 9),
+**Menu + F1–F12** selects the first twelve saved patterns for the keyboard
+used. In the editor it also switches the pattern being edited, saving pending
+edits first. Use **Arpeggiator > Rename pattern** (numpad 0) to rename the
+selected pattern. The editor's output screen shows its name, length and
+whether occupied steps are outside the visible window. Arrows mark hidden
+steps; lines are labelled bar.beat using the current subdivision and clock
+meter. Bar lines are red, following note color saturation; other beat lines are
+white.
+
+Rows follow the currently held or latched drone notes in ascending pitch order:
+the bottom row is the lowest pitch. In Literal mode, only the five lowest notes
+have rows. The order updates on the next step when notes change or are retuned.
+Under **Gate and note mode** (row 9),
 select the player in row 1 and its **Note mode** in row 3. **Literal** leaves
 rows without a corresponding held note silent (the default). **Cyclic** repeats
-the held notes across the five rows: with two notes A and B the rows are
-A, B, A, B, A. Duplicate pitches in the same step sound only once. The mode is
+the ordered notes across the five rows: with two notes A and B (A lower than B)
+the rows are A, B, A, B, A. Duplicate pitches in the same step sound only once. The mode is
 saved separately for KB1 and KB2 and changes on the next step.
 Multiple cells in one column form a chord;
-empty columns are rests. The loop ends at the last occupied column, and an
-empty pattern is silent. Each keyboard has its own pattern and notes with a
+empty or entirely muted columns are rests. The loop ends at the last occupied
+column, including muted notes, and an empty pattern is silent. Each keyboard has its own pattern and notes with a
 shared transport. A saved pattern can also be assigned to a numpad pad; it
 switches at the next step, or immediately while transport is stopped.
 
@@ -389,7 +408,7 @@ guaranteed real-time.
 
 ## Clock
 
-Open **Music > Clock** (Esc, numpad 6, then 0), or **AltGr + Q** on either
+Open **Music > Clock** (Esc, numpad 6, then 0), or **Menu + Q** on either
 assigned keyboard. Arpeggiator row 2 also opens this shared menu.
 Select **Internal**, **MIDI Clock** or, on Linux, **JACK Transport**.
 The internal tempo is adjustable from 20-300 BPM; external tempo is read-only.
@@ -490,37 +509,52 @@ The old fixed-pitch Accordion mapping has been replaced by these presets.
 ## MIDI output mapping
 
 The terminal's **MIDI out** menu (press **Esc**, then numpad **4**)
-maps outgoing messages independently of the **MIDI IN** channel/X-Y mapping.
-Bow, Pad, Guitar and Pad Hold each save separate Touchpad and PMP output banks.
+maps outgoing messages independently of the **PMP input** channel/X-Y mapping.
+The shared mapping library starts with Piano, Guitar, Pad, Pad Hold and Bow
+banks. Each bank owns its note mode and cards. Solo, KB1 and KB2 select banks
+independently; changes to a shared bank affect everyone using it. In **Mapping
+banks**, select, create or rename a bank and change its note mode. **Enter +
+BOW** cycles the selected player's banks.
 Both inputs remain available simultaneously. **Guard** adjusts the shared output
 rate limit. **Backspace** goes back; numpad keys do not change scales while the
 terminal is open.
 
-**Surface mapping cards** or **AltGr + M** opens a keyboard mapping editor for the selected
-play mode. Each mapping occupies a key; additional pages provide more slots.
+**Surface mapping cards** or **Menu + M** opens a keyboard mapping editor for the selected
+bank. Each mapping occupies a key; additional pages provide more slots.
 Press a key to enable or disable its mapping, or hold **SEL** and press it to
-edit. While **SEL** is held, editable keys show **EDIT** in their upper-right
+edit. While **SEL** is held, editable keys show **Edit** in their upper-right
 corner. Pressing an empty key creates a mapping and opens its settings. Use
 **Page Up/Page Down** to change pages and **Left/Right** to select the KB1
 (touchpad) or KB2 (PMP) bank. **Backspace** returns from card settings to the
-keyboard; **Esc** returns to the previous menu. Select a touch play mode before
-opening the editor. Each key shows its physical legend alongside the card name;
-**AltGr + I** returns to the instrument and **AltGr + A** opens the arpeggiator.
+keyboard; **Esc** returns to the previous menu. Each key shows its physical legend alongside the card name;
+**Menu + I** returns to the instrument and **Menu + A** opens the arpeggiator.
+Automatic key labels place the source above the destination, for example
+`Touch Y` / `CC11` or `PMP Spd` / `Press`, without status prefixes or arrows.
+`On` means onset Y, `Spd` swipe speed, `Dist` distance, `Bend` pitch bend,
+`Press` channel pressure, `Vel` velocity, and `Gate` arpeggiator gate.
+Custom names use up to two lines without adding a destination. Empty slots have
+no placeholder, only their physical key legend.
+Enabled cards use the note palette's green and disabled cards its red, with
+the configured color intensity and automatic black/white text contrast.
+These status colors remain colored even when the note scheme is Neutral;
+at zero intensity both backgrounds are black. The outline marks selection.
 
-Each mapping can target KB1, KB2 or both through **Assignment**. Both links the
-two banks: edits, enabling and deletion apply to both. An occupied slot or a
-touchpad-only source cannot be assigned to PMP; the editor reports the error
-without changing either bank. A blank name is automatic; otherwise the custom
-name is displayed. Edit each card's independent source, target, inversion and release behavior.
+Bank selection, rather than an individual card assignment, determines which
+player uses a card. A blank name is automatic; otherwise the custom name is
+displayed. Edit each card's independent physical Touchpad or PMP source,
+target, inversion and release behavior. Sources include X, Y, onset Y, swipe
+speed, distance and area. In multiplayer, Touchpad sources in KB2's bank read
+PMP; explicit PMP sources read PMP for either player.
 A source may drive several targets at the same time.
 Targets include velocity, arpeggiator gate, disabled, pitch bend, channel
-pressure and CC0–127. Distance and area require the touchpad. Edits save
-immediately. A red conflict warning names cards sharing a target: the first
-available card wins. Held/default release values apply only when no live card
+pressure and CC0–127. PMP distance and area require the optional input CCs
+and finger count described below. Edits save
+immediately. A red conflict warning names competing cards sharing a target.
+Equivalent Touchpad/PMP pairs are intentional fallbacks and do not produce a
+warning; if both are available, the first card wins. Held/default release values apply only when no live card
 drives that target. Touch sends the current position; velocity is sampled at
-note onset. Existing settings and presets without card banks retain their
-legacy routes; these appear as cards when editing and are saved as cards on the
-first change.
+note onset. Existing settings and presets without a mapping library use the
+new default banks, while unrelated settings remain intact.
 
 Across controllers, shared destinations follow the last contact onset;
 releasing it restores the other still-held controller's latest value. Mapped
@@ -528,8 +562,21 @@ controls share the **Guard** rate limit; neutral resets bypass it.
 Pitch bend is bipolar: 0 is full bend down (-8192), 64 neutral and 127 full
 bend up (+8191). The synthesizer sets the bend range.
 
-Output mappings share the existing settings file with input mappings, touchpad
-settings and the rate limit. Older files retain CC11/CC1 defaults.
+Output banks share the existing settings file with input mappings, touchpad
+settings and the rate limit.
+
+**Surface response > 0 Swap Touchpad / PMP** exchanges the two mapping-source
+roles in singleplayer, without editing the saved banks or selecting different
+MIDI ports/channels. For example, PMP can drive cards assigned to Touchpad while
+playing from the secondary keyboard. X/Y, onset Y, swipe speed, distance and
+area follow the exchanged roles, as do axis-driven keypad controls.
+PMP still receives its configured MIDI messages; touchpad capture and each
+device's axis inversion remain physical. Input plots and Output columns identify
+the real device, and the MIDI panel shows `sources Touchpad <-> PMP` while active.
+Changing this option stops notes and clears held controller values; release old
+keys/contacts before resuming. The preference is saved until disabled, included
+in full configuration presets, and reset by General reset. Multiplayer ignores
+it without forgetting it; its usual KB1/Touchpad and KB2/PMP associations remain.
 
 CC names follow the [MIDI Association's controller assignments](https://midi.org/midi-1-0-control-change-messages);
 the receiving synthesizer may assign different meanings. Selecting an entry
@@ -538,19 +585,15 @@ entries do not automatically generate the additional messages those protocols
 need. CC120-127 are channel-mode commands, not continuous sound parameters;
 they can stop notes or reset/change the synthesizer's mode, so selecting one
 shows a warning. Use these special-purpose CCs only when the receiver expects them.
-Older mapping JSON files may omit `multitouch_distance` and `multitouch_area`
-output fields. Older presets/settings retain their original routes and default
-both new bindings to Disabled.
-
 ### Touchpad multitouch distance and area
 
-In **Surface mapping cards**, choose the KB1/touchpad bank and assign **Distance**
-or **Area** as a card source. Bindings are independent for Bow/Pad/Guitar/Pad
-Hold, saved in settings and mapping presets, and initially Disabled.
+In **Surface mapping cards**, assign **Touchpad distance** or **Touchpad area**
+as a card source. Cards belong to their bank and are saved in settings and
+mapping presets; the default banks have no distance or area bindings.
 
-- **SEL + AltGr** toggles multitouch for the player, with a temporary ON/OFF
+- **Menu + D** toggles multitouch for the originating player, with a temporary ON/OFF
   preview. The selection is saved per player and defaults to ON. In single-player
-  the shared controller uses KB1's setting; PMP is single-contact.
+  the shared touchpad uses KB1's setting; PMP geometry is configured separately.
 - With multitouch OFF, new fingers retrigger the held keyboard notes in Bow,
   Pad and Guitar using the new finger's Y for velocity, and notes continue
   until the last finger lifts. Notes shared with a drone or pad on the same
@@ -587,7 +630,6 @@ Hold, saved in settings and mapping presets, and initially Disabled.
 - With multitouch ON, extra fingers do not add notes or take over the primary musical contact.
   Geometry controls can continue from remaining contacts after that contact
   lifts, while its notes are silenced unless PMP is still touched.
-  PMP is single-contact and has no such bindings.
 
 ## Poor Man's Pedal (PMP)
 
@@ -610,10 +652,16 @@ synthesizer output to avoid MIDI feedback.
    **PMP input**, then select the receiver/loopback. Only one input is active.
 3. Select **Bow**, **Pad**, **Guitar** or **Pad Hold** under **Play mode**. Hold
    **SEL** and press PMODE to cycle the modes.
-4. In **MIDI in**, set the receiver's MIDI channel (1-16),
-   X CC and Y CC (0-127), then select **Apply**. Alternatively, select **Learn X**
+4. In **PMP input**, set the receiver's MIDI channel (1-16),
+   X CC and Y CC (0-127), then select **Apply**. Alternatively, open
+   **PMP multitouch** and select **Learn X**
    or **Learn Y** and move that controller control: the next valid CC message
-   sets its CC and the channel. X and Y must use distinct CCs.
+   sets its CC and the channel. All enabled input CCs must be distinct.
+5. In **PMP multitouch**, optionally configure or learn the **Fingers**,
+   **Distance**, and **Area** CCs, then select **Apply**. They default to off.
+   Fingers is the direct count from 0 to 127. Distance is available with exactly
+   two fingers and area with three or more; each requires a fresh value at that
+   count. Zero is a valid distance or area.
 
 Each of Bow, Pad, Guitar and Pad Hold has its own PMP input mapping, saved after **Apply** or a
 successful Learn and restored on launch. Switching modes (including with
@@ -628,21 +676,21 @@ Mappings share the existing settings file: `$XDG_CONFIG_HOME/computharp/touchpad
 `%APPDATA%/computharp/touchpad.conf` on Windows. Older files without mappings
 use the defaults. Read/write errors appear in the pinned output bar and terminal.
 
-The **MIDI in** menu counts received messages (including repeated values)
+The **PMP input** menu counts received messages (including repeated values)
 and shows the latest message. This
 activity display is before channel/CC filtering: for example, `ch 5 CC74 = 96`
 proves reception even if the PMP mapping expects channel 1, CC40/41. Other message
 types are shown as hexadecimal bytes; SysEx shows only a three-byte prefix.
 It works independently of play mode, held keys and touch.
 
-The menu also shows raw X/Y values (0-127), touch On/Off with the incoming note
-number, and the last incoming Note On velocity. PMP input values are not shown
+The menu also shows raw X/Y values (0-127), the last incoming Note On velocity,
+and either the incoming touch note in single-player or the finger count and
+available distance/area in multiplayer. PMP input values are not shown
 in the progress bars; its white XY dot remains visible. These values follow the
 applied channel/CC mapping, not unapplied edits. X/Y and velocity retain their
 last values after lifting; `-` means no matching value has arrived yet.
-Disconnecting or applying a mapping clears the indicators. Touch reflects
-received Note On/Off, so it remains On if the musical onset times out waiting
-for Y.
+Disconnecting or applying a mapping clears the indicators. These are raw input
+indicators and can remain active if musical onset times out waiting for Y.
 
 Linux touchpad XY display shows every live non-palm finger as a separate dot.
 The main XY dot is white for both touchpad and PMP; additional fingers keep distinct colors.
@@ -650,8 +698,12 @@ Only the first eligible contact owns notes; additional fingers do not take over
 or add notes, but drive the distance/area bindings above. PMP input still reports
 one contact and therefore shows one dot. Per-contact polyphony is not implemented.
 
-The PMP input is single-contact, with 7-bit X/Y values. A positive-velocity Note On is
-touch onset; matching Note Off or Note On with velocity zero is release. The
+PMP uses 7-bit X/Y values. In single-player, a positive-velocity Note On is
+touch onset; matching Note Off or Note On with velocity zero is release. In
+multiplayer KB2 requires a configured Fingers CC: zero to positive starts a
+touch, positive to zero releases it, and further count changes do not retrigger.
+The Fingers CC is an input and is not forwarded as such. The selected play mode
+generates the outgoing notes. The
 incoming note number identifies the touch, not the output pitch. X/Y should
 arrive around Note On: Computharp accepts Y received up to 20 ms before onset,
 or waits up to 20 ms afterward for a fresh Y before sounding notes.
@@ -666,20 +718,21 @@ There are two separate mappings; do not put synth destinations into the input
 mapping:
 
 1. Select **Pad** and the input receiving the smartphone's MIDI.
-2. In **MIDI IN**, use **Learn X** while moving horizontally and **Learn Y**
+2. In **PMP input > PMP multitouch**, use **Learn X** while moving horizontally and **Learn Y**
    while moving vertically. Verify the learned CCs are distinct and match the
    phone's profile. Learning also selects the received channel; CC40/41 are
    only defaults, not a verified Poor Man's Pedal preset.
-3. In the terminal's **MIDI out** menu, use **Controller mapping** to edit
-   **Touchpad** or **PMP**. Defaults are **Expression/Y -> CC11 (Expression)** and
-   **X/mod -> CC1 (Modulation)**. Enable **pad/guitar X output**, then **Apply**.
+3. In **Mapping banks**, select Pad and use **Surface mapping cards** to edit
+   its physical sources and MIDI targets. Its defaults include Y to CC11 and
+   X to CC1. Enable X output if desired.
 4. Lift and retouch the phone after learning or applying, and hold note keys.
-   The phone must send Note On on contact and matching Note Off on lift; X/Y
+   In single-player the phone must send Note On on contact and matching Note Off
+   on lift. In multiplayer it must send the configured Fingers CC instead; X/Y
    CCs alone do not start notes. **Disconnect** stops a stuck touch.
 
 Both sources now use the same surface-response processing and saved
 sensitivity, smoothing and border-deadzone settings. The controls are visible
-in Bow, Pad, Guitar and Pad Hold. Output mappings remain per-mode and per-source.
+for surface input. Output mappings belong to the selected bank.
 PMP retains its incoming Y convention: higher Y CC values mean higher musical
 Y. Its physical direction depends on the phone profile; Computharp does not
 automatically detect the phone's axes. In **Surface**, choose the controller
@@ -699,9 +752,14 @@ Pad Hold plays notes whether or not a controller is touched, using the current o
 last retained Y for velocity (127 before the first touch). It retains the last
 mapped controller values, including X/Y and multitouch controls.
 Panic, mode changes
-and input/capture resets still reset controls. Older settings and presets
-initially copy Pad's mappings into Pad Hold. After lift, the output-level panel
-shows the retained values and marks the source as **HOLD**. The touchpad plot
+and input/capture resets still reset controls. The **Output Touchpad** and
+**Output PMP** columns show enabled mapping cards by physical input, including
+velocity and arpeggiator gate. Each bar shows that card's latest value after
+inversion and its configured release behavior; `-` means no value is available.
+When cards share a destination, these are individual card values, not necessarily
+the value selected by destination arbitration or a MIDI message sent on the wire.
+In multiplayer, KB1/KB2 identify the bank; KB2's Touchpad sources use PMP.
+If a column runs out of space, `...N more` counts its hidden cards. The touchpad plot
 also keeps the last position as a half-transparent dot until the next touch
 or reset.
 
@@ -876,6 +934,8 @@ background; note-key colors and pressed-key highlights still work.
 The main light-wood panel can have a light border, controlled by **Wood border**
 in **Transparency**. Its opacity follows the background transparency. The
 border is one logical pixel thick, with one clear pixel before its inner panel.
+**Wooden plank** independently selects On or Off, even with transparency on;
+**Follow background** preserves the original background-linked opacity.
 The outer background is black;
 the small screens, progress bars and XY plots have no outer border.
 The MUSIC screen also shows the last note key pressed, including its octave

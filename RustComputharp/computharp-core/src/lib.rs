@@ -85,6 +85,9 @@ pub struct Instrument {
     pub(crate) keyboard_display: KeyboardDisplay,
     output_mappings: [OutputMapping; 8],
     mapping_cards: [Option<Vec<surface_mapping::MappingCard>>; 8],
+    mapping_library: surface_mapping::MappingLibrary,
+    mapping_library_active: bool,
+    surface_sources_swapped: bool,
     multiplayer: multiplayer::Multiplayer,
     numpad: numpad::NumpadState,
 }
@@ -190,6 +193,9 @@ impl Instrument {
             keyboard_display: KeyboardDisplay::default(),
             output_mappings: [OutputMapping::default(); 8],
             mapping_cards: Default::default(),
+            mapping_library: Default::default(),
+            surface_sources_swapped: false,
+            mapping_library_active: false,
             multiplayer: multiplayer::Multiplayer::default(),
             numpad: numpad::NumpadState::default(),
         };
@@ -419,9 +425,11 @@ impl Instrument {
             }
             return true;
         }
+        if key_code == 0x5D && id != KeyboardId::NaK {
+            self.set_key_state(id, key_code, state);
+            return true;
+        }
         if self.process_view_shortcut(id, key_code, state, selector) { return true; }
-        if self.process_mapping_editor_key(id, key_code, state, selector) { return true; }
-        if !self.mapping_editor_open() && self.process_arpeggiator_key(id, key_code, state, selector) { return true; }
         if state == KeyPressState::Down && matches!(key_code, 0x6B | 0x6D)
             && id != KeyboardId::NaK && !self.console.active
             && self.find_key(id, key_code).is_some_and(|(_, _, previous)| previous == KeyPressState::Up)
@@ -444,26 +452,32 @@ impl Instrument {
             }
             return true;
         }
-        if key_code == 0xA5 && state == KeyPressState::Down && selector
+        if self.mapping_library_active() && selector && matches!(key_code, 0x6B | 0x6D)
             && id != KeyboardId::NaK && !self.console_editing()
-            && self.find_key(id, key_code).is_some_and(|(_, _, previous)| previous == KeyPressState::Up)
+            && self.arpeggiator_editor_pending().is_none()
         {
-            let player = usize::from(id == KeyboardId::Secondary);
-            self.shortcut_keys.push(shortcut);
+            let previous = self.find_key(id, key_code).map(|(_, _, old)| old);
             self.set_key_state(id, key_code, state);
-            let enabled = !self.multitouch_enabled()[player];
-            match self.set_multitouch_enabled(player, enabled) {
-                Ok(()) => {
-                    self.preview_multitouch(player, enabled);
-                    self.console.events.push(console::ConsoleEvent::SettingsChanged);
-                }
-                Err(error) => {
-                    eprintln!("{error}");
-                    self.set_console_message(Some(error));
+            if state == KeyPressState::Down && previous == Some(KeyPressState::Up) {
+                self.shortcut_keys.push(shortcut);
+                let player = usize::from(id == KeyboardId::Secondary);
+                let selection = if self.multiplayer_enabled() { player + 1 } else { 0 };
+                let library = self.mapping_library();
+                let index = library.banks.iter().position(|bank| bank.id == library.selected[selection])
+                    .expect("validated bank selection");
+                let delta = if key_code == 0x6B { 1 } else { -1 };
+                let next = (index as i32 + delta).rem_euclid(library.banks.len() as i32) as usize;
+                let id = library.banks[next].id;
+                if self.multiplayer_enabled() { self.console.mapping_source = Self::player_source(player); }
+                match self.select_mapping_bank(selection, id) {
+                    Ok(()) => self.console.events.push(console::ConsoleEvent::SettingsChanged),
+                    Err(error) => self.set_console_message(Some(error)),
                 }
             }
             return true;
         }
+        if self.process_mapping_editor_key(id, key_code, state, selector) { return true; }
+        if !self.mapping_editor_open() && self.process_arpeggiator_key(id, key_code, state, selector) { return true; }
         if state == KeyPressState::Down && selector && matches!(key_code, 0x6A | 0x6B | 0x6D | 0x21 | 0x22)
             && (key_code == 0x6A || !self.console.active)
             && self.find_key(id, key_code).is_some_and(|(_, _, previous)| previous == KeyPressState::Up)
@@ -949,6 +963,20 @@ impl Instrument {
     }
 
     fn cycle_bow_mode(&mut self) {
+        if self.mapping_library_active() {
+            let selection = self.multiplayer.active_player.map_or(0, |player| player + 1);
+            let library = self.mapping_library();
+            let current = library.selected[selection];
+            let index = library.banks.iter().position(|bank| bank.id == current).expect("validated bank selection");
+            let next = library.banks[(index + 1) % library.banks.len()].id;
+            if let Some(player) = self.multiplayer.active_player {
+                self.console.mapping_source = Self::player_source(player);
+            }
+            if let Err(error) = self.select_mapping_bank(selection, next) {
+                self.set_console_message(Some(error));
+            }
+            return;
+        }
         let next = match self.bow_mode {
             BowModeView::Off => BowModeView::Bow,
             BowModeView::Bow => BowModeView::Pad,
@@ -1151,6 +1179,7 @@ impl Instrument {
             output_mapping: self.source_output_mapping(self.mode_for_source(self.playing_source()), self.playing_source()),
             touchpad_output_mapping: self.source_output_mapping(self.mode_for_source(view_model::ControlSource::Touchpad), view_model::ControlSource::Touchpad),
             primary_keyboard: KeyboardView {
+                mapping_banks_active: self.mapping_library_active(),
                 selector_active: !self.console_active() && self.selector_pressed(KeyboardId::Primary),
                 numpad: self.numpad_configs()[0],
                 numpad_appearance: self.numpad_appearance()[0].clone(),
@@ -1190,6 +1219,7 @@ impl Instrument {
                 }).collect(),
             },
             secondary_keyboard: KeyboardView {
+                mapping_banks_active: self.mapping_library_active(),
                 selector_active: !self.console_active() && self.selector_pressed(KeyboardId::Secondary),
                 numpad: self.numpad_configs()[1],
                 numpad_appearance: self.numpad_appearance()[1].clone(),
@@ -1237,6 +1267,9 @@ impl Instrument {
                 name: s.get_name(),
             }),
             bow_mode: self.mode_for_source(self.playing_source()),
+            mapping_bank: self.selected_mapping_bank(self.playing_source()).map(|bank| bank.name.clone()),
+            surface_outputs: self.surface_output_views(),
+            surface_sources_swapped: self.surface_sources_swapped_active(),
             playback: self.playback_view(),
             players: self.multiplayer_enabled().then(|| [
                 (self.player_mode(0).expect("player exists"), self.player_channel(0).expect("player exists")),
