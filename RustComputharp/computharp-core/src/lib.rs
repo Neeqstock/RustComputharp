@@ -430,6 +430,16 @@ impl Instrument {
             return true;
         }
         if self.process_view_shortcut(id, key_code, state, selector) { return true; }
+        if id != KeyboardId::NaK && selector && state == KeyPressState::Down
+            && key_code == self.keyboard_display.legends.shortcut_key(0x42)
+            && !self.console_editing() && self.arpeggiator_editor_pending().is_none()
+            && self.find_key(id, key_code).is_some_and(|(_, _, old)| old == KeyPressState::Up)
+        {
+            self.set_key_state(id, key_code, state);
+            self.shortcut_keys.push(shortcut);
+            self.open_midi_bank_prompt(usize::from(id == KeyboardId::Secondary));
+            return true;
+        }
         if state == KeyPressState::Down && matches!(key_code, 0x6B | 0x6D)
             && id != KeyboardId::NaK && !self.console.active
             && self.find_key(id, key_code).is_some_and(|(_, _, previous)| previous == KeyPressState::Up)
@@ -826,14 +836,24 @@ impl Instrument {
                     // Arrow keys: Left/Right = transpose, Up/Down = octave (for the keyboard that sent the event)
                     0x25 => { // Left
                         match kb_id {
-                            KeyboardId::Primary => self.primary_keyboard.transp -= 1,
+                            KeyboardId::Primary => {
+                                self.primary_keyboard.transp -= 1;
+                                if let Some(scale) = self.scale {
+                                    self.set_scale_selection(Some(scale.root.previous()), scale.code);
+                                }
+                            }
                             KeyboardId::Secondary => self.secondary_keyboard.transp -= 1,
                             KeyboardId::NaK => {}
                         }
                     }
                     0x27 => { // Right
                         match kb_id {
-                            KeyboardId::Primary => self.primary_keyboard.transp += 1,
+                            KeyboardId::Primary => {
+                                self.primary_keyboard.transp += 1;
+                                if let Some(scale) = self.scale {
+                                    self.set_scale_selection(Some(scale.root.next()), scale.code);
+                                }
+                            }
                             KeyboardId::Secondary => self.secondary_keyboard.transp += 1,
                             KeyboardId::NaK => {}
                         }

@@ -102,7 +102,7 @@ impl ClockInput {
         Ok(())
     }
 
-    pub(crate) fn internal_origin(&self) -> Result<Instant, String> {
+    pub fn internal_origin(&self) -> Result<Instant, String> {
         Ok(self.observer.lock().map_err(|_| "Clock view lock poisoned")?.origin())
     }
 
@@ -882,16 +882,14 @@ mod tests {
         instrument.process_key_event("keyboard", 0xA2, Up);
         instrument.process_key_event("keyboard", 0xA3, Up);
         assert!(!instrument.arpeggiator_enabled());
-        assert!(instrument.quantizer_config().enabled);
-        assert!(instrument.take_console_events().contains(&crate::console::ConsoleEvent::SettingsChanged));
+        assert!(!instrument.quantizer_config().enabled);
         instrument.process_key_event("keyboard", 0xA3, Down);
         instrument.process_key_event("keyboard", 0xA2, Down);
         instrument.process_key_event("keyboard", 0xA2, Down);
         instrument.process_key_event("keyboard", 0xA2, Up);
         instrument.process_key_event("keyboard", 0xA3, Up);
-        assert!(!instrument.arpeggiator_enabled());
+        assert!(instrument.arpeggiator_enabled());
         assert!(!instrument.quantizer_config().enabled);
-        assert!(instrument.take_console_events().contains(&crate::console::ConsoleEvent::SettingsChanged));
         assert!(events.try_recv().is_err());
     }
 
@@ -940,18 +938,18 @@ mod tests {
         instrument.set_secondary_device("second".into());
         for keyboard in ["first", "second"] {
             instrument.process_key_event(keyboard, 0x5D, Down);
-            instrument.process_key_event(keyboard, 0x51, Down);
+            instrument.process_key_event(keyboard, 0x43, Down);
             assert!(instrument.console_active());
             assert!(instrument.console_view().breadcrumb.to_lowercase().contains("clock"));
             let view = instrument.console_view();
-            instrument.process_key_event(keyboard, 0x51, Down);
+            instrument.process_key_event(keyboard, 0x43, Down);
             assert_eq!(instrument.console_view(), view);
-            instrument.process_key_event(keyboard, 0x51, Up);
+            instrument.process_key_event(keyboard, 0x43, Up);
             instrument.process_key_event(keyboard, 0x5D, Up);
             instrument.set_console_active(false);
             assert!(!instrument.shortcut_keys.contains(&(if keyboard == "first" {
                 crate::keyboard::KeyboardId::Primary
-            } else { crate::keyboard::KeyboardId::Secondary }, 0x51)));
+            } else { crate::keyboard::KeyboardId::Secondary }, 0x43)));
         }
         assert!(events.try_recv().is_err());
         let (output, events) = mpsc::channel();
@@ -966,21 +964,94 @@ mod tests {
         assert!(instrument.console_editing());
         let prompt = instrument.console_view().edit;
         instrument.process_key_event("first", 0x5D, Down);
-        instrument.process_key_event("first", 0x51, Down);
-        instrument.process_key_event("first", 0x51, Up);
+        instrument.process_key_event("first", 0x43, Down);
+        instrument.process_key_event("first", 0x43, Up);
         instrument.process_key_event("first", 0x5D, Up);
         assert_eq!(instrument.console_view().edit, prompt);
         instrument.console_edit_key(crate::console::EditKey::Cancel);
         instrument.set_console_active(false);
         instrument.open_arpeggiator_editor(0).unwrap();
         instrument.process_key_event("second", 0x5D, Down);
-        instrument.process_key_event("second", 0x51, Down);
+        instrument.process_key_event("second", 0x43, Down);
         assert!(instrument.arpeggiator_editor_open());
         assert!(!instrument.console_active());
         assert!(instrument.console_view().message.unwrap().contains("Close the arpeggiator editor"));
-        instrument.process_key_event("second", 0x51, Up);
+        instrument.process_key_event("second", 0x43, Up);
         instrument.process_key_event("second", 0x5D, Up);
         assert!(events.try_recv().is_err());
+    }
+
+    #[test]
+    fn quantizer_shortcut_is_independent_and_bypassed_while_arp_plays() {
+        use crate::arpeggiator::ArpeggiatorConfig;
+        use crate::keyboard::KeyPressState::{Down, Up};
+        let (output, events) = mpsc::channel();
+        let mut instrument = crate::Instrument::new(Box::new(FakeMidi {
+            source: ControlSource::Touchpad, events: output,
+        }));
+        instrument.set_primary_device("first".into());
+        instrument.set_secondary_device("second".into());
+        instrument.configure_arpeggiator(ArpeggiatorConfig {
+            clock: ClockSource::Midi, gate: 100, ..Default::default()
+        }).unwrap();
+        let shortcut = |instrument: &mut crate::Instrument, keyboard| {
+            for (key, state) in [(0x5D, Down), (0x51, Down), (0x51, Down), (0x51, Up), (0x5D, Up)] {
+                instrument.process_key_event(keyboard, key, state);
+            }
+        };
+        shortcut(&mut instrument, "first");
+        assert!(instrument.quantizer_config().enabled);
+        assert!(instrument.quantizer_runtime.is_some());
+        assert!(instrument.take_console_events().contains(&crate::console::ConsoleEvent::SettingsChanged));
+        instrument.set_arpeggiator_pattern(0, Pattern::from_rows([1, 0, 0, 0, 0]), true).unwrap();
+        instrument.set_arpeggiator_enabled(true).unwrap();
+        assert!(instrument.quantizer_config().enabled);
+        assert!(instrument.quantizer_runtime.is_none());
+        assert_eq!(instrument.quantizer_status().as_deref(), Some("Bypass: arpeggiator active"));
+        instrument.process_key_event("first", crate::ROW_KEY_CODES[0][0], Down);
+        instrument.arpeggiator_midi_clock(&[0xFA], Instant::now()).unwrap();
+        instrument.arpeggiator_midi_clock(&[0xF8], Instant::now()).unwrap();
+        let (source, pitch, velocity) = events.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(velocity > 0);
+        shortcut(&mut instrument, "second");
+        assert!(!instrument.quantizer_config().enabled);
+        assert!(instrument.arpeggiator_enabled());
+        assert!(events.try_recv().is_err(), "toggling the bypassed quantizer must not interrupt the arp");
+        shortcut(&mut instrument, "second");
+        assert!(instrument.quantizer_config().enabled);
+        assert!(instrument.quantizer_runtime.is_none());
+        assert!(events.try_recv().is_err());
+        instrument.arpeggiator_midi_clock(&[0xFC], Instant::now()).unwrap();
+        assert_eq!(events.recv_timeout(Duration::from_secs(1)).unwrap(), (source, pitch, 0));
+        instrument.set_arpeggiator_enabled(false).unwrap();
+        assert!(instrument.quantizer_config().enabled);
+        assert!(instrument.quantizer_runtime.is_some());
+        instrument.set_arpeggiator_enabled(true).unwrap();
+        shortcut(&mut instrument, "second");
+        instrument.set_arpeggiator_enabled(false).unwrap();
+        assert!(!instrument.quantizer_config().enabled);
+        assert!(instrument.quantizer_runtime.is_none());
+        shortcut(&mut instrument, "first");
+        assert!(instrument.quantizer_config().enabled);
+        assert!(instrument.quantizer_runtime.is_some());
+    }
+
+    #[test]
+    fn quantizer_shortcut_follows_the_displayed_french_q_key() {
+        use crate::keyboard::KeyPressState::{Down, Up};
+        let (output, _events) = mpsc::channel();
+        let mut instrument = crate::Instrument::new(Box::new(FakeMidi {
+            source: ControlSource::Touchpad, events: output,
+        }));
+        instrument.set_primary_device("keyboard".into());
+        let mut display = instrument.keyboard_display();
+        display.legends = crate::view_model::KeyboardLegends::French;
+        instrument.set_keyboard_display(display);
+        for (code, state) in [(0x5D, Down), (0x41, Down), (0x41, Up), (0x5D, Up)] {
+            instrument.process_key_event("keyboard", code, state);
+        }
+        assert!(instrument.quantizer_config().enabled);
+        assert!(!instrument.arpeggiator_editor_open());
     }
 
     #[test]

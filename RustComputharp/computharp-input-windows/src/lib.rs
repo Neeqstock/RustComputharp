@@ -65,6 +65,9 @@ pub struct WindowsRawInput {
 static EVENT_SENDER: OnceLock<mpsc::Sender<RawKeyEvent>> = OnceLock::new();
 
 impl WindowsRawInput {
+    /// Raw Input already receives events from newly attached keyboards.
+    pub fn refresh(&mut self) -> std::io::Result<()> { Ok(()) }
+
     /// Create a new WindowsRawInput with its own background message window.
     pub fn new() -> windows::core::Result<Self> {
         let (sender, receiver) = mpsc::channel();

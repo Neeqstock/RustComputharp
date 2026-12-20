@@ -2,6 +2,7 @@
 
 mod mappings;
 mod settings;
+mod clock_output;
 
 use computharp_core::input::{KeyboardSource, RawKeyEvent};
 use computharp_core::keyboard::KeyPressState;
@@ -39,8 +40,11 @@ struct KeyboardCapture {
     background: bool,
     toggle_decorations: bool,
     toggle_fullscreen: bool,
+    refresh_keyboards: bool,
     held: Vec<(String, u16)>,
     blocked: Vec<(String, u16)>,
+    bank_enter_seen: bool,
+    suppress_bank_enter: bool,
 }
 
 impl KeyboardCapture {
@@ -60,6 +64,19 @@ impl KeyboardCapture {
             if !down { self.blocked.retain(|blocked| *blocked != key); }
             return false;
         }
+        let enter = matches!(event.key_code, 0x0D | computharp_core::input::NUMPAD_ENTER);
+        if down && enter && instrument.midi_bank_prompt_open() {
+            self.bank_enter_seen = true;
+        } else if down && !instrument.midi_bank_prompt_open() {
+            self.bank_enter_seen = false;
+        }
+        if self.suppress_bank_enter && down {
+            self.suppress_bank_enter = false;
+            if enter {
+                self.blocked.push(key);
+                return false;
+            }
+        }
         if self.blocked.contains(&key) {
             if !down { self.blocked.retain(|blocked| *blocked != key); }
             return false;
@@ -70,12 +87,13 @@ impl KeyboardCapture {
             && !instrument.console_editing() && instrument.arpeggiator_editor_pending().is_none()
         {
             let legends = instrument.keyboard_display().legends;
-            let action = [0x46, 0x57, 0x54, 0x42].into_iter()
+            let action = [0x46, 0x57, 0x54, 0x42, 0x52].into_iter()
                 .find(|&letter| legends.shortcut_key(letter) == event.key_code);
             match action {
                 Some(0x46) => self.toggle_fullscreen = !self.toggle_fullscreen,
                 Some(0x57) => self.toggle_decorations = !self.toggle_decorations,
                 Some(0x54) => instrument.toggle_transparency(),
+                Some(0x52) => self.refresh_keyboards = true,
                 Some(0x42) => {
                     self.background = !self.background;
                     let message = if self.background {
@@ -106,6 +124,8 @@ impl KeyboardCapture {
 
     fn suspend(&mut self) {
         self.blocked.clone_from(&self.held);
+        self.bank_enter_seen = false;
+        self.suppress_bank_enter = false;
     }
 }
 
@@ -179,6 +199,8 @@ struct ComputharpApp {
     gui: IcedAdapter,
     midi_input: Option<MidirInput>,
     arp_clock: Option<ClockBackend>,
+    clock_output: Option<clock_output::ClockOutput>,
+    clock_output_enabled: bool,
     arp_clock_input: settings::MidiInputSetting,
     pfp: PfpControls,
     pfp_mappings: [PfpConfig; 4],
@@ -279,6 +301,8 @@ impl ComputharpApp {
                 gui: IcedAdapter::new(),
                 midi_input: None,
                 arp_clock: None,
+                clock_output: None,
+                clock_output_enabled: false,
                 arp_clock_input: settings::ArpeggiatorSetting::default().clock_input,
                 pfp: PfpControls::default(), pfp_mappings: [PfpConfig::default(); 4],
                 clock,
@@ -313,6 +337,8 @@ impl ComputharpApp {
                     gui: IcedAdapter::new(),
                     midi_input: None,
                     arp_clock: None,
+                    clock_output: None,
+                    clock_output_enabled: false,
                     arp_clock_input: settings::ArpeggiatorSetting::default().clock_input,
                     pfp: PfpControls::default(), pfp_mappings: [PfpConfig::default(); 4],
                     clock,
@@ -341,6 +367,11 @@ impl ComputharpApp {
             }
         };
         if app.instrument.is_some() {
+            #[cfg(target_os = "linux")]
+            match clock_output::ClockOutput::open(None) {
+                Ok(output) => app.clock_output = Some(output),
+                Err(error) => eprintln!("MIDI Clock output unavailable: {error}"),
+            }
             app.refresh_inputs();
             #[cfg(target_os = "linux")]
             app.connect_input(MidiInputSelection::Virtual);
@@ -852,6 +883,35 @@ impl ComputharpApp {
         }
     }
 
+    fn sync_clock_output(&mut self) {
+        let Some(output) = &mut self.clock_output else { return };
+        let result = if let Some(error) = output.poll_error() {
+            Err(error)
+        } else if let Some(instrument) = &self.instrument {
+            let config = instrument.arpeggiator_config();
+            if self.clock_output_enabled && config.clock == computharp_core::arpeggiator::ClockSource::Internal {
+                instrument.arpeggiator_clock_input().internal_origin()
+                    .and_then(|origin| output.configure(Some(clock_output::ClockConfig {
+                        origin, bpm: config.bpm, meter: instrument.clock_meter(),
+                    })))
+            } else {
+                output.configure(None)
+            }
+        } else {
+            Err("Instrument is unavailable".into())
+        };
+        if let Err(error) = result {
+            self.clock_output = None;
+            self.clock_output_enabled = false;
+            let message = format!("MIDI Clock output: {error}");
+            eprintln!("{message}");
+            if let Some(instrument) = &mut self.instrument {
+                instrument.set_console_clock_output(false);
+                instrument.set_console_message(Some(message));
+            }
+        }
+    }
+
     fn configure_clock(
         &mut self, config: computharp_core::arpeggiator::ArpeggiatorConfig,
         input: settings::MidiInputSetting,
@@ -1035,6 +1095,45 @@ impl ComputharpApp {
                     save = true;
                 }
                 ConsoleEvent::RefreshInputs => self.refresh_inputs(),
+                ConsoleEvent::ClockOutputRequested(enabled) => {
+                    if enabled {
+                        #[cfg(target_os = "linux")]
+                        let destination = Ok(None);
+                        #[cfg(not(target_os = "linux"))]
+                        let destination = self.instrument.as_ref().ok_or("Instrument is unavailable".to_string())
+                            .and_then(|instrument| instrument.midi_output_selections())
+                            .map(|selection| selection.shared);
+                        let output = if self.clock_output.is_some() { Ok(None) } else {
+                            destination.and_then(clock_output::ClockOutput::open).map(Some)
+                        };
+                        match output {
+                            Ok(output) => {
+                                if let Some(output) = output { self.clock_output = Some(output); }
+                                self.clock_output_enabled = true;
+                                if let Some(instrument) = &mut self.instrument {
+                                    instrument.set_console_clock_output(true);
+                                    instrument.set_console_message(None);
+                                }
+                                self.sync_clock_output();
+                            }
+                            Err(error) => {
+                                let message = format!("MIDI Clock output: {error}");
+                                eprintln!("{message}");
+                                if let Some(instrument) = &mut self.instrument {
+                                    instrument.set_console_message(Some(message));
+                                }
+                            }
+                        }
+                    } else {
+                        self.clock_output_enabled = false;
+                        self.sync_clock_output();
+                        #[cfg(not(target_os = "linux"))]
+                        { self.clock_output = None; }
+                        if let Some(instrument) = &mut self.instrument {
+                            instrument.set_console_clock_output(false);
+                        }
+                    }
+                }
                 ConsoleEvent::InputConfigRequested(config) => {
                     self.pfp.channel = config.channel.to_string();
                     self.pfp.x_cc = config.x_cc.to_string();
@@ -1461,10 +1560,17 @@ fn update(state: &mut ComputharpApp, message: Message) -> Task<Message> {
                 state.console_enter_down = true;
             }
             if let Some(instrument) = &mut state.instrument {
+                let bank_enter = key == EditKey::Enter && instrument.midi_bank_prompt_open();
                 if key == EditKey::Enter && !instrument.console_editing() {
                     instrument.console_input(computharp_core::console::ConsoleKey::Enter);
                 } else {
                     instrument.console_edit_key(key);
+                }
+                if bank_enter {
+                    if !instrument.console_active() && !state.keyboard_capture.bank_enter_seen {
+                        state.keyboard_capture.suppress_bank_enter = true;
+                    }
+                    state.keyboard_capture.bank_enter_seen = false;
                 }
             }
             state.apply_console_events();
@@ -1654,7 +1760,25 @@ fn update(state: &mut ComputharpApp, message: Message) -> Task<Message> {
             if persisted_state_changed && !console_saved_settings {
                 state.save_settings();
             }
+            if std::mem::take(&mut state.keyboard_capture.refresh_keyboards) {
+                if let (Some(instrument), Some(input)) = (&mut state.instrument, &mut state.input) {
+                    match input.refresh() {
+                        Ok(()) => {
+                            instrument.release_keyboard_input();
+                            state.keyboard_capture.suspend();
+                            state.console_repeat.held.clear();
+                            instrument.set_console_message(Some("Keyboard inputs refreshed".into()));
+                        }
+                        Err(error) => {
+                            let message = format!("Keyboard refresh failed: {error}");
+                            eprintln!("{message}");
+                            instrument.set_console_message(Some(message));
+                        }
+                    }
+                }
+            }
             state.sync_touchpad();
+            state.sync_clock_output();
             #[cfg(target_os = "linux")]
             state.poll_touchpad();
             if let Some(instrument) = &mut state.instrument {
@@ -2108,6 +2232,7 @@ mod tests {
                     instrument.process_key_event("keyboard", key, KeyPressState::Down);
                     instrument.process_key_event("keyboard", key, KeyPressState::Up);
                 }
+
                 assert!(!instrument.console_editing());
                 let raw_enter = |app: &mut ComputharpApp| {
                     process_input(app.instrument.as_mut().unwrap(), &mut FakeInput(vec![
@@ -2143,6 +2268,59 @@ mod tests {
         app.instrument.as_mut().unwrap().set_console_active(true);
         let _ = update(&mut app, Message::ConsoleText(EditKey::Enter));
         assert_eq!(app.instrument.as_ref().unwrap().console_view().breadcrumb, "computharp > play mode");
+    }
+
+    #[test]
+    fn confirming_midi_bank_does_not_send_keypad_enter_after_prompt_closes() {
+        use computharp_core::numpad::{NumpadBinding, NUMPAD_KEYS};
+        struct Recorder(Arc<Mutex<Vec<(u8, u8)>>>);
+        impl MidiPort for Recorder {
+            fn note_on(&mut self, _: u8, _: u8) {}
+            fn note_off(&mut self, _: u8) {}
+            fn set_pressure(&mut self, _: u8) {}
+            fn set_modulation(&mut self, _: u8) {}
+            fn set_pitch_bend(&mut self, _: i16) {}
+            fn set_pitch_no_bend(&mut self) {}
+            fn set_expression(&mut self, _: u8) {}
+            fn send_message(&mut self, status: u8, data1: u8, data2: u8) {
+                if status & 0xF0 == 0x90 { self.0.lock().unwrap().push((data1, data2)); }
+            }
+            fn numpad_program_change(&mut self, _: usize, _: bool, _: u8, _: u8) {}
+            fn get_interfaces(&self) -> Vec<String> { Vec::new() }
+            fn refresh_interfaces(&mut self) -> Result<(), String> { Ok(()) }
+            fn get_current_device_name(&self) -> Option<String> { None }
+            fn set_output_device(&mut self, _: usize) -> bool { false }
+        }
+        for (raw_first, release_first) in [(true, false), (false, false), (false, true)] {
+            let messages = Arc::new(Mutex::new(Vec::new()));
+            let mut instrument = Instrument::new(Box::new(OutputGuard::new(Box::new(Recorder(messages.clone())))));
+            instrument.set_primary_device("keyboard".into());
+            let mut configs = instrument.numpad_configs();
+            configs[0].keys[NUMPAD_KEYS - 1] = NumpadBinding::Note { note: 99, velocity: 127, toggle: false };
+            instrument.set_numpad_configs(configs).unwrap();
+            let mut app = test_app(instrument);
+            app.focused = true;
+            let raw = |app: &mut ComputharpApp, events| {
+                process_input_with_capture(app.instrument.as_mut().unwrap(), &mut FakeInput(events),
+                    &mut app.console_repeat, Duration::ZERO, Some((&mut app.keyboard_capture, true)));
+            };
+            raw(&mut app, vec![event("keyboard", 0xA3, KeyPressState::Down),
+                event("keyboard", 0x42, KeyPressState::Down), event("keyboard", 0x42, KeyPressState::Up),
+                event("keyboard", 0xA3, KeyPressState::Up)]);
+            assert!(app.instrument.as_ref().unwrap().console_editing());
+            let _ = update(&mut app, Message::ConsoleText(EditKey::Char('1')));
+            let enter = || vec![event("keyboard", computharp_core::input::NUMPAD_ENTER, KeyPressState::Down),
+                event("keyboard", computharp_core::input::NUMPAD_ENTER, KeyPressState::Up)];
+            if raw_first { raw(&mut app, enter()); }
+            let _ = update(&mut app, Message::ConsoleText(EditKey::Enter));
+            if release_first { let _ = update(&mut app, Message::ConsoleEnterReleased); }
+            if !raw_first { raw(&mut app, enter()); }
+            let _ = update(&mut app, Message::ConsoleEnterReleased);
+            assert!(!app.instrument.as_ref().unwrap().console_active());
+            assert!(messages.lock().unwrap().is_empty(), "raw_first={raw_first}");
+            raw(&mut app, enter());
+            assert_eq!(*messages.lock().unwrap(), [(99, 127), (99, 0)]);
+        }
     }
 
     #[test]
@@ -2252,7 +2430,8 @@ mod tests {
     fn test_app(instrument: Instrument) -> ComputharpApp {
         ComputharpApp {
             instrument: Some(instrument), input: None, error: None,
-            gui: IcedAdapter::new(), midi_input: None, arp_clock: None,
+            gui: IcedAdapter::new(), midi_input: None, arp_clock: None, clock_output: None,
+            clock_output_enabled: false,
             arp_clock_input: settings::ArpeggiatorSetting::default().clock_input,
             pfp: PfpControls::default(), pfp_mappings: [PfpConfig::default(); 4],
             clock: Instant::now(), last_input_check: Duration::ZERO, input_since: Duration::ZERO,
@@ -2372,18 +2551,23 @@ mod tests {
         let mut app = new_app();
         app.restore_settings(path.clone());
         app.instrument.as_mut().unwrap().set_primary_device("keyboard".into());
-        for (arp_enabled, quantizer_enabled) in [(true, false), (false, true), (false, false)] {
+        for (keys, arp_enabled, quantizer_enabled) in [
+            ((0x5D, 0x51), false, true),
+            ((0xA3, 0xA2), true, true),
+            ((0x5D, 0x51), true, false),
+            ((0xA3, 0xA2), false, false),
+        ] {
             let instrument = app.instrument.as_mut().unwrap();
             assert!(!instrument.console_active());
             for (code, state) in [
-                (0xA3, KeyPressState::Down), (0xA2, KeyPressState::Down),
-                (0xA2, KeyPressState::Up), (0xA3, KeyPressState::Up),
+                (keys.0, KeyPressState::Down), (keys.1, KeyPressState::Down),
+                (keys.1, KeyPressState::Up), (keys.0, KeyPressState::Up),
             ] {
                 instrument.process_key_event("keyboard", code, state);
             }
             assert_eq!(instrument.arpeggiator_enabled(), arp_enabled);
             assert_eq!(instrument.quantizer_config().enabled, quantizer_enabled);
-            if !arp_enabled {
+            if keys.0 == 0x5D {
                 assert!(app.apply_console_events());
                 assert_eq!(settings::load(&path).unwrap().unwrap().quantizer.enabled, quantizer_enabled);
                 let mut restored = new_app();
@@ -2505,6 +2689,30 @@ mod tests {
         assert_eq!(settings::load(&path).unwrap().unwrap().keyboard_display, display);
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn menu_r_requests_keyboard_refresh_once_on_assigned_focused_keyboard() {
+        let mut instrument = sounding_touchpad_mode(Arc::default(), BowModeView::Off);
+        let mut capture = KeyboardCapture::default();
+        let mut repeat = ConsoleRepeat::default();
+        process_input_with_capture(&mut instrument, &mut FakeInput(vec![
+            event("keyboard", 0x5D, KeyPressState::Down),
+            event("other", 0x52, KeyPressState::Down),
+            event("other", 0x52, KeyPressState::Up),
+        ]), &mut repeat, Duration::ZERO, Some((&mut capture, true)));
+        assert!(!capture.refresh_keyboards);
+        process_input_with_capture(&mut instrument, &mut FakeInput(vec![
+            event("keyboard", 0x52, KeyPressState::Down),
+            event("keyboard", 0x52, KeyPressState::Down),
+        ]), &mut repeat, Duration::ZERO, Some((&mut capture, true)));
+        assert!(std::mem::take(&mut capture.refresh_keyboards));
+        process_input_with_capture(&mut instrument, &mut FakeInput(vec![
+            event("keyboard", 0x52, KeyPressState::Down),
+            event("keyboard", 0x52, KeyPressState::Up),
+            event("keyboard", 0x5D, KeyPressState::Up),
+        ]), &mut repeat, Duration::ZERO, Some((&mut capture, true)));
+        assert!(!capture.refresh_keyboards);
     }
 
     #[test]
@@ -3773,6 +3981,51 @@ mod tests {
         instrument.process_key_event("b", 0x0D, KeyPressState::Down);
         instrument.process_key_event("b", 0x2E, KeyPressState::Down);
         assert!(!instrument.alt_selector);
+    }
+
+    #[test]
+    fn scale_root_follows_only_primary_keyboard_transposition() {
+        use computharp_core::music::{AbsNotes, ScaleCodes};
+        for multiplayer in [false, true] {
+            let mut instrument = Instrument::new(Box::new(MultiplayerMidi {
+                fail_enable: Arc::default(),
+                outputs: computharp_core::midi::MidiOutputSelections { shared: None, players: None },
+            }));
+            instrument.set_primary_device("a".into());
+            instrument.set_secondary_device("b".into());
+            instrument.set_multiplayer_enabled(multiplayer).unwrap();
+            instrument.set_scale_selection(Some(AbsNotes::B), ScaleCodes::Min);
+            let view = instrument.view_model();
+            let tonic_key = view.primary_keyboard.rows.iter().flatten()
+                .find(|key| key.scale_degree == Some("1")).unwrap();
+            let tonic_code = tonic_key.key_code;
+            let tonic_pitch = tonic_key.effective_note.unwrap().pitch_value();
+            let press = |instrument: &mut Instrument, device: &str, code| {
+                instrument.process_key_event(device, code, KeyPressState::Down);
+                instrument.process_key_event(device, code, KeyPressState::Up);
+            };
+            press(&mut instrument, "a", 0x27);
+            assert_eq!(instrument.scale_selection(), (Some(AbsNotes::C), ScaleCodes::Min));
+            assert_eq!(instrument.primary_keyboard.transp, 1);
+            assert_eq!(instrument.view_model().scale.unwrap().root, AbsNotes::C);
+            let view = instrument.view_model();
+            let tonic_key = view.primary_keyboard.rows.iter().flatten()
+                .find(|key| key.key_code == tonic_code).unwrap();
+            assert_eq!(tonic_key.scale_degree, Some("1"));
+            assert_eq!(tonic_key.effective_note.unwrap().pitch_value(), tonic_pitch + 1);
+            press(&mut instrument, "b", 0x25);
+            assert_eq!(instrument.secondary_keyboard.transp, -1);
+            assert_eq!(instrument.scale_selection(), (Some(AbsNotes::C), ScaleCodes::Min));
+            press(&mut instrument, "a", 0x25);
+            assert_eq!(instrument.scale_selection(), (Some(AbsNotes::B), ScaleCodes::Min));
+            assert_eq!(instrument.primary_keyboard.transp, 0);
+            press(&mut instrument, "a", 0x26);
+            assert_eq!(instrument.scale_selection(), (Some(AbsNotes::B), ScaleCodes::Min));
+            instrument.set_scale_selection(None, ScaleCodes::Min);
+            press(&mut instrument, "a", 0x27);
+            assert_eq!(instrument.scale_selection(), (None, ScaleCodes::Min));
+            assert_eq!(instrument.primary_keyboard.transp, 1);
+        }
     }
 
     #[test]

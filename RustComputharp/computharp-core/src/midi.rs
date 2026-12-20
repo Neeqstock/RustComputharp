@@ -67,6 +67,8 @@ pub trait MidiPort: Send + 'static {
             [0xB0 | (channel - 1), controller, value]);
     }
     fn set_control_source(&mut self, _source: crate::view_model::ControlSource) {}
+    /// Whether the two control sources emit on independent MIDI output ports.
+    fn separate_control_outputs(&self) -> bool { false }
     fn set_multiplayer_outputs(&mut self, enabled: bool) -> Result<(), String> {
         if enabled { Err("This MIDI backend does not support separate multiplayer outputs".into()) }
         else { Ok(()) }

@@ -57,11 +57,7 @@ impl OutputGuard {
     }
 
     fn send(&mut self, kind: usize, value: i16, at: Duration) {
-        let source = if kind >= 10 { self.surface_streams[kind - 10].0 }
-            else if kind == 0 { ControlSource::Touchpad }
-            else if kind == 9 { ControlSource::Pmp }
-            else if (kind - 1) / 4 == 0 { ControlSource::Touchpad }
-            else { ControlSource::Pmp };
+        let source = self.stream_source(kind);
         self.inner.set_control_source(source);
         let channel = self.stream_channel(kind);
         if let Err(error) = self.inner.set_output_channel(channel) {
@@ -110,14 +106,23 @@ impl OutputGuard {
         control + self.source.index() * 4
     }
 
-    fn stream_channel(&self, kind: usize) -> u8 {
-        if kind >= 10 { return self.channels[self.surface_streams[kind - 10].0.index()]; }
-        let source = if kind == 0 { 0 } else if kind == 9 { 1 } else { (kind - 1) / 4 };
-        self.channels[source]
+    fn stream_source(&self, kind: usize) -> ControlSource {
+        if kind >= 10 { self.surface_streams[kind - 10].0 }
+        else if kind == 0 || (kind != 9 && (kind - 1) / 4 == 0) { ControlSource::Touchpad }
+        else { ControlSource::Pmp }
     }
 
-    fn owner(&self, destination: OutputDestination, channel: u8) -> Option<usize> {
-        (1..self.values.len()).filter(|&kind| kind != 9 && self.stream_channel(kind) == channel
+    fn stream_channel(&self, kind: usize) -> u8 {
+        self.channels[self.stream_source(kind).index()]
+    }
+
+    fn same_route(&self, first: usize, second: usize) -> bool {
+        self.stream_channel(first) == self.stream_channel(second)
+            && (!self.inner.separate_control_outputs() || self.stream_source(first) == self.stream_source(second))
+    }
+
+    fn owner(&self, destination: OutputDestination, route: usize) -> Option<usize> {
+        (1..self.values.len()).filter(|&kind| kind != 9 && self.same_route(kind, route)
             && self.destination(kind) == destination && self.values[kind].is_some())
             .filter_map(|kind| {
                 let source = if kind >= 10 {
@@ -141,18 +146,17 @@ impl OutputGuard {
         }
         let destination = self.destination(kind);
         let mapped = kind != 0 && kind != 9;
-        let channel = self.stream_channel(kind);
         if mapped && destination == OutputDestination::Disabled {
             self.pending[kind] = None;
             return;
         }
-        let previous_owner = self.owner(destination, channel);
+        let previous_owner = self.owner(destination, kind);
         self.values[kind] = (value >= 0).then_some(value);
         if mapped {
-            let owner = self.owner(destination, channel);
+            let owner = self.owner(destination, kind);
             if owner != previous_owner {
                 for other in (1..self.values.len()).filter(|kind| *kind != 9) {
-                    if self.stream_channel(other) == channel && self.destination(other) == destination {
+                    if self.same_route(other, kind) && self.destination(other) == destination {
                         self.pending[other] = None;
                         self.sent[other] = None;
                     }
@@ -221,7 +225,7 @@ impl OutputGuard {
         self.pending[kind] = None;
         self.sent[kind] = None;
         if !had_value { return; }
-        if let Some(owner) = self.owner(destination, self.stream_channel(kind)) {
+        if let Some(owner) = self.owner(destination, kind) {
             self.send(owner, self.values[owner].expect("owner value"), at);
         } else {
             self.send(kind, -1, at);
@@ -235,7 +239,7 @@ impl OutputGuard {
         let destination = self.destination(kind);
         if destination == OutputDestination::Disabled { return; }
         let at = self.clock.elapsed();
-        if let Some(owner) = self.owner(destination, self.stream_channel(kind)) {
+        if let Some(owner) = self.owner(destination, kind) {
             self.send(owner, self.values[owner].expect("owner has a value"), at);
         } else {
             self.send(kind, i16::from(value), at);
@@ -277,22 +281,21 @@ impl MidiPort for OutputGuard {
             let kind = index + 10;
             let previous_active = self.surface_streams[index].2;
             let previous_source = self.surface_streams[index].3;
-            let channel = self.stream_channel(kind);
-            let previous_owner = self.owner(control.destination, channel);
+            let previous_owner = self.owner(control.destination, kind);
             self.surface_streams[index].2 = control.active;
             self.surface_streams[index].3 = control.source;
             self.values[kind] = Some(i16::from(control.value));
-            let owner = self.owner(control.destination, channel);
+            let owner = self.owner(control.destination, kind);
             if owner != previous_owner {
                 for other in (1..self.values.len()).filter(|other| *other != 9) {
-                    if self.stream_channel(other) == channel && self.destination(other) == control.destination {
+                    if self.same_route(other, kind) && self.destination(other) == control.destination {
                         self.pending[other] = None;
                         self.sent[other] = None;
                     }
                 }
             }
             for other in (1..self.values.len()).filter(|other| *other != 9) {
-                if self.stream_channel(other) == channel && self.destination(other) == control.destination
+                if self.same_route(other, kind) && self.destination(other) == control.destination
                     && Some(other) != owner
                 {
                     self.pending[other] = None;
@@ -351,16 +354,16 @@ impl MidiPort for OutputGuard {
     }
     fn restore_keyboard_controls(&mut self) {
         self.clear_surface_controls();
-        let channel = self.channels[self.source.index()];
+        let route = self.kind(1);
         for kind in 0..self.pending.len() {
-            if self.stream_channel(kind) == channel {
+            if self.same_route(kind, route) {
                 self.pending[kind] = None;
                 self.sent[kind] = None;
                 self.values[kind] = None;
             }
         }
         for index in 0..2 {
-            if self.channels[index] == channel { self.touches[index] = None; }
+            if self.same_route(1 + index * 4, route) { self.touches[index] = None; }
         }
         if self.select_inner_channel() { self.inner.restore_keyboard_controls(); }
         self.last_sent = Some(self.clock.elapsed());
@@ -369,6 +372,7 @@ impl MidiPort for OutputGuard {
         self.source = source;
         self.inner.set_control_source(source);
     }
+    fn separate_control_outputs(&self) -> bool { self.inner.separate_control_outputs() }
     fn set_multiplayer_outputs(&mut self, enabled: bool) -> Result<(), String> {
         self.inner.set_multiplayer_outputs(enabled)
     }
@@ -414,8 +418,7 @@ impl MidiPort for OutputGuard {
         for control in 1..=4 {
             let kind = self.kind(control);
             let destination = self.destination(kind);
-            let channel = self.stream_channel(kind);
-            if self.pending[kind].is_some() && self.owner(destination, channel) == Some(kind) {
+            if self.pending[kind].is_some() && self.owner(destination, kind) == Some(kind) {
                 self.send(kind, self.pending[kind].expect("pending value"), at);
             }
             self.pending[kind] = None;
@@ -437,7 +440,7 @@ impl MidiPort for OutputGuard {
             .contains(&OutputDestination::Cc(11))
             && ![mapping.expression, mapping.modulation, mapping.multitouch_distance, mapping.multitouch_area]
                 .contains(&OutputDestination::Cc(11))
-            && self.owner(OutputDestination::Cc(11), self.channels[self.source.index()]).is_none()
+            && self.owner(OutputDestination::Cc(11), self.kind(2)).is_none()
         {
             if self.select_inner_channel() { self.inner.set_expression(127); }
         }
@@ -728,6 +731,163 @@ mod tests {
         guard.set_control_source(ControlSource::Touchpad);
         guard.clear_surface_controls();
         assert!(messages.lock().unwrap().iter().any(|(_, message)| message == &[0xB0, 20, 0]));
+    }
+
+    #[test]
+    fn mapping_controls_on_separate_outputs_do_not_compete() {
+        use crate::midi::SurfaceControl;
+        let messages = Arc::new(Mutex::new(Vec::new()));
+        let port = RouteRecorder { source: ControlSource::Touchpad, channel: 1, separated: true,
+            reject_channel: None, messages: messages.clone() };
+        let mut guard = OutputGuard::new(Box::new(port));
+        guard.set_control_touch(Some(Duration::ZERO));
+        let control = |value, active| SurfaceControl {
+            destination: OutputDestination::ChannelPressure, value, active, source: ControlSource::Touchpad,
+        };
+        guard.set_surface_controls(&[control(30, true)]);
+        guard.set_control_source(ControlSource::Pmp);
+        guard.set_surface_controls(&[control(30, true)]);
+        let now = guard.clock.elapsed();
+        guard.flush_at(now + Duration::from_secs(1));
+        guard.set_control_source(ControlSource::Touchpad);
+        guard.set_surface_controls(&[control(90, true)]);
+        guard.set_control_source(ControlSource::Pmp);
+        guard.set_surface_controls(&[control(90, true)]);
+        guard.flush_at(now + Duration::from_secs(2));
+        guard.flush_at(now + Duration::from_secs(3));
+        for source in ControlSource::ALL {
+            assert!(messages.lock().unwrap().contains(&(Some(source), vec![0xD0, 30])));
+            assert!(messages.lock().unwrap().contains(&(Some(source), vec![0xD0, 90])));
+        }
+        guard.set_surface_controls(&[control(0, false)]);
+        assert_eq!(messages.lock().unwrap().last().unwrap(), &(Some(ControlSource::Pmp), vec![0xD0, 0]));
+        guard.set_control_source(ControlSource::Touchpad);
+        guard.set_surface_controls(&[control(0, false)]);
+        assert_eq!(messages.lock().unwrap().last().unwrap(), &(Some(ControlSource::Touchpad), vec![0xD0, 0]));
+    }
+
+    #[test]
+    fn keyboard_reset_preserves_pending_controls_on_the_other_output() {
+        use crate::midi::SurfaceControl;
+        let messages = Arc::new(Mutex::new(Vec::new()));
+        let port = RouteRecorder { source: ControlSource::Touchpad, channel: 1, separated: true,
+            reject_channel: None, messages: messages.clone() };
+        let mut guard = OutputGuard::new(Box::new(port));
+        guard.set_control_source(ControlSource::Pmp);
+        guard.set_control_touch(Some(Duration::ZERO));
+        guard.last_sent = Some(guard.clock.elapsed());
+        guard.set_surface_controls(&[SurfaceControl { destination: OutputDestination::ChannelPressure,
+            value: 90, active: true, source: ControlSource::Pmp }]);
+        guard.set_control_source(ControlSource::Touchpad);
+        guard.restore_keyboard_controls();
+        messages.lock().unwrap().clear();
+        guard.flush_at(guard.clock.elapsed() + Duration::from_secs(1));
+        assert_eq!(*messages.lock().unwrap(), [(Some(ControlSource::Pmp), vec![0xD0, 90])]);
+    }
+
+    #[test]
+    fn solo_pad_modes_send_live_touchpad_pressure_to_both_keyboard_ports() {
+        use crate::input::TouchpadFrame;
+        use crate::keyboard::KeyPressState::Down;
+        use crate::surface_mapping::{MappingSource, MappingTarget};
+        for bank_id in [3, 4] {
+            let messages = Arc::new(Mutex::new(Vec::new()));
+            let port = RouteRecorder { source: ControlSource::Touchpad, channel: 1, separated: true,
+                reject_channel: None, messages: messages.clone() };
+            let mut instrument = crate::Instrument::new(Box::new(OutputGuard::new(Box::new(port))));
+            let mut library = instrument.mapping_library().clone();
+            let bank = library.banks.iter_mut().find(|bank| bank.id == bank_id).unwrap();
+            for card in &mut bank.cards {
+                card.enabled = matches!((card.source, card.target),
+                    (MappingSource::TouchpadY, MappingTarget::Velocity)
+                    | (MappingSource::TouchpadX, _));
+                if card.source == MappingSource::TouchpadX {
+                    card.target = MappingTarget::Midi(OutputDestination::ChannelPressure);
+                }
+            }
+            instrument.configure_mapping_library(library).unwrap();
+            instrument.select_mapping_bank(0, bank_id).unwrap();
+            instrument.set_primary_device("first".into());
+            messages.lock().unwrap().clear();
+            instrument.process_key_event("first", 0x5A, Down);
+            instrument.process_touchpad(TouchpadFrame { position: Some((0.25, 0.75)),
+                contacts: Vec::new(), contact_ids: Vec::new(), at: Duration::ZERO }).unwrap();
+            instrument.tick_pfp(Duration::from_millis(10));
+            for _ in 0..50 {
+                instrument.midi_port.flush_expression();
+                if ControlSource::ALL.iter().all(|source| messages.lock().unwrap().contains(
+                    &(Some(*source), vec![0xD0, 32]))) { break; }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            instrument.process_touchpad(TouchpadFrame { position: Some((0.75, 0.75)),
+                contacts: Vec::new(), contact_ids: Vec::new(), at: Duration::from_millis(20) }).unwrap();
+            instrument.tick_pfp(Duration::from_millis(20));
+            for _ in 0..50 {
+                instrument.midi_port.flush_expression();
+                if ControlSource::ALL.iter().all(|source| messages.lock().unwrap().contains(
+                    &(Some(*source), vec![0xD0, 95]))) { break; }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let wire = messages.lock().unwrap().clone();
+            for source in ControlSource::ALL {
+                assert!(wire.contains(&(Some(source), vec![0xD0, 32])), "bank {bank_id}: {wire:?}");
+                assert!(wire.contains(&(Some(source), vec![0xD0, 95])), "bank {bank_id}: {wire:?}");
+            }
+            assert!(wire.iter().any(|(source, event)| *source == Some(ControlSource::Touchpad)
+                && event[0] == 0x90 && event[1] == 60 && event[2] > 0), "bank {bank_id}: {wire:?}");
+            messages.lock().unwrap().clear();
+            instrument.process_touchpad(TouchpadFrame { position: None, contacts: Vec::new(),
+                contact_ids: Vec::new(), at: Duration::from_millis(30) }).unwrap();
+            let wire = messages.lock().unwrap().clone();
+            assert_eq!(wire.contains(&(Some(ControlSource::Touchpad), vec![0x90, 60, 0])), bank_id == 3,
+                "bank {bank_id}: {wire:?}");
+            for source in ControlSource::ALL {
+                assert_eq!(wire.contains(&(Some(source), vec![0xD0, 0])), bank_id == 3,
+                    "bank {bank_id}: {wire:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn multiplayer_routes_same_physical_mapping_to_both_outputs_on_same_channel() {
+        use crate::surface_mapping::{MappingCard, MappingSource, MappingTarget};
+        let messages = Arc::new(Mutex::new(Vec::new()));
+        let port = RouteRecorder { source: ControlSource::Touchpad, channel: 1, separated: false,
+            reject_channel: None, messages: messages.clone() };
+        let mut instrument = crate::Instrument::new(Box::new(OutputGuard::new(Box::new(port))));
+        let mut library = instrument.mapping_library().clone();
+        let bank = library.banks.iter_mut().find(|bank| bank.id == 3).unwrap();
+        bank.cards = vec![MappingCard { source: MappingSource::PmpX,
+            target: MappingTarget::Midi(OutputDestination::ChannelPressure),
+            release: crate::midi::MultitouchRelease { send_default: true, default_value: 0 },
+            ..Default::default() }];
+        instrument.configure_mapping_library(library).unwrap();
+        instrument.select_mapping_bank(1, 3).unwrap();
+        instrument.select_mapping_bank(2, 3).unwrap();
+        instrument.set_multiplayer_enabled(true).unwrap();
+        instrument.set_player_channels([1, 1]).unwrap();
+        instrument.configure_pfp(crate::pfp::PfpConfig { fingers_cc: Some(50), ..Default::default() }).unwrap();
+        messages.lock().unwrap().clear();
+        instrument.process_pfp_midi(&[0xB0, 50, 1], Duration::ZERO);
+        instrument.process_pfp_midi(&[0xB0, 40, 100], Duration::from_millis(1));
+        instrument.process_pfp_midi(&[0xB0, 41, 64], Duration::from_millis(2));
+        instrument.tick_pfp(Duration::from_millis(3));
+        for _ in 0..50 {
+            instrument.midi_port.flush_expression();
+            if ControlSource::ALL.iter().all(|source| messages.lock().unwrap().contains(
+                &(Some(*source), vec![0xD0, 100]))) { break; }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let wire = messages.lock().unwrap().clone();
+        for source in ControlSource::ALL {
+            assert!(wire.contains(&(Some(source), vec![0xD0, 100])), "{wire:?}");
+        }
+        messages.lock().unwrap().clear();
+        instrument.process_pfp_midi(&[0xB0, 50, 0], Duration::from_millis(4));
+        let wire = messages.lock().unwrap().clone();
+        for source in ControlSource::ALL {
+            assert!(wire.contains(&(Some(source), vec![0xD0, 0])), "{wire:?}");
+        }
     }
 
     #[test]
@@ -1373,6 +1533,71 @@ mod tests {
     }
 
     #[test]
+    fn midi_bank_prompt_uses_originating_keypad_route_and_current_program() {
+        use crate::console::EditKey;
+        use crate::keyboard::KeyPressState::{Down, Up};
+        use crate::midi::NumpadRoute;
+        use crate::numpad::{MidiSelection, NumpadBinding};
+        for (multiplayer, player, device, channel, source, bank) in [
+            (false, 0, "first", 5, ControlSource::Touchpad, 0),
+            (false, 1, "second", 7, ControlSource::Pmp, 127),
+            (true, 0, "first", 5, ControlSource::Touchpad, 0),
+            (true, 1, "second", 7, ControlSource::Pmp, 127),
+        ] {
+            let messages = Arc::new(Mutex::new(Vec::new()));
+            let port = RouteRecorder { source: ControlSource::Touchpad, channel: 1, separated: false,
+                reject_channel: None, messages: messages.clone() };
+            let mut instrument = crate::Instrument::new(Box::new(OutputGuard::new(Box::new(port))));
+            instrument.set_primary_device("first".into());
+            instrument.set_secondary_device("second".into());
+            if multiplayer { instrument.set_multiplayer_enabled(true).unwrap(); }
+            let mut deck = instrument.numpad_deck().clone();
+            deck.cards[player].config.keys[1] = NumpadBinding::Program { selection: MidiSelection::Set(42) };
+            instrument.set_numpad_deck(deck).unwrap();
+            instrument.set_numpad_route(player, NumpadRoute {
+                channel: Some(channel), destination: Some("dedicated".into()),
+            }).unwrap();
+            instrument.process_key_event(device, 0x61, Down);
+            instrument.process_key_event(device, 0x61, Up);
+            let scale = instrument.scale_selection();
+            messages.lock().unwrap().clear();
+            instrument.process_key_event(device, 0xA3, Down);
+            instrument.process_key_event(device, 0x42, Down);
+            instrument.process_key_event(device, 0x42, Down);
+            instrument.process_key_event(device, 0x42, Up);
+            instrument.process_key_event(device, 0xA3, Up);
+            assert_eq!(instrument.scale_selection(), scale);
+            assert!(instrument.notes_on.is_empty());
+            assert_eq!(instrument.console_view().edit.unwrap().0, format!("KB{} MIDI bank (0-127)", player + 1));
+            messages.lock().unwrap().clear();
+            for character in bank.to_string().chars() { instrument.console_edit_key(EditKey::Char(character)); }
+            instrument.console_edit_key(EditKey::Enter);
+            assert!(!instrument.console_active());
+            assert_eq!(*messages.lock().unwrap(), [
+                (Some(source), vec![0xB0 | (channel - 1), 0, bank]),
+                (Some(source), vec![0xC0 | (channel - 1), 42]),
+            ]);
+        }
+    }
+
+    #[test]
+    fn releasing_a_sounding_b_with_selector_held_does_not_open_bank_prompt() {
+        use crate::keyboard::KeyPressState::{Down, Up};
+        let messages = Arc::new(Mutex::new(Vec::new()));
+        let port = RouteRecorder { source: ControlSource::Touchpad, channel: 1, separated: false,
+            reject_channel: None, messages: messages.clone() };
+        let mut instrument = crate::Instrument::new(Box::new(OutputGuard::new(Box::new(port))));
+        instrument.set_primary_device("first".into());
+        instrument.process_key_event("first", 0x42, Down);
+        assert!(!instrument.notes_on.is_empty());
+        instrument.process_key_event("first", 0xA3, Down);
+        instrument.process_key_event("first", 0x42, Up);
+        instrument.process_key_event("first", 0xA3, Up);
+        assert!(!instrument.console_editing());
+        assert!(instrument.notes_on.is_empty());
+    }
+
+    #[test]
     fn shared_keypad_note_remains_sounding_until_last_owner_releases() {
         use crate::keyboard::KeyPressState::{Down, Up};
         use crate::numpad::{NumpadBinding, NumpadConfig};
@@ -1451,6 +1676,7 @@ mod tests {
     }
 
     impl MidiPort for RouteRecorder {
+        fn separate_control_outputs(&self) -> bool { self.separated }
         fn numpad_output_choices(&self) -> Vec<String> { vec!["dedicated".into()] }
         fn configure_numpad_output(&mut self, _: usize, destination: Option<&str>) -> Result<(), String> {
             if destination == Some("missing") { Err("missing destination".into()) } else { Ok(()) }

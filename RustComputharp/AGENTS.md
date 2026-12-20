@@ -29,7 +29,8 @@ repository or stage the ignored reference files.
 
 - KB1/KB2 assignments toggle, replace and move exclusively between slots.
   Linux prefers stable by-id/by-path aliases; fallback event paths may change.
-  Device hotplug currently requires restart.
+  Menu + R refreshes keyboard discovery while retaining assignments and releases
+  held keyboard notes; Windows Raw Input discovers new keyboards automatically.
 - Keyboard mode is direct fixed-velocity polyphony. The internal `Off` variant
   retains its historical name; its visible name is Keyboard.
 - Shared mapping banks own note modes and cards; solo, KB1 and KB2 select
@@ -55,6 +56,9 @@ repository or stage the ignored reference files.
 - Linux multiplayer exposes two named virtual ALSA MIDI outputs; Windows uses
   two existing destinations. Route delayed controller messages by their
   originating player, and silence old outputs before changing routing.
+- Optional MIDI Clock output sends only the shared internal clock, at 24 PPQN
+  on its own timing thread; preserve its phase with the shared clock origin and
+  report missed pulses instead of silently drifting.
 - Two touchpad contacts drive clipped normalized distance; three or more drive
   convex-hull area instead. Mapping cards route these sources through the output
   guard; default banks have no distance/area cards. Card release behavior independently

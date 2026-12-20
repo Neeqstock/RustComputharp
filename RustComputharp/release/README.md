@@ -46,6 +46,11 @@ still required.
 Windows touchpad support is not implemented yet; keyboard and PMP MIDI input
 remain available. UDP phone-touch input is not currently connected to the application.
 
+On Linux, KB1 and KB2 have separate MIDI source ports in both solo and
+multiplayer modes. Mapped surface controls follow each keyboard's output port,
+independently of the configured MIDI channel. Windows uses a shared output in
+solo mode and separate outputs in multiplayer mode.
+
 ## Obtaining both packages
 
 After committing and pushing the source and release workflow, open GitHub
@@ -133,6 +138,9 @@ be released and pressed again.
 **Menu + F** toggles borderless fullscreen on the current monitor.
 **Menu + W** shows or hides the window frame.
 **Menu + T** toggles transparency without changing the configured levels.
+**Menu + R** refreshes keyboard inputs after connecting a device. Existing
+assignments are retained; held keyboard notes are released and keys must be
+released and pressed again. Windows Raw Input detects new keyboards automatically.
 These combinations use Menu (the application/context-menu key) and the letter
 on the same assigned keyboard. Holding Menu shows the available actions on the
 displayed keyboard. Command labels use Titlecase; physical letters, notes and
@@ -146,6 +154,11 @@ the originating player's bank. Their key labels are **Map >** and **Map <**,
 to distinguish mapping banks from MIDI Bank Select actions on keypad pads.
 **SEL + numpad \*** is MIDI panic/reset and leaves the scale unchanged. The menu's
 Scale root can still be set to Off; the scale type is selected in Music.
+Left/right arrows transpose that keyboard's notes. On KB1 they also shift
+the current scale's tonic by the same semitone; KB2 never shifts the shared
+tonic. The scale type is preserved, and an Off scale remains Off.
+Degree labels and scale colors use the sounding, transposed note: a tonic
+key remains degree 1 with the tonic color when KB1 and the scale move together.
 **Menu + numpad + / -** cycles scale types while preserving the root; the
 context panel briefly shows the scale selector, including in editor views.
 Inside the terminal, numpad **+/-** without SEL retain their menu-editing
@@ -160,7 +173,7 @@ Play mode list when the terminal closes.
 
 Open **Keyboard > Multiplayer** to enable two independent players: KB1 uses
 the touchpad and KB2 uses PMP. Choose Keyboard, Bow, Pad, Guitar or Pad Hold and a MIDI
-channel for each; channels must be different. Space, TOUCH, Drone and
+channel for each; the channels may be the same. Space, TOUCH, Drone and
 SEL + PMODE affect their own player. Scale and H/V remain shared. With
 multiplayer off, both keyboards and controllers retain their shared behavior.
 Each keyboard's status panel shows its MIDI output channel while multiplayer is on.
@@ -214,6 +227,11 @@ keypad's output and channel. Computharp tracks each keypad/channel locally,
 starting at bank 0 and program 0; external changes are not detected. Selecting
 another keypad destination resets its tracked values. Mapping settings and
 presets save the actions, not the current bank/program.
+**SEL+B** opens a numeric MIDI bank prompt for the originating keyboard's
+keypad route and channel. Enter a bank from 0 to 127 and press Enter; Escape
+cancels. Like a Bank key, it sends CC0 followed by the current Program Change.
+While the terminal is active, unavailable keys are dark gray; keys used for
+menu navigation or the current text prompt remain available.
 The MIDI panel shows the tracked KB1/KB2 program numbers directly below `master`,
 using the current keypad routes and MIDI numbering (0-127).
 
@@ -341,8 +359,9 @@ the arpeggiator editor, **Menu + M** opens the surface mapping editor, and
 touch play mode. The former AltGr shortcuts and F11/F12 editor aliases are no
 longer used.
 Hold Menu to see the shortcuts on the keyboard. **SEL + left Ctrl**
-cycles normal play, arpeggiator and live quantizer; holding SEL labels the key
-**Arp / Quant**.
+toggles the arpeggiator; **Menu + Q** independently toggles the live quantizer.
+When the arpeggiator is on, the live quantizer is bypassed and resumes its
+previous enabled state when the arpeggiator is turned off.
 The MUSIC panel's **Quantize** line shows **ARP [pattern name]** for the selected
 player (or the open editor), **NO** for normal play, or the live quantizer's
 step size, such as **1/16**.
@@ -408,8 +427,18 @@ guaranteed real-time.
 
 ## Clock
 
-Open **Music > Clock** (Esc, numpad 6, then 0), or **Menu + Q** on either
+Open **Music > Clock** (Esc, numpad 6, then 0), or **Menu + C** on either
 assigned keyboard. Arpeggiator row 2 also opens this shared menu.
+**MIDI Clock output** (row 7) enables or disables clock transmission; it starts
+disabled on each launch. On Linux, connect the independent **Computharp Clock:
+MIDI Clock** output in your MIDI patchbay. On Windows, it connects separately to
+the currently selected shared MIDI output; disable and re-enable it after changing
+that destination. External MIDI or JACK clocks are not retransmitted.
+With Internal selected, output sends MIDI Start and 24 clock pulses per quarter
+note, beginning at the next bar boundary; it sends Stop when disabled, switched
+to an external clock, reconfigured or closed. The port remains available while
+disabled on Linux. Timing errors are reported and stop transmission instead of
+silently sending an out-of-sync clock.
 Select **Internal**, **MIDI Clock** or, on Linux, **JACK Transport**.
 The internal tempo is adjustable from 20-300 BPM; external tempo is read-only.
 **Beats per bar** and **Beat unit** set the internal/MIDI time signature

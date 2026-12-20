@@ -469,6 +469,26 @@ impl Instrument {
         self.numpad.selections = [[BankProgram::default(); 16]; 2];
     }
 
+    pub(crate) fn select_midi_bank(&mut self, player: usize, bank: u8) {
+        self.apply_midi_selection(player, MidiSelection::Set(bank), true);
+    }
+
+    fn apply_midi_selection(&mut self, player: usize, selection: MidiSelection, is_bank: bool) {
+        let channel = self.numpad_channel(player);
+        let state = &mut self.numpad.selections[player][usize::from(channel - 1)];
+        if is_bank { state.bank = selection.apply(state.bank); }
+        else { state.program = selection.apply(state.program); }
+        let BankProgram { bank, program } = *state;
+        let previous = self.selected_surface();
+        self.select_surface(Self::player_source(player));
+        let dedicated = self.numpad.routes[player].destination.is_some();
+        if is_bank {
+            self.midi_port.send_numpad_message(player, dedicated, [0xB0 | (channel - 1), 0, bank]);
+        }
+        self.midi_port.numpad_program_change(player, dedicated, channel, program);
+        self.select_surface(previous);
+    }
+
     pub fn swap_numpad_card_keys(&mut self, player: usize, first: usize, second: usize) -> Result<(), String> {
         if player >= 2 || first >= CARD_KEYS || second >= CARD_KEYS {
             return Err("Choose two keys in the active card".into());
@@ -714,20 +734,7 @@ impl Instrument {
         }
         if let NumpadBinding::Bank { selection } | NumpadBinding::Program { selection } = binding {
             if down {
-                let channel = self.numpad_channel(player);
-                let state = &mut self.numpad.selections[player][usize::from(channel - 1)];
-                let is_bank = matches!(binding, NumpadBinding::Bank { .. });
-                if is_bank { state.bank = selection.apply(state.bank); }
-                else { state.program = selection.apply(state.program); }
-                let BankProgram { bank, program } = *state;
-                let previous = self.selected_surface();
-                self.select_surface(Self::player_source(player));
-                let dedicated = self.numpad.routes[player].destination.is_some();
-                if is_bank {
-                    self.midi_port.send_numpad_message(player, dedicated, [0xB0 | (channel - 1), 0, bank]);
-                }
-                self.midi_port.numpad_program_change(player, dedicated, channel, program);
-                self.select_surface(previous);
+                self.apply_midi_selection(player, selection, matches!(binding, NumpadBinding::Bank { .. }));
             }
             return true;
         }

@@ -8,7 +8,7 @@ Ora è semplicemente i tasti della tastiera, mantenendo il layout già visualizz
 
 # [DONE] Vista clock
 Un cerchio a riempimento progressivo e radiale di colore accent color, messo da qualche parte (es. nello schermino music) mostra l'andamento del clock attuale selezionato (Jack, MIDI o interno)
-- ALTGR+Q apre il menu contestuale del clock
+- MENU+C apre il menu contestuale del clock
 - L'attuale selezionatore di clock muoviamolo in qualche sezione più ovvia e naturale per l'utente (potremmo fare un refactoring e muovere molte cose qui...)
 
 # Drum sequencer

@@ -950,8 +950,8 @@ pub fn load(path: &Path) -> Result<Option<Settings>, String> {
         let row_offsets = row_offsets.unwrap_or([0; ROW_COUNT]);
         validate_row_offsets(row_offsets)?;
         let channels = [player_channels[0].unwrap_or(1), player_channels[1].unwrap_or(2)];
-        if channels.iter().any(|channel| !(1..=16).contains(channel)) || channels[0] == channels[1] {
-            return Err("Multiplayer requires two distinct MIDI channels in 1..=16".into());
+        if channels.iter().any(|channel| !(1..=16).contains(channel)) {
+            return Err("MIDI output channels must be between 1 and 16".into());
         }
         let numpads = numpads.map(|config| config.unwrap_or_default());
         output_mappings[6] = output_mappings[6].or(output_mappings[1]);
@@ -1063,10 +1063,8 @@ pub(crate) fn validate_common(settings: &Settings) -> Result<(), String> {
             return Err("Numpad MIDI destination cannot be empty".into());
         }
     }
-    if settings.player_channels.iter().any(|channel| !(1..=16).contains(channel))
-        || settings.player_channels[0] == settings.player_channels[1]
-    {
-        return Err("Multiplayer requires two distinct MIDI channels in 1..=16".into());
+    if settings.player_channels.iter().any(|channel| !(1..=16).contains(channel)) {
+        return Err("MIDI output channels must be between 1 and 16".into());
     }
     if settings.keyboard_display.color_saturation > 100 {
         return Err("Keyboard color saturation must be between 0 and 100".into());
@@ -1247,6 +1245,21 @@ mod tests {
         invalid.selected[0] = u64::MAX;
         settings.mapping_library = invalid;
         assert!(save(&path, settings).is_err());
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn multiplayer_settings_allow_the_same_output_channel_for_both_players() {
+        let directory = PathBuf::from(format!("same-channel-settings-test-{}", std::process::id()));
+        let path = directory.join("settings.conf");
+        let mut settings = Settings::default();
+        settings.multiplayer_enabled = true;
+        settings.player_channels = [7, 7];
+        save(&path, settings).unwrap();
+        assert_eq!(load(&path).unwrap().unwrap().player_channels, [7, 7]);
+        std::fs::write(&path, "sensitivity=1\nsmoothing_ms=100\nplayer1_channel=0\n").unwrap();
+        assert!(load(&path).is_err());
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(directory).unwrap();
     }

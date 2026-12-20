@@ -225,14 +225,20 @@ impl IcedAdapter {
         let scale = vm.scale.as_ref();
 
         let profile = display.profile;
-        let editor_active = vm.mapping_editor.is_none() && vm.arpeggiator_editor.is_some();
-        let physical_labels = editor_active || vm.mapping_editor.is_some();
-        let main = if let Some(editor) = &vm.mapping_editor {
+        let terminal_keys = if !vm.console.active { TerminalKeys::Playing }
+            else if vm.console.edit_digits_only { TerminalKeys::Digits }
+            else if vm.console.edit.is_some() { TerminalKeys::Text }
+            else { TerminalKeys::Menu };
+        let editor_active = !vm.console.active && vm.mapping_editor.is_none() && vm.arpeggiator_editor.is_some();
+        let physical_labels = editor_active || (!vm.console.active && vm.mapping_editor.is_some());
+        let main = if vm.console.active {
+            render_rows(&main_layout(profile), primary, secondary, scale, display, false, false, terminal_keys, key_h)
+        } else if let Some(editor) = &vm.mapping_editor {
             render_mapping_rows(profile, primary, secondary, scale, display, editor, key_h)
         } else if let Some(editor) = &vm.arpeggiator_editor {
             render_arpeggiator_rows(profile, primary, secondary, scale, display, editor, key_h)
         } else {
-            render_rows(&main_layout(profile), primary, secondary, scale, display, false, false, key_h)
+            render_rows(&main_layout(profile), primary, secondary, scale, display, false, false, terminal_keys, key_h)
         };
         let main = container(main)
             .width(Length::FillPortion(if profile == KeyboardProfile::LaptopIntegratedIso { 60 } else { 74 }));
@@ -243,7 +249,7 @@ impl IcedAdapter {
             row![
                 main,
                 Space::with_width(gap),
-                container(render_numpad(primary, secondary, scale, display, editor_active, physical_labels, key_h))
+                container(render_numpad(primary, secondary, scale, display, editor_active, physical_labels, terminal_keys, key_h))
                     .width(Length::FillPortion(16)),
             ]
         } else {
@@ -969,7 +975,7 @@ fn render_mapping_rows(
                         display, menu_active(primary, secondary),
                         primary.selector_active || secondary.selector_active)
                 }
-                _ => render_key(key, primary, secondary, scale, display, false, true, key_h, key_h),
+                _ => render_key(key, primary, secondary, scale, display, false, true, TerminalKeys::Playing, key_h, key_h),
             };
             line = line.push(container(content).width(Length::FillPortion(key.width)));
         }
@@ -1059,11 +1065,11 @@ fn render_arpeggiator_rows(
     let cell_h = key_h - (2.0 * ARP_REGION_BORDER + ARP_HEADER) / 5.0;
     let side = |keys: &[Vec<KeySpec>]| {
         let width = keys[0].iter().map(|key| key.width).sum();
-        container(render_rows(keys, primary, secondary, scale, display, true, true, cell_h))
+        container(render_rows(keys, primary, secondary, scale, display, true, true, TerminalKeys::Playing, cell_h))
             .padding(iced::Padding { top: ARP_REGION_BORDER + ARP_HEADER, bottom: ARP_REGION_BORDER, left: 0.0, right: 0.0 })
             .width(Length::FillPortion(width)).height(key_h * 5.0)
     };
-    let cells = container(render_rows(&layout.cells, primary, secondary, scale, display, true, true, cell_h))
+    let cells = container(render_rows(&layout.cells, primary, secondary, scale, display, true, true, TerminalKeys::Playing, cell_h))
         .padding(iced::Padding { top: ARP_HEADER, ..iced::Padding::ZERO });
     let grid = container(stack![
         cells,
@@ -1080,20 +1086,21 @@ fn render_arpeggiator_rows(
         });
     column![
         row![side(&layout.leading), grid, side(&layout.trailing)].height(key_h * 5.0),
-        render_rows(&[layout.bottom], primary, secondary, scale, display, true, true, key_h),
+        render_rows(&[layout.bottom], primary, secondary, scale, display, true, true, TerminalKeys::Playing, key_h),
     ].width(Length::Fill).into()
 }
 
 fn render_rows(
     rows: &[Vec<KeySpec>], primary: &KeyboardView, secondary: &KeyboardView,
-    scale: Option<&ScaleView>, display: KeyboardDisplay, editor_active: bool, physical_labels: bool, key_h: f32,
+    scale: Option<&ScaleView>, display: KeyboardDisplay, editor_active: bool, physical_labels: bool,
+    terminal_keys: TerminalKeys, key_h: f32,
 ) -> Element<'static, Message> {
     let mut result = column![];
     for keys in rows {
         let mut line = row![];
         for key in keys {
             line = line.push(
-                container(render_key(*key, primary, secondary, scale, display, editor_active, physical_labels, key_h, key_h))
+                container(render_key(*key, primary, secondary, scale, display, editor_active, physical_labels, terminal_keys, key_h, key_h))
                     .width(Length::FillPortion(key.width)),
             );
         }
@@ -1104,20 +1111,20 @@ fn render_rows(
 
 fn render_numpad(
     primary: &KeyboardView, secondary: &KeyboardView, scale: Option<&ScaleView>, display: KeyboardDisplay,
-    editor_active: bool, physical_labels: bool, key_h: f32,
+    editor_active: bool, physical_labels: bool, terminal_keys: TerminalKeys, key_h: f32,
 ) -> Element<'static, Message> {
     let right = column![
         if display.profile == KeyboardProfile::LaptopIntegratedIso {
-            render_key(KeySpec::fun("Card+", 0x22, 4), primary, secondary, scale, display, editor_active, physical_labels, key_h, key_h)
+            render_key(KeySpec::fun("Card+", 0x22, 4), primary, secondary, scale, display, editor_active, physical_labels, terminal_keys, key_h, key_h)
         } else {
             Space::with_height(key_h).into()
         },
-        render_key(KeySpec::fun("-", 0x6D, 4), primary, secondary, scale, display, editor_active, physical_labels, key_h, key_h),
-        render_key(KeySpec::fun("+", 0x6B, 4), primary, secondary, scale, display, editor_active, physical_labels, key_h * 2.0, key_h),
-        render_key(KeySpec::fun("Enter", NUMPAD_ENTER, 4), primary, secondary, scale, display, editor_active, physical_labels, key_h * 2.0, key_h),
+        render_key(KeySpec::fun("-", 0x6D, 4), primary, secondary, scale, display, editor_active, physical_labels, terminal_keys, key_h, key_h),
+        render_key(KeySpec::fun("+", 0x6B, 4), primary, secondary, scale, display, editor_active, physical_labels, terminal_keys, key_h * 2.0, key_h),
+        render_key(KeySpec::fun("Enter", NUMPAD_ENTER, 4), primary, secondary, scale, display, editor_active, physical_labels, terminal_keys, key_h * 2.0, key_h),
     ];
     row![
-        container(render_rows(&numpad_layout(display.profile), primary, secondary, scale, display, editor_active, physical_labels, key_h))
+        container(render_rows(&numpad_layout(display.profile), primary, secondary, scale, display, editor_active, physical_labels, terminal_keys, key_h))
             .width(Length::FillPortion(3)),
         container(right).width(Length::FillPortion(1)),
     ].into()
@@ -1187,12 +1194,14 @@ fn view_shortcut(code: u16, legends: KeyboardLegends) -> Option<&'static str> {
     else if code == legends.shortcut_key(0x49) { Some("Instru\nment") }
     else if code == legends.shortcut_key(0x4D) { Some("Mapping") }
     else if code == legends.shortcut_key(0x41) { Some("Arp\nEditor") }
-    else if code == legends.shortcut_key(0x51) { Some("Clock") }
+    else if code == legends.shortcut_key(0x43) { Some("Clock") }
+    else if code == legends.shortcut_key(0x51) { Some("Quant") }
     else if code == legends.shortcut_key(0x46) { Some("Full\nscreen") }
     else if code == legends.shortcut_key(0x57) { Some("Frame") }
     else if code == legends.shortcut_key(0x44) { Some("Multi\ntouch") }
     else if code == legends.shortcut_key(0x54) { Some("Trans\nparency") }
     else if code == legends.shortcut_key(0x42) { Some("Back\nground") }
+    else if code == legends.shortcut_key(0x52) { Some("Refresh\nkeys") }
     else if (0x70..=0x7B).contains(&code) {
         Some(["Arp 1", "Arp 2", "Arp 3", "Arp 4", "Arp 5", "Arp 6",
             "Arp 7", "Arp 8", "Arp 9", "Arp 10", "Arp 11", "Arp 12"][usize::from(code - 0x70)])
@@ -1216,7 +1225,7 @@ fn selector_shortcut(code: u16, banks_active: bool) -> Option<&'static str> {
         0x6D => Some(if banks_active { "Map <" } else { "Scl-" }),
         0x21 => Some("MIDI+"),
         0x22 => Some("MIDI-"),
-        0xA2 => Some("Arp\nQuant"),
+        0xA2 => Some("Arp"),
         _ => None,
     }
 }
@@ -1239,6 +1248,7 @@ fn selector_aware_legend(
     }
     let legend = |view: Option<&KeyView>, keyboard: &KeyboardView| {
         if keyboard.selector_active {
+            if key.code == Some(display.legends.shortcut_key(0x42)) { return "MIDI\nBank".into(); }
             if key.note {
                 return view.and_then(|key| key.midi_note)
                     .map_or_else(|| "-".into(), |note| note.to_abs_note().to_standard_string());
@@ -1398,9 +1408,36 @@ fn localized_key_label(key: KeySpec, legends: KeyboardLegends) -> String {
     label.into()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TerminalKeys { Playing, Menu, Text, Digits }
+
+const TERMINAL_INACTIVE: Color = Color::from_rgb(0.16, 0.16, 0.16);
+
+fn terminal_key_enabled(key: KeySpec, mode: TerminalKeys, primary: &KeyboardView, secondary: &KeyboardView,
+    legends: KeyboardLegends) -> bool
+{
+    if mode == TerminalKeys::Playing { return true; }
+    let Some(code) = key.code else { return false };
+    if matches!(code, 0x1B | 0x08 | 0x0D | NUMPAD_ENTER | 0x6A | 0x25 | 0x27) { return true; }
+    if mode == TerminalKeys::Digits {
+        return matches!(code, 0x30..=0x39 | 0x60..=0x69 | 0xA0 | 0xA1);
+    }
+    if mode == TerminalKeys::Text {
+        return key.note || matches!(code, 0x20 | 0x30..=0x39 | 0x60..=0x69 | 0x6B | 0x6D | 0x6E | 0x6F | 0xA0 | 0xA1);
+    }
+    if matches!(code, 0x26 | 0x28 | 0x60..=0x69 | 0x6B | 0x6D | 0x21 | 0x22 | 0x2D | 0x2E | 0x5D | 0xA3) {
+        return true;
+    }
+    if menu_active(primary, secondary) && view_shortcut(code, legends).is_some() { return true; }
+    let selector = [primary, secondary].iter().any(|keyboard| keyboard.device_name.is_some()
+        && keyboard.fun_keys.iter().any(|key| key.key_code == 0xA3 && key.state == KeyPressState::Down));
+    selector && (code == legends.shortcut_key(0x42) || code == 0xA2)
+}
+
 fn render_key(
     key: KeySpec, primary: &KeyboardView, secondary: &KeyboardView,
-    scale: Option<&ScaleView>, display: KeyboardDisplay, editor_active: bool, physical_labels: bool, height: f32, key_h: f32,
+    scale: Option<&ScaleView>, display: KeyboardDisplay, editor_active: bool, physical_labels: bool,
+    terminal_keys: TerminalKeys, height: f32, key_h: f32,
 ) -> Element<'static, Message> {
     if key.code.is_none() && key.label.is_empty() {
         return Space::new(Length::Fill, height).into();
@@ -1411,7 +1448,8 @@ fn render_key(
     let arp_cell = first.and_then(|view| view.arp_cell).or_else(|| second.and_then(|view| view.arp_cell));
     let arp_appearance = arpeggiator_note_appearance(key, editor_active, arp_cell);
     let assignment = assignment_color(key.code, primary, secondary);
-    if let Some(index) = key.code.and_then(computharp_core::numpad::numpad_index).filter(|_| !physical_labels) {
+    let enabled = terminal_key_enabled(key, terminal_keys, primary, secondary, display.legends);
+    if let Some(index) = key.code.and_then(computharp_core::numpad::numpad_index).filter(|_| !physical_labels && enabled) {
         let down = [first, second].map(|view| view.is_some_and(|view| view.state == KeyPressState::Down));
         if let Some(colors) = numpad_half_colors(index, primary, secondary, down) {
             let base_colors = numpad_half_colors(index, primary, secondary, [false; 2])
@@ -1437,16 +1475,18 @@ fn render_key(
                 .style(move |_| container::Style::default().border(border)).into();
         }
     }
-    let base = if let Some(color) = arp_appearance {
+    let base = if !enabled {
+        TERMINAL_INACTIVE
+    } else if let Some(color) = arp_appearance {
         color
     } else if key.note {
-        note_color(first.and_then(|key| key.midi_note), scale, display)
+        note_color(first.and_then(|key| key.effective_note), scale, display)
     } else if let Some(color) = assignment {
         color
     } else {
         BLACK
     };
-    let (left, right, foreground) = if arp_appearance.is_some() {
+    let (left, right, foreground) = if !enabled || arp_appearance.is_some() {
         (base, base, idle_key_text_color(base))
     } else { match pressed(first, second) {
         Pressed::Neither => (base, base, idle_key_text_color(base)),
@@ -2013,7 +2053,7 @@ mod tests {
         assert_eq!(selector_aware_legend(KeySpec::fun("AltGr", 0xA5, 4), None, None,
             &primary, &secondary, display), "AltGr");
         assert_eq!(selector_aware_legend(KeySpec::fun("Drone", 0xA2, 5), None, None,
-            &primary, &secondary, display), "Arp\nQuant");
+            &primary, &secondary, display), "Arp");
         assert_eq!(selector_aware_legend(KeySpec::fun("Esc", 0x1B, 4), None, None,
             &primary, &secondary, display), "Esc");
         assert_eq!(selector_aware_legend(menu, None, None, &primary, &secondary, display),
@@ -2035,6 +2075,27 @@ mod tests {
             &primary, &secondary, display), "Esc");
         assert_eq!(selector_aware_legend(menu, None, None, &primary, &secondary, display), "Menu");
         assert_eq!(selector_aware_legend(spec, Some(&first), None, &primary, &secondary, display), "Z");
+    }
+
+    #[test]
+    fn menu_shortcuts_label_clock_and_quantizer_on_localized_keys() {
+        for legends in KeyboardLegends::ALL {
+            assert_eq!(view_shortcut(legends.shortcut_key(0x43), legends), Some("Clock"));
+            assert_eq!(view_shortcut(legends.shortcut_key(0x51), legends), Some("Quant"));
+        }
+    }
+
+    #[test]
+    fn selector_labels_midi_bank_on_localized_key() {
+        let view = ViewModel::empty();
+        let mut primary = view.primary_keyboard;
+        primary.device_name = Some("first".into());
+        primary.selector_active = true;
+        for legends in KeyboardLegends::ALL {
+            let display = KeyboardDisplay { legends, ..Default::default() };
+            let key = KeySpec::note("B", legends.shortcut_key(0x42));
+            assert_eq!(selector_aware_legend(key, None, None, &primary, &view.secondary_keyboard, display), "MIDI\nBank");
+        }
     }
 
     #[test]
@@ -2171,7 +2232,7 @@ mod tests {
             let size = iced::Size::new(1000.0, 360.0);
             let renderer = iced::Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT, 14.0.into()));
             let normal = render_rows(&main_layout(profile), &vm.primary_keyboard, &vm.secondary_keyboard,
-                None, vm.keyboard_display, false, false, 60.0);
+                None, vm.keyboard_display, false, false, TerminalKeys::Playing, 60.0);
             let editing = render_mapping_rows(profile, &vm.primary_keyboard, &vm.secondary_keyboard,
                 None, vm.keyboard_display, &editor, 60.0);
             let layouts: Vec<_> = [&normal, &editing].into_iter().map(|view| {
@@ -2301,12 +2362,14 @@ mod tests {
         secondary.fun_keys.push(menu);
         assert_eq!(selector_aware_legend(f11, None, None, &primary, &secondary, display), "Arp 11");
         assert_eq!(selector_aware_legend(f12, None, None, &primary, &secondary, display), "Arp 12");
-        assert_eq!(selector_aware_legend(q, None, None, &primary, &secondary, display), "Clock");
+        assert_eq!(selector_aware_legend(q, None, None, &primary, &secondary, display), "Quant");
+        assert_eq!(selector_aware_legend(KeySpec::note("C", 0x43), None, None,
+            &primary, &secondary, display), "Clock");
         assert_eq!(selector_aware_legend(i, None, None, &primary, &secondary, display), "Instru\nment");
         assert_eq!(selector_aware_legend(m, None, None, &primary, &secondary, display), "Mapping");
         assert_eq!(selector_aware_legend(a, None, None, &primary, &secondary, display), "Arp\nEditor");
         for (code, label) in [(0x46, "Full\nscreen"), (0x57, "Frame"), (0x44, "Multi\ntouch"),
-            (0x54, "Trans\nparency"), (0x42, "Back\nground")] {
+            (0x54, "Trans\nparency"), (0x42, "Back\nground"), (0x52, "Refresh\nkeys")] {
             assert_eq!(selector_aware_legend(KeySpec::note("?", code), None, None,
                 &primary, &secondary, display), label);
         }
@@ -2316,10 +2379,67 @@ mod tests {
         assert_eq!(selector_aware_legend(f12, None, None, &primary, &secondary, display), "F12");
     }
 
+    fn rendered_backgrounds(view: Element<'static, Message>) -> Vec<iced::Background> {
+        use iced::advanced::{layout::{Layout, Limits}, renderer, widget::Tree};
+        let widget = view.as_widget();
+        let mut tree = Tree::new(widget);
+        let mut renderer = iced::Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT, 14.0.into()));
+        let size = iced::Size::new(60.0, 60.0);
+        let layout = widget.layout(&mut tree, &renderer, &Limits::new(iced::Size::ZERO, size));
+        widget.draw(&tree, &mut renderer, &iced::Theme::Dark, &renderer::Style::default(),
+            Layout::new(&layout), iced::mouse::Cursor::Unavailable, &iced::Rectangle::with_size(size));
+        let iced::Renderer::Secondary(renderer) = &mut renderer else { unreachable!() };
+        renderer.layers().iter().flat_map(|layer| &layer.quads)
+            .map(|(_, background)| *background).collect()
+    }
+
+    #[test]
+    fn terminal_dims_inactive_keys_but_preserves_navigation_and_prompt_input() {
+        let vm = ViewModel::empty();
+        let primary = &vm.primary_keyboard;
+        let secondary = &vm.secondary_keyboard;
+        let display = vm.keyboard_display;
+        let note = KeySpec::note("Z", 0x5A);
+        let inactive = iced::Background::Color(key_fill(TERMINAL_INACTIVE, TERMINAL_INACTIVE, display));
+        let render = |key, mode| rendered_backgrounds(render_key(
+            key, primary, secondary, None, display, false, false, mode, 60.0, 60.0));
+        assert!(render(note, TerminalKeys::Menu).contains(&inactive));
+        assert!(!render(note, TerminalKeys::Playing).contains(&inactive));
+        assert!(!render(note, TerminalKeys::Text).contains(&inactive));
+        assert!(render(note, TerminalKeys::Digits).contains(&inactive));
+        for key in [KeySpec::fun("Esc", 0x1B, 4), KeySpec::fun("1", 0x61, 4),
+            KeySpec::fun("Enter", NUMPAD_ENTER, 4), KeySpec::fun("Up", 0x26, 4)] {
+            assert!(!render(key, TerminalKeys::Menu).contains(&inactive));
+        }
+        assert!(!render(KeySpec::fun("1", 0x61, 4), TerminalKeys::Digits).contains(&inactive));
+        assert!(render(KeySpec::fun("+", 0x6B, 4), TerminalKeys::Digits).contains(&inactive));
+    }
+
+    #[test]
+    fn transposed_tonic_keeps_the_same_rendered_key_color() {
+        let mut vm = ViewModel::empty();
+        vm.primary_keyboard.device_name = Some("keyboard".into());
+        let mut tonic = key(KeyPressState::Up);
+        let code = tonic.key_code;
+        let display = KeyboardDisplay { color_saturation: 100, ..vm.keyboard_display };
+        let render = |primary: &KeyboardView, scale: &ScaleView| rendered_backgrounds(render_key(
+            KeySpec::note("Z", code), primary, &vm.secondary_keyboard,
+            Some(scale), display, false, false, TerminalKeys::Playing, 60.0, 60.0));
+        let mut scale = ScaleView { root: AbsNotes::C, code: ScaleCodes::Maj, name: "C maj".into() };
+        vm.primary_keyboard.rows = vec![vec![tonic.clone()]];
+        let before = render(&vm.primary_keyboard, &scale);
+        assert!(before.contains(&iced::Background::Color(key_fill(SCALE_COLORS[0], SCALE_COLORS[0], display))));
+        for (pitch, root) in [(61, AbsNotes::SC), (59, AbsNotes::B)] {
+            tonic.effective_note = MidiNotes::from_pitch_value(pitch);
+            scale.root = root;
+            vm.primary_keyboard.rows = vec![vec![tonic.clone()]];
+            assert_eq!(render(&vm.primary_keyboard, &scale), before);
+        }
+    }
+
     #[test]
     fn menu_shortcuts_preserve_key_colors_in_all_views() {
         use computharp_core::view_model::ArpeggiatorCell;
-        use iced::advanced::{layout::{Layout, Limits}, renderer, widget::Tree};
         let vm = ViewModel::empty();
         let mut primary = vm.primary_keyboard;
         primary.device_name = Some("keyboard".into());
@@ -2330,22 +2450,10 @@ mod tests {
         cell.key_code = 0x49;
         cell.arp_cell = Some(ArpeggiatorCell { enabled: true, muted: false, current: false });
         primary.rows.push(vec![cell]);
-        let backgrounds = |view: Element<'static, Message>| {
-            let widget = view.as_widget();
-            let mut tree = Tree::new(widget);
-            let mut renderer = iced::Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT, 14.0.into()));
-            let size = iced::Size::new(60.0, 60.0);
-            let layout = widget.layout(&mut tree, &renderer, &Limits::new(iced::Size::ZERO, size));
-            widget.draw(&tree, &mut renderer, &iced::Theme::Dark, &renderer::Style::default(),
-                Layout::new(&layout), iced::mouse::Cursor::Unavailable, &iced::Rectangle::with_size(size));
-            let iced::Renderer::Secondary(renderer) = &mut renderer else { unreachable!() };
-            renderer.layers().iter().flat_map(|layer| &layer.quads)
-                .map(|(_, background)| *background).collect::<Vec<_>>()
-        };
         for editor in [false, true] {
-            let render = |primary: &KeyboardView| backgrounds(render_key(
+            let render = |primary: &KeyboardView| rendered_backgrounds(render_key(
                 KeySpec::note("I", 0x49), primary, &vm.secondary_keyboard,
-                None, vm.keyboard_display, editor, editor, 60.0, 60.0));
+                None, vm.keyboard_display, editor, editor, TerminalKeys::Playing, 60.0, 60.0));
             let before = render(&primary);
             if editor {
                 assert!(before.contains(&iced::Background::Color(
@@ -2361,11 +2469,11 @@ mod tests {
                 automatic_label: Some(["Touch Y".into(), "CC11".into()]),
                 enabled, selected: true,
             };
-            let render = |menu| backgrounds(render_mapping_key(Some(&slot),
+            let render = |menu| rendered_backgrounds(render_mapping_key(Some(&slot),
                 KeySpec::note("I", 0x49), 60.0, vm.keyboard_display, menu, false));
             assert_eq!(render(true), render(false));
         }
-        let render_empty = |menu| backgrounds(render_mapping_key(None,
+        let render_empty = |menu| rendered_backgrounds(render_mapping_key(None,
             KeySpec::note("I", 0x49), 60.0, vm.keyboard_display, menu, false));
         assert_eq!(render_empty(true), render_empty(false));
     }
@@ -2385,7 +2493,8 @@ mod tests {
         }
         assert_eq!(editor_key_legend(KeySpec::note("Q", 0x51), KeyboardLegends::French, true), "Arp\nEditor");
         assert_eq!(editor_key_legend(KeySpec::note("ò", 0xC0), KeyboardLegends::French, true), "Mapping");
-        assert_eq!(editor_key_legend(KeySpec::note("A", 0x41), KeyboardLegends::French, true), "Clock");
+        assert_eq!(editor_key_legend(KeySpec::note("A", 0x41), KeyboardLegends::French, true), "Quant");
+        assert_eq!(editor_key_legend(KeySpec::note("C", 0x43), KeyboardLegends::French, true), "Clock");
         assert_eq!(editor_key_legend(KeySpec::note("Z", 0x5A), KeyboardLegends::French, true), "Frame");
     }
 

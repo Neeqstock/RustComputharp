@@ -100,6 +100,7 @@ impl MidiPort for OwnedMidi {
         self.source = source;
         self.inner.set_control_source(source);
     }
+    fn separate_control_outputs(&self) -> bool { self.inner.separate_control_outputs() }
     fn set_multiplayer_outputs(&mut self, enabled: bool) -> Result<(), String> {
         self.inner.set_multiplayer_outputs(enabled)?;
         self.multiplayer = enabled;

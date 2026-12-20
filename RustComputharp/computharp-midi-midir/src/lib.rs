@@ -3,8 +3,9 @@
 
 use computharp_core::midi::{MidiOutputSelections, MidiPort};
 use computharp_core::view_model::ControlSource;
+use midir::{MidiOutput, MidiOutputConnection};
 #[cfg(not(target_os = "linux"))]
-use midir::{MidiOutput, MidiOutputConnection, MidiOutputPort};
+use midir::MidiOutputPort;
 #[cfg(not(target_os = "linux"))]
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Duration;
@@ -168,6 +169,37 @@ pub struct MidirPort {
     numpad_connections: [Option<MidiOutputConnection>; 2],
     #[cfg(not(target_os = "linux"))]
     numpad_names: [Option<String>; 2],
+}
+
+/// Dedicated virtual clock output on Linux, or a separately selected output on Windows.
+pub struct MidirClockOutput(MidiOutputConnection);
+
+impl MidirClockOutput {
+    pub fn open(destination: Option<&str>) -> Result<Self, String> {
+        let output = MidiOutput::new("Computharp Clock").map_err(|error| error.to_string())?;
+        #[cfg(target_os = "linux")]
+        {
+            use midir::os::unix::VirtualOutput;
+            let _ = destination;
+            output.create_virtual("MIDI Clock").map(Self).map_err(|error| error.to_string())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let name = destination.ok_or("Select a MIDI output before enabling clock output")?;
+            let mut matching = Vec::new();
+            for port in output.ports() {
+                if output.port_name(&port).map_err(|error| error.to_string())? == name {
+                    matching.push(port);
+                }
+            }
+            if matching.len() != 1 { return Err(format!("MIDI clock output '{name}' is missing or ambiguous")); }
+            output.connect(&matching[0], "Computharp Clock").map(Self).map_err(|error| error.to_string())
+        }
+    }
+
+    pub fn send(&mut self, byte: u8) -> Result<(), String> {
+        self.0.send(&[byte]).map_err(|error| error.to_string())
+    }
 }
 
 impl MidirPort {
@@ -359,6 +391,10 @@ impl MidiPort for MidirPort {
     }
 
     fn set_control_source(&mut self, source: ControlSource) { self.source = source; }
+
+    fn separate_control_outputs(&self) -> bool {
+        cfg!(target_os = "linux") || self.multiplayer_output_enabled
+    }
 
     fn set_multiplayer_outputs(&mut self, enabled: bool) -> Result<(), String> {
         #[cfg(target_os = "linux")]

@@ -12,19 +12,19 @@ mod imp {
     use computharp_core::input::{KeyboardSource, RawKeyEvent, NUMPAD_ENTER};
     use computharp_core::keyboard::KeyPressState;
     use evdev::{Device, EventSummary, KeyCode};
+    use std::os::fd::AsRawFd;
     use std::path::Path;
-    use std::sync::mpsc;
-    use std::thread;
-
     pub struct EvdevInput {
-        receiver: mpsc::Receiver<RawKeyEvent>,
+        devices: Vec<(String, Device)>,
     }
 
     impl EvdevInput {
-        /// Spawns one reader thread per keyboard device found.
         pub fn new() -> std::io::Result<Self> {
-            let (sender, receiver) = mpsc::channel();
-            let mut found = 0;
+            Ok(Self { devices: Self::enumerate_keyboards()? })
+        }
+
+        fn enumerate_keyboards() -> std::io::Result<Vec<(String, Device)>> {
+            let mut devices = Vec::new();
             for (path, device) in evdev::enumerate() {
                 let is_keyboard = device
                     .supported_keys()
@@ -32,21 +32,24 @@ mod imp {
                 if !is_keyboard {
                     continue;
                 }
-                found += 1;
-                let sender = sender.clone();
                 let name = stable_device_name(&path, &[
                     Path::new("/dev/input/by-id"),
                     Path::new("/dev/input/by-path"),
                 ]);
-                thread::spawn(move || read_loop(device, name, sender));
+                devices.push((name, device));
             }
-            if found == 0 {
+            if devices.is_empty() {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
                     "no readable keyboard in /dev/input (is the user in the `input` group?)",
                 ));
             }
-            Ok(Self { receiver })
+            Ok(devices)
+        }
+
+        pub fn refresh(&mut self) -> std::io::Result<()> {
+            self.devices = Self::enumerate_keyboards()?;
+            Ok(())
         }
     }
 
@@ -65,31 +68,6 @@ mod imp {
             }
         }
         path.display().to_string()
-    }
-
-    fn read_loop(mut device: Device, name: String, sender: mpsc::Sender<RawKeyEvent>) {
-        loop {
-            let events = match device.fetch_events() {
-                Ok(events) => events,
-                Err(error) => {
-                    eprintln!("Keyboard {name}: {error}");
-                    return;
-                }
-            };
-            for ev in events {
-                if let EventSummary::Key(_, code, value) = ev.destructure() {
-                    let state = match value {
-                        0 => KeyPressState::Up,
-                        1 => KeyPressState::Down,
-                        _ => continue, // ignore auto-repeat
-                    };
-                    let Some(vk) = evdev_to_vk(code) else { continue };
-                    if sender.send(RawKeyEvent { device_name: name.clone(), key_code: vk, state }).is_err() {
-                        return;
-                    }
-                }
-            }
-        }
     }
 
     fn evdev_to_vk(code: KeyCode) -> Option<u16> {
@@ -132,7 +110,41 @@ mod imp {
 
     impl KeyboardSource for EvdevInput {
         fn poll_events(&mut self) -> Vec<RawKeyEvent> {
-            self.receiver.try_iter().collect()
+            let mut result = Vec::new();
+            self.devices.retain_mut(|(name, device)| {
+                let mut descriptor = nix::libc::pollfd {
+                    fd: device.as_raw_fd(), events: nix::libc::POLLIN, revents: 0,
+                };
+                // A zero-timeout poll keeps the following evdev read non-blocking without
+                // losing evdev's SYN_DROPPED recovery state on EAGAIN.
+                let ready = unsafe { nix::libc::poll(&mut descriptor, 1, 0) };
+                if ready < 0 {
+                    eprintln!("Keyboard {name}: poll failed: {}", std::io::Error::last_os_error());
+                    return true;
+                }
+                if descriptor.revents & (nix::libc::POLLERR | nix::libc::POLLHUP | nix::libc::POLLNVAL) != 0 {
+                    eprintln!("Keyboard {name}: input device disconnected");
+                    return false;
+                }
+                if ready == 0 || descriptor.revents & nix::libc::POLLIN == 0 { return true; }
+                match device.fetch_events() {
+                    Ok(events) => for event in events {
+                        if let EventSummary::Key(_, code, value) = event.destructure() {
+                            let state = match value {
+                                0 => KeyPressState::Up,
+                                1 => KeyPressState::Down,
+                                _ => continue,
+                            };
+                            if let Some(key_code) = evdev_to_vk(code) {
+                                result.push(RawKeyEvent { device_name: name.clone(), key_code, state });
+                            }
+                        }
+                    },
+                    Err(error) => { eprintln!("Keyboard {name}: {error}"); return false; }
+                }
+                true
+            });
+            result
         }
     }
 

@@ -208,6 +208,7 @@ pub enum ConsoleEvent {
     SaveArpeggiator { resolve_transition: bool },
     ArpeggiatorClockRequested(crate::arpeggiator::ClockSource),
     ArpeggiatorClockInputRequested(usize),
+    ClockOutputRequested(bool),
     ResetSettings,
 }
 
@@ -224,6 +225,7 @@ pub enum EditKey {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EditPurpose {
+    MidiBank { player: usize, origin_active: bool },
     LayoutSave,
     ArpCreate,
     ArpRename,
@@ -331,6 +333,7 @@ enum Row {
     ArpClockSource,
     ArpClockInput,
     ArpClockRefresh,
+    ClockOutput,
     ClockMenu,
     ClockNumerator,
     ClockDenominator,
@@ -463,6 +466,7 @@ pub struct ConsoleState {
     pub(crate) arp_pattern_cursor: usize,
     arp_clock_port: Option<usize>,
     arp_clock_pending_port: Option<usize>,
+    clock_output_enabled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -487,6 +491,7 @@ pub struct ConsoleView {
     pub warnings: Vec<String>,
     /// Text being typed: prompt and current value.
     pub edit: Option<(String, String)>,
+    pub edit_digits_only: bool,
     /// Byte offset at a UTF-8 character boundary in the edit value.
     pub edit_cursor: Option<usize>,
     pub preview: ConsolePreview,
@@ -593,6 +598,10 @@ impl Instrument {
         }
     }
 
+    pub fn set_console_clock_output(&mut self, enabled: bool) {
+        self.console.clock_output_enabled = enabled;
+    }
+
     pub fn clear_pending_clock_port(&mut self) { self.console.arp_clock_pending_port = None; }
 
     /// Mirrors the saved mapping presets; `selected` keeps the cursor on that name.
@@ -614,6 +623,14 @@ impl Instrument {
     pub(crate) fn preview_multitouch(&mut self, player: usize, enabled: bool) {
         self.console.temporary_preview = Some((std::time::Instant::now(), ConsolePreview {
             title: format!("KB{} MULTITOUCH", player + 1),
+            entries: vec!["OFF".into(), "ON".into()],
+            selected: usize::from(enabled),
+        }));
+    }
+
+    pub(crate) fn preview_quantizer(&mut self, enabled: bool) {
+        self.console.temporary_preview = Some((std::time::Instant::now(), ConsolePreview {
+            title: "QUANTIZER".into(),
             entries: vec!["OFF".into(), "ON".into()],
             selected: usize::from(enabled),
         }));
@@ -646,13 +663,26 @@ impl Instrument {
         self.console.edit.is_some()
     }
 
+    pub fn midi_bank_prompt_open(&self) -> bool {
+        self.console.edit.as_ref().is_some_and(|edit| matches!(edit.purpose, EditPurpose::MidiBank { .. }))
+    }
+
+    pub(crate) fn open_midi_bank_prompt(&mut self, player: usize) {
+        let origin_active = self.console.active;
+        self.set_console_active(true);
+        self.console.message = None;
+        self.console.edit = Some(TextEdit::new(EditPurpose::MidiBank { player, origin_active }, None, String::new()));
+    }
+
     /// Feeds typed text to the open prompt; ignored when no prompt is open.
     pub fn console_edit_key(&mut self, key: EditKey) {
         let Some(edit) = &mut self.console.edit else { return };
         match key {
             EditKey::Char(c) => {
                 let is_path = matches!(edit.purpose, EditPurpose::ImportFile | EditPurpose::ExportFile);
-                let allowed = if edit.purpose == EditPurpose::NumpadRgb {
+                let allowed = if matches!(edit.purpose, EditPurpose::MidiBank { .. }) {
+                    c.is_ascii_digit()
+                } else if edit.purpose == EditPurpose::NumpadRgb {
                     c.is_ascii_hexdigit()
                 } else if is_path || matches!(edit.purpose, EditPurpose::ArpRename | EditPurpose::NumpadName | EditPurpose::CardCreate | EditPurpose::CardDuplicate | EditPurpose::CardRename | EditPurpose::SurfaceCardRename | EditPurpose::MappingBankCreate | EditPurpose::MappingBankRename) {
                     !c.is_control()
@@ -683,9 +713,30 @@ impl Instrument {
                     edit.cursor += c.len_utf8();
                 }
             }
-            EditKey::Cancel => self.console.edit = None,
+            EditKey::Cancel => {
+                let origin = if let EditPurpose::MidiBank { origin_active, .. } = edit.purpose {
+                    Some(origin_active)
+                } else { None };
+                self.console.edit = None;
+                if let Some(active) = origin {
+                    self.console.message = None;
+                    self.set_console_active(active);
+                }
+            }
             EditKey::Enter => {
                 let TextEdit { purpose, source, value, .. } = edit.clone();
+                if let EditPurpose::MidiBank { player, origin_active } = purpose {
+                    match value.parse::<u8>().ok().filter(|bank| *bank <= 127) {
+                        Some(bank) => {
+                            self.select_midi_bank(player, bank);
+                            self.console.edit = None;
+                            self.console.message = None;
+                            self.set_console_active(origin_active);
+                        }
+                        None => self.console.message = Some("Enter a MIDI bank number from 0 to 127".into()),
+                    }
+                    return;
+                }
                 if purpose == EditPurpose::LayoutSave {
                     match self.save_layout(value.trim().into()) {
                         Ok(()) => {
@@ -856,7 +907,7 @@ impl Instrument {
                 Row::ArpRename],
             ConsoleScreen::ArpeggiatorSettings => vec![Row::ArpPlayer, Row::ArpGateSource, Row::ArpNoteMode],
             ConsoleScreen::Clock => vec![Row::ArpClockSource, Row::ArpTempo, Row::ClockNumerator,
-                Row::ClockDenominator, Row::ArpClockInput, Row::ArpClockRefresh],
+                Row::ClockDenominator, Row::ArpClockInput, Row::ArpClockRefresh, Row::ClockOutput],
             ConsoleScreen::Quantizer => vec![Row::QuantizerEnabled, Row::QuantizerSubdivision, Row::QuantizerRelease],
             ConsoleScreen::Keyboard => vec![
                 Row::KeyLabels, Row::KeyAlignment, Row::KeyProfile, Row::KeyLegends, Row::KeySaturation, Row::KeyColors,
@@ -1305,6 +1356,7 @@ impl Instrument {
                 Some(Row::ClockMenu) => self.console_go(ConsoleScreen::Clock, 0),
                 Some(Row::ArpSettingsMenu) => self.console_go(ConsoleScreen::ArpeggiatorSettings, 0),
                 Some(Row::ArpClockRefresh) => self.console.events.push(ConsoleEvent::RefreshInputs),
+                Some(Row::ClockOutput) => self.console.events.push(ConsoleEvent::ClockOutputRequested(!self.console.clock_output_enabled)),
                 Some(Row::ArpClockInput) => {
                     if let Some(index) = self.console.arp_clock_pending_port.or(self.console.arp_clock_port) {
                         self.console.events.push(ConsoleEvent::ArpeggiatorClockInputRequested(index));
@@ -2283,7 +2335,7 @@ impl Instrument {
             | Row::SurfaceMoveUp | Row::SurfaceMoveDown | Row::SurfaceEdit
             | Row::ArpMenu | Row::QuantizerMenu | Row::ClockMenu | Row::ArpEdit | Row::ArpCreate | Row::ArpRename | Row::ArpSettingsMenu | Row::ArpClockRefresh | Row::RowOffsetsMenu | Row::ResetRowOffsets | Row::NumpadMenu | Row::NumpadCcBehaviorMenu | Row::NumpadRoutingMenu | Row::NumpadSwapMenu | Row::NumpadSwapConfirm | Row::NumpadCardsMenu | Row::CardActivate | Row::CardCreate | Row::CardDuplicate | Row::CardRename | Row::CardDelete | Row::CardMoveUp | Row::CardMoveDown | Row::CardAssign | Row::NumpadName | Row::NumpadRgb | Row::MultiplayerMenu | Row::MappingLoad | Row::MappingSaveAs | Row::MappingDuplicate | Row::MappingRename
             | Row::MappingDelete | Row::MappingImport | Row::MappingExport => false,
-            Row::LayoutSave | Row::Refresh | Row::Disconnect | Row::ApplyInput
+            Row::ClockOutput | Row::LayoutSave | Row::Refresh | Row::Disconnect | Row::ApplyInput
             | Row::ResetInput | Row::LearnX | Row::LearnY | Row::LearnFingers | Row::LearnDistance | Row::LearnArea => false,
         }
     }
@@ -2481,6 +2533,10 @@ impl Instrument {
                         entry("MIDI Clock input", Some(label), true, false)
                     }
                     Row::ArpClockRefresh => entry("Refresh MIDI inputs", None, false, false),
+                    Row::ClockOutput => entry("MIDI Clock output",
+                        Some(if !self.console.clock_output_enabled { "off" }
+                            else if self.arpeggiator_config().clock == crate::arpeggiator::ClockSource::Internal { "on" }
+                            else { "on (internal only)" }.into()), false, false),
                     Row::ArpGateSource => entry("Gate source", Some(format!("KB{}: {}", self.console.arp_player + 1,
                         self.arpeggiator_gate_sources()[self.console.arp_player].label())), true, false),
                     Row::ArpNoteMode => entry("Note mode", Some(format!("KB{}: {}", self.console.arp_player + 1,
@@ -2647,7 +2703,7 @@ impl Instrument {
             ConsoleScreen::Clock => vec![
                 format!("State: {:?}", self.clock_view_at(std::time::Instant::now()).state),
                 "One revolution per bar; JACK supplies its meter.".into(),
-                "MENU+Q opens this shared clock menu.".into(),
+                "MENU+C opens this shared clock menu.".into(),
             ],
             ConsoleScreen::Root => ROOT_ENTRIES.get(self.console.cursor)
                 .map(|entry| vec![entry.help.to_string()]).unwrap_or_default(),
@@ -2717,6 +2773,8 @@ impl Instrument {
                 surface_mapping::conflicts(&self.current_surface_cards())
             } else { Vec::new() },
             edit: self.console.edit.as_ref().map(|edit| (match edit.purpose {
+                EditPurpose::MidiBank { player: 0, .. } => "KB1 MIDI bank (0-127)",
+                EditPurpose::MidiBank { .. } => "KB2 MIDI bank (0-127)",
                 EditPurpose::SaveAs => "save as",
                 EditPurpose::LayoutSave => "save H/V layout as",
                 EditPurpose::ArpCreate => "new pattern name",
@@ -2734,6 +2792,7 @@ impl Instrument {
                 EditPurpose::CardRename => "rename card",
                 EditPurpose::SurfaceCardRename => "rename surface card",
             }.to_string(), edit.value.clone())),
+            edit_digits_only: self.console.edit.as_ref().is_some_and(|edit| matches!(edit.purpose, EditPurpose::MidiBank { .. })),
             edit_cursor: self.console.edit.as_ref().map(|edit| edit.cursor),
             preview: self.console_preview(),
             numpad_card_names: self.numpad_deck().selected.map(|id| self.numpad_deck().cards.iter()
@@ -2965,6 +3024,7 @@ impl Row {
             Self::ArpSettingsMenu => "Gate and note mode", Self::ArpClockSource => "Clock source",
             Self::ClockMenu => "Clock", Self::ClockNumerator => "Beats per bar", Self::ClockDenominator => "Beat unit",
             Self::ArpClockInput => "MIDI Clock input", Self::ArpClockRefresh => "Refresh MIDI inputs",
+            Self::ClockOutput => "MIDI Clock output",
             Self::QuantizerMenu | Self::QuantizerEnabled => "Live quantizer",
             Self::QuantizerSubdivision => "Grid", Self::QuantizerRelease => "Quantize release",
             Self::RowOffsetsMenu => "Row offsets", Self::RowOffset(_) => "Row offset",
@@ -3170,6 +3230,54 @@ mod tests {
         assert_eq!(instrument.console_view().preview.title, "KB2 / Guitar MAPPINGS");
         assert_eq!(instrument.player_mode(0), Some(BowModeView::Off));
         assert_eq!(instrument.player_mode(1), Some(BowModeView::Guitar));
+    }
+
+    #[test]
+    fn midi_bank_prompt_validates_input_and_restores_console_and_editors() {
+        use crate::keyboard::KeyPressState::{Down, Up};
+        for context in 0..3 {
+            let mut instrument = Instrument::new(Box::new(SilentMidi));
+            instrument.set_primary_device("keyboard".into());
+            match context {
+                0 => {},
+                1 => { instrument.set_console_active(true); instrument.console_go(ConsoleScreen::Music, 2); },
+                _ => { instrument.set_bow_mode(BowModeView::Pad); instrument.open_mapping_editor().unwrap(); },
+            }
+            let before = instrument.console_view();
+            let editor_page = instrument.mapping_editor_view().map(|editor| editor.page);
+            instrument.process_key_event("keyboard", 0xA3, Down);
+            instrument.process_key_event("keyboard", 0x42, Down);
+            instrument.process_key_event("keyboard", 0x42, Up);
+            instrument.process_key_event("keyboard", 0xA3, Up);
+            assert!(instrument.console_editing());
+            instrument.console_edit_key(EditKey::Enter);
+            assert!(instrument.console_view().message.is_some());
+            for character in "1289x".chars() { instrument.console_edit_key(EditKey::Char(character)); }
+            assert_eq!(instrument.console_view().edit.as_ref().unwrap().1, "1289");
+            instrument.console_edit_key(EditKey::Enter);
+            assert!(instrument.console_editing());
+            instrument.console_edit_key(EditKey::Cancel);
+            let after = instrument.console_view();
+            assert_eq!((after.active, after.breadcrumb, after.cursor), (before.active, before.breadcrumb, before.cursor));
+            assert!(after.message.is_none());
+            assert_eq!(instrument.mapping_editor_view().map(|editor| editor.page), editor_page);
+        }
+    }
+
+    #[test]
+    fn midi_bank_shortcut_does_not_replace_an_existing_prompt() {
+        use crate::keyboard::KeyPressState::{Down, Up};
+        let mut instrument = Instrument::new(Box::new(SilentMidi));
+        instrument.set_primary_device("keyboard".into());
+        instrument.set_console_active(true);
+        instrument.console_go(ConsoleScreen::NumpadCards, 2);
+        instrument.console_input(ConsoleKey::Enter);
+        let edit = instrument.console_view().edit;
+        assert!(edit.is_some());
+        for (code, state) in [(0xA3, Down), (0x42, Down), (0x42, Up), (0xA3, Up)] {
+            instrument.process_key_event("keyboard", code, state);
+        }
+        assert_eq!(instrument.console_view().edit, edit);
     }
 
     #[test]
@@ -3763,7 +3871,7 @@ mod tests {
         instrument.console_input(ConsoleKey::Digit(6));
         instrument.console_input(ConsoleKey::Digit(0));
         assert_eq!(instrument.console.screen, ConsoleScreen::Clock);
-        assert_eq!(instrument.console_view().entries.len(), 6);
+        assert_eq!(instrument.console_view().entries.len(), 7);
         instrument.console_input(ConsoleKey::Digit(1));
         assert!(instrument.take_console_events().contains(
             &ConsoleEvent::ArpeggiatorClockRequested(crate::arpeggiator::ClockSource::Midi)));
@@ -3783,6 +3891,20 @@ mod tests {
         assert_eq!(instrument.arpeggiator_note_modes(), [
             crate::arpeggiator::NoteMode::Literal, crate::arpeggiator::NoteMode::Cyclic,
         ]);
+    }
+
+    #[test]
+    fn clock_output_menu_requests_explicit_enable_and_disable() {
+        let mut instrument = Instrument::new(Box::new(SilentMidi));
+        instrument.set_console_active(true);
+        instrument.console_input(ConsoleKey::Digit(6));
+        instrument.console_input(ConsoleKey::Digit(0));
+        assert_eq!(instrument.console_view().entries[6].label, "MIDI Clock output");
+        instrument.console_input(ConsoleKey::Digit(7));
+        assert!(instrument.take_console_events().contains(&ConsoleEvent::ClockOutputRequested(true)));
+        instrument.set_console_clock_output(true);
+        instrument.console_input(ConsoleKey::Digit(7));
+        assert!(instrument.take_console_events().contains(&ConsoleEvent::ClockOutputRequested(false)));
     }
 
     #[test]

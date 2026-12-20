@@ -152,9 +152,6 @@ impl Instrument {
         if channels.iter().any(|channel| !(1..=16).contains(channel)) {
             return Err("MIDI output channels must be between 1 and 16".into());
         }
-        if channels[0] == channels[1] {
-            return Err("Multiplayer requires different MIDI channels".into());
-        }
         if channels == [self.multiplayer.players[0].channel, self.multiplayer.players[1].channel] {
             return Ok(());
         }

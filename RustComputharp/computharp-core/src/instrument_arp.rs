@@ -67,7 +67,8 @@ impl Instrument {
         let mapping_key = legends.shortcut_key(0x4D);
         let arp_key = legends.shortcut_key(0x41);
         if id == KeyboardId::NaK || selector || self.console_editing()
-            || ![instrument_key, mapping_key, arp_key, legends.shortcut_key(0x51), legends.shortcut_key(0x44)].contains(&code)
+            || ![instrument_key, mapping_key, arp_key, legends.shortcut_key(0x51),
+                legends.shortcut_key(0x43), legends.shortcut_key(0x44)].contains(&code)
             || !self.find_key(id, 0x5D).is_some_and(|(_, _, old)| old == KeyPressState::Down)
         {
             return false;
@@ -82,9 +83,17 @@ impl Instrument {
             Err("A pattern save is in progress".into())
         } else {
             match code {
-                key if key == legends.shortcut_key(0x51) => {
+                key if key == legends.shortcut_key(0x43) => {
                     self.open_clock_menu();
                     Ok(())
+                }
+                key if key == legends.shortcut_key(0x51) => {
+                    let mut config = self.quantizer_config();
+                    config.enabled = !config.enabled;
+                    self.configure_quantizer(config).map(|()| {
+                        self.preview_quantizer(config.enabled);
+                        self.console.events.push(crate::console::ConsoleEvent::SettingsChanged);
+                    })
                 }
                 key if key == legends.shortcut_key(0x44) => {
                     let player = usize::from(id == KeyboardId::Secondary);
@@ -141,7 +150,7 @@ impl Instrument {
             if down && self.find_key(id, code).is_some_and(|(_, _, old)| old == KeyPressState::Up) {
                 self.shortcut_keys.push((id, code));
                 self.set_key_state(id, code, state);
-                let result = self.cycle_live_playback();
+                let result = self.set_arpeggiator_enabled(!self.arpeggiator_enabled());
                 if let Err(error) = result {
                     eprintln!("{error}");
                     self.set_console_message(Some(error));
@@ -275,28 +284,12 @@ impl Instrument {
         }
     }
 
-    fn cycle_live_playback(&mut self) -> Result<(), String> {
-        let mut quantizer = self.quantizer_config();
-        if self.arpeggiator_enabled() {
-            if !quantizer.enabled {
-                quantizer.enabled = true;
-                self.configure_quantizer(quantizer)?;
-                self.console.events.push(crate::console::ConsoleEvent::SettingsChanged);
-            }
-            self.set_arpeggiator_enabled(false)
-        } else if quantizer.enabled {
-            quantizer.enabled = false;
-            self.configure_quantizer(quantizer)?;
-            self.console.events.push(crate::console::ConsoleEvent::SettingsChanged);
-            Ok(())
-        } else {
-            self.set_arpeggiator_enabled(true)
-        }
-    }
-
     pub fn quantizer_config(&self) -> crate::quantizer::QuantizerConfig { self.quantizer_config }
 
     pub fn quantizer_status(&self) -> Option<String> {
+        if self.arpeggiator_enabled() && self.quantizer_config.enabled {
+            return Some("Bypass: arpeggiator active".into());
+        }
         self.quantizer_runtime.as_ref().map(|runtime| match runtime.status() {
             Ok(status) => status,
             Err(error) => {
@@ -309,7 +302,7 @@ impl Instrument {
     pub fn configure_quantizer(&mut self, config: crate::quantizer::QuantizerConfig) -> Result<(), String> {
         config.validate().map_err(str::to_string)?;
         if self.quantizer_config == config { return Ok(()); }
-        self.replace_quantizer(config)?;
+        if !self.arpeggiator_enabled() { self.replace_quantizer(config)?; }
         self.quantizer_config = config;
         Ok(())
     }
@@ -453,7 +446,7 @@ impl Instrument {
         }
         self.arp_config = config;
         self.arp_clock_input.configure_view(config)?;
-        if self.quantizer_config.enabled {
+        if self.quantizer_config.enabled && !self.arpeggiator_enabled() {
             self.replace_quantizer(self.quantizer_config)?;
         }
         self.arp_gate_values = [None; 2];
@@ -465,13 +458,26 @@ impl Instrument {
         if self.arpeggiator_enabled() == enabled { return Ok(()); }
         if enabled {
             let scheduler = self.create_arpeggiator(self.arp_config)?;
-            self.replace_arpeggiator(scheduler, self.arp_config)?;
+            if self.quantizer_runtime.is_some() {
+                self.replace_quantizer(crate::quantizer::QuantizerConfig {
+                    enabled: false, ..self.quantizer_config
+                })?;
+            }
+            if let Err(error) = self.replace_arpeggiator(scheduler, self.arp_config) {
+                if self.quantizer_config.enabled {
+                    if let Err(rollback) = self.replace_quantizer(self.quantizer_config) {
+                        return Err(format!("{error}; could not restore quantizer: {rollback}"));
+                    }
+                }
+                return Err(error);
+            }
         } else {
             self.midi_panic();
             self.arp_clock_input.detach()?;
             if let Some(scheduler) = self.arp_scheduler.take() { scheduler.stop()?; }
             self.arp_held = Default::default();
             self.arp_touch = [None; 2];
+            if self.quantizer_config.enabled { self.replace_quantizer(self.quantizer_config)?; }
         }
         Ok(())
     }

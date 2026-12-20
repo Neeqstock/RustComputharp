@@ -83,6 +83,7 @@ impl MidiPort for SharedMidi {
         fn numpad_note_off(&mut self, owner: u8, note: u8, channel: u8, dedicated: bool);
         fn numpad_cc_live(&mut self, owner: u8, controller: u8, value: u8, channel: u8, dedicated: bool);
         fn set_control_source(&mut self, source: ControlSource);
+        fn separate_control_outputs(&self) -> bool;
         fn set_multiplayer_outputs(&mut self, enabled: bool) -> Result<(), String>;
         fn set_control_touch(&mut self, started_at: Option<Duration>);
         fn end_control_touch_hold(&mut self);
