@@ -103,7 +103,9 @@ keyboards have different note names, KB1 is the upper note and KB2 the lower; `-
 note. Function-key legends remain unchanged.
 
 While **SEL** is held, that keyboard's note keys show the scale roots they
-select, and shortcut keys show their alternate actions (scale, MIDI output and
+select, including transpose, octave and octave pedal; keys without a playable
+pitch show `-` and cannot select a root. In Drums they show `Edit` instead.
+Shortcut keys show their alternate actions (scale, MIDI output and
 panic). The other keyboard keeps its own labels; normal labels return on release.
 
 Scale degrees use the selected tonic and major-scale intervals: for example,
@@ -146,9 +148,10 @@ on the same assigned keyboard. Holding Menu shows the available actions on the
 displayed keyboard. Command labels use Titlecase; physical letters, notes and
 technical identifiers such as MIDI, PMP and CC11 retain their standard spelling.
 
-While playing, **Right Ctrl (SEL) + note key** changes only
+While playing, **Right Ctrl (SEL) + note key** makes the key's effective pitch
 the scale root, preserving the chosen scale type even when the same root is
-pressed again. **SEL + numpad + / -** cycles mapping banks in either direction,
+pressed again. In Drums, the combination edits the drum key instead.
+**SEL + numpad + / -** cycles mapping banks in either direction,
 including in the mapping and arpeggiator editors. In multiplayer it changes
 the originating player's bank. Their key labels are **Map >** and **Map <**,
 to distinguish mapping banks from MIDI Bank Select actions on keypad pads.
@@ -181,7 +184,7 @@ Open **Keyboard > Drum layouts** (scroll past the numbered entries) to choose
 a keyboard and select, create, duplicate, rename or delete a layout. Layouts
 are shared, but each keyboard has its own selection. While Drums is active,
 **SEL + note key** edits its MIDI note (0–127, or empty to disable) and optional
-label. A new blank layout has no assigned notes. Layouts and selections are
+label instead of selecting a scale root. A new blank layout has no assigned notes. Layouts and selections are
 saved and included in configuration presets.
 
 On Linux, connect the separate **Drums KB1** and **Drums KB2** ALSA sources to

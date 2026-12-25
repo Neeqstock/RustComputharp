@@ -228,11 +228,14 @@ mod tests {
     #[test]
     fn selector_edits_a_drum_binding_without_changing_the_other_keyboard_selection() {
         use crate::console::EditKey;
+        use crate::music::{AbsNotes, ScaleCodes};
         let (mut instrument, _) = setup();
+        instrument.set_scale_selection(Some(AbsNotes::D), ScaleCodes::Dorian);
         instrument.set_drums_enabled(0, true).unwrap();
         instrument.process_key_event("first", 0xA3, Down);
         instrument.process_key_event("first", 0x5A, Down);
         assert!(instrument.transient_prompt_open());
+        assert_eq!(instrument.scale_selection(), (Some(AbsNotes::D), ScaleCodes::Dorian));
         for _ in 0..2 { instrument.console_edit_key(EditKey::Backspace); }
         for c in "41".chars() { instrument.console_edit_key(EditKey::Char(c)); }
         instrument.console_edit_key(EditKey::Enter);

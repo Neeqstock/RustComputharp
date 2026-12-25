@@ -1251,7 +1251,9 @@ fn selector_aware_legend(
         if keyboard.selector_active {
             if key.code == Some(display.legends.shortcut_key(0x42)) { return "MIDI\nBank".into(); }
             if key.note {
-                return view.and_then(|key| key.midi_note)
+                let editing_drums = view.is_some_and(|key| key.drum_label.is_some());
+                if editing_drums { return "Edit".into(); }
+                return view.and_then(|key| key.effective_note)
                     .map_or_else(|| "-".into(), |note| note.to_abs_note().to_standard_string());
             }
             if let Some(shortcut) = key.code.and_then(|code| selector_shortcut(code, keyboard.mapping_banks_active)) {
@@ -2037,9 +2039,13 @@ mod tests {
         primary.selector_active = true;
         assert_eq!(selector_aware_legend(spec, Some(&first), Some(&second), &primary, &secondary, display), "C\nZ");
         secondary.selector_active = true;
-        assert_eq!(selector_aware_legend(spec, Some(&first), Some(&second), &primary, &secondary, display), "C\nD#");
+        assert_eq!(selector_aware_legend(spec, Some(&first), Some(&second), &primary, &secondary, display), "C\nG");
         primary.selector_active = false;
-        assert_eq!(selector_aware_legend(spec, Some(&first), Some(&second), &primary, &secondary, display), "Z\nD#");
+        assert_eq!(selector_aware_legend(spec, Some(&first), Some(&second), &primary, &secondary, display), "Z\nG");
+        second.effective_note = None;
+        assert_eq!(selector_aware_legend(spec, Some(&first), Some(&second), &primary, &secondary, display), "Z\n-");
+        second.drum_label = Some("38".into());
+        assert_eq!(selector_aware_legend(spec, Some(&first), Some(&second), &primary, &secondary, display), "Z\nEdit");
         assert_eq!(selector_aware_legend(KeySpec::fun("Card-", 0x21, 4), None, None,
             &primary, &secondary, display), "Card-\nMIDI+");
         assert_eq!(selector_aware_legend(KeySpec::fun("AltGr", 0xA5, 4), None, None,

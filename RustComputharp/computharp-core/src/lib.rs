@@ -672,8 +672,10 @@ impl Instrument {
                         self.selector_keys.push(selector_key);
                         if self.drum_enabled[usize::from(kb_id == KeyboardId::Secondary)] {
                             self.open_drum_key_prompt(usize::from(kb_id == KeyboardId::Secondary), key_code);
-                        } else if let Some((_, note, _)) = self.find_key(kb_id, key_code).filter(|(_, note, _)| *note != MidiNotes::NAN) {
+                        } else if let Some(note) = self.effective_keyboard_note(kb_id, base_note) {
                             self.select_scale_root(note.to_abs_note());
+                        } else {
+                            self.set_console_message(Some("Cannot select a scale root: key has no playable note".into()));
                         }
                         self.set_key_state(kb_id, key_code, state);
                     }
@@ -1074,6 +1076,18 @@ impl Instrument {
         self.set_scale_selection(Some(root), self.scale_selection().1);
     }
 
+    fn effective_keyboard_note(&self, id: KeyboardId, note: MidiNotes) -> Option<MidiNotes> {
+        let keyboard = match id {
+            KeyboardId::Primary => &self.primary_keyboard,
+            KeyboardId::Secondary => &self.secondary_keyboard,
+            KeyboardId::NaK => return None,
+        };
+        keyboard.effective_note(note)
+            .and_then(|note| MidiNotes::from_pitch_value(
+                note.pitch_value() + if self.player_pedal(id) { self.octave_pedal_rule } else { 0 }))
+            .filter(|note| *note != MidiNotes::NAN)
+    }
+
     fn cycle_scale_type(&mut self, delta: i32) {
         let (root, code) = self.scale_selection();
         let current = ScaleCodes::ALL.iter().position(|candidate| *candidate == code).unwrap_or(0) as i32;
@@ -1208,12 +1222,7 @@ impl Instrument {
 
     /// Produce the ViewModel for GUI rendering.
     pub fn view_model(&self) -> ViewModel {
-        let effective = |id: KeyboardId, keyboard: &Keyboard, note: MidiNotes| {
-            keyboard.effective_note(note)
-                .and_then(|note| MidiNotes::from_pitch_value(
-                    note.pitch_value() + if self.player_pedal(id) { self.octave_pedal_rule } else { 0 }))
-                .filter(|note| *note != MidiNotes::NAN)
-        };
+        let effective = |id: KeyboardId, _: &Keyboard, note: MidiNotes| self.effective_keyboard_note(id, note);
         let is_drone = |id: KeyboardId, keyboard: &Keyboard, note: MidiNotes| {
             keyboard.raw_device_name.is_some()
                 && effective(id, keyboard, note).is_some_and(|note| self.player_drone_contains(id, note))

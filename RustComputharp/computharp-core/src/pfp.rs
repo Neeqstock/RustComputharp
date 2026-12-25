@@ -2266,6 +2266,49 @@ mod tests {
     }
 
     #[test]
+    fn selector_sets_effective_key_as_tonic_preserving_scale_mode() {
+        use crate::music::{AbsNotes, ScaleCodes};
+        let (mut instrument, out) = setup(BowModeView::Off);
+        instrument.primary_keyboard.transp = 3;
+        instrument.secondary_keyboard.transp = 7;
+        instrument.secondary_keyboard.octave = -1;
+        instrument.set_scale_selection(Some(AbsNotes::D), ScaleCodes::Dorian);
+        for (device, expected) in [("primary", AbsNotes::SD), ("secondary", AbsNotes::G)] {
+            instrument.process_key_event(device, 0xA3, KeyPressState::Down);
+            let view = instrument.view_model();
+            let keyboard = if device == "primary" { &view.primary_keyboard } else { &view.secondary_keyboard };
+            assert_eq!(keyboard.rows[0][0].effective_note.unwrap().to_abs_note(), expected);
+            instrument.process_key_event(device, 0x5A, KeyPressState::Down);
+            assert_eq!(instrument.scale_selection(), (Some(expected), ScaleCodes::Dorian));
+            instrument.process_key_event(device, 0x5A, KeyPressState::Up);
+            instrument.process_key_event(device, 0xA3, KeyPressState::Up);
+        }
+        assert!(out.notes().is_empty());
+        instrument.set_scale_selection(None, ScaleCodes::Phrygian);
+        instrument.process_key_event("primary", 0xA3, KeyPressState::Down);
+        instrument.process_key_event("primary", 0x5A, KeyPressState::Down);
+        assert_eq!(instrument.scale_selection(), (Some(AbsNotes::SD), ScaleCodes::Phrygian));
+    }
+
+    #[test]
+    fn selector_respects_player_pedal_and_rejects_unplayable_pitch() {
+        use crate::music::{AbsNotes, ScaleCodes};
+        let (mut instrument, _) = setup(BowModeView::Off);
+        instrument.set_multiplayer_enabled(true).unwrap();
+        instrument.octave_pedal_rule = 1;
+        instrument.process_key_event("secondary", 0x20, KeyPressState::Down);
+        instrument.process_key_event("secondary", 0xA3, KeyPressState::Down);
+        instrument.process_key_event("secondary", 0x5A, KeyPressState::Down);
+        assert_eq!(instrument.scale_selection(), (Some(AbsNotes::SC), ScaleCodes::Maj));
+        instrument.process_key_event("secondary", 0x5A, KeyPressState::Up);
+        instrument.process_key_event("secondary", 0x20, KeyPressState::Up);
+        instrument.secondary_keyboard.octave = 20;
+        instrument.process_key_event("secondary", 0x5A, KeyPressState::Down);
+        assert_eq!(instrument.scale_selection(), (Some(AbsNotes::SC), ScaleCodes::Maj));
+        assert!(instrument.console_view().message.unwrap().contains("no playable note"));
+    }
+
+    #[test]
     fn degree_labels_cycle_in_menu_and_follow_effective_pitches_and_tonic() {
         use crate::console::ConsoleKey;
         use crate::music::{AbsNotes, ScaleCodes};
