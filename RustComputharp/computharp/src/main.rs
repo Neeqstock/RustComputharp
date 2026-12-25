@@ -2334,9 +2334,9 @@ mod tests {
                 process_input_with_capture(app.instrument.as_mut().unwrap(), &mut FakeInput(events),
                     &mut app.console_repeat, Duration::ZERO, Some((&mut app.keyboard_capture, true)));
             };
-            raw(&mut app, vec![event("keyboard", 0xA3, KeyPressState::Down),
-                event("keyboard", 0x42, KeyPressState::Down), event("keyboard", 0x42, KeyPressState::Up),
-                event("keyboard", 0xA3, KeyPressState::Up)]);
+            raw(&mut app, vec![event("keyboard", 0x5D, KeyPressState::Down),
+                event("keyboard", 0x53, KeyPressState::Down), event("keyboard", 0x53, KeyPressState::Up),
+                event("keyboard", 0x5D, KeyPressState::Up)]);
             assert!(app.instrument.as_ref().unwrap().console_editing());
             let _ = update(&mut app, Message::ConsoleText(EditKey::Char('1')));
             let enter = || vec![event("keyboard", computharp_core::input::NUMPAD_ENTER, KeyPressState::Down),

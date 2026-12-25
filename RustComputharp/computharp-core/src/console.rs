@@ -3469,10 +3469,10 @@ mod tests {
             }
             let before = instrument.console_view();
             let editor_page = instrument.mapping_editor_view().map(|editor| editor.page);
-            instrument.process_key_event("keyboard", 0xA3, Down);
-            instrument.process_key_event("keyboard", 0x42, Down);
-            instrument.process_key_event("keyboard", 0x42, Up);
-            instrument.process_key_event("keyboard", 0xA3, Up);
+            instrument.process_key_event("keyboard", 0x5D, Down);
+            instrument.process_key_event("keyboard", 0x53, Down);
+            instrument.process_key_event("keyboard", 0x53, Up);
+            instrument.process_key_event("keyboard", 0x5D, Up);
             assert!(instrument.console_editing());
             instrument.console_edit_key(EditKey::Enter);
             assert!(instrument.console_view().message.is_some());
@@ -3498,7 +3498,7 @@ mod tests {
         instrument.console_input(ConsoleKey::Enter);
         let edit = instrument.console_view().edit;
         assert!(edit.is_some());
-        for (code, state) in [(0xA3, Down), (0x42, Down), (0x42, Up), (0xA3, Up)] {
+        for (code, state) in [(0x5D, Down), (0x53, Down), (0x53, Up), (0x5D, Up)] {
             instrument.process_key_event("keyboard", code, state);
         }
         assert_eq!(instrument.console_view().edit, edit);

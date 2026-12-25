@@ -66,9 +66,10 @@ impl Instrument {
         }
         let instrument_key = legends.shortcut_key(0x49);
         let mapping_key = legends.shortcut_key(0x4D);
+        let midi_bank_key = legends.shortcut_key(0x53);
         let arp_key = legends.shortcut_key(0x41);
         if id == KeyboardId::NaK || selector || self.console_editing()
-            || ![instrument_key, mapping_key, arp_key, legends.shortcut_key(0x51),
+            || ![instrument_key, mapping_key, midi_bank_key, arp_key, legends.shortcut_key(0x51),
                 legends.shortcut_key(0x43), legends.shortcut_key(0x58), legends.shortcut_key(0x44)].contains(&code)
             || !self.find_key(id, 0x5D).is_some_and(|(_, _, old)| old == KeyPressState::Down)
         {
@@ -84,6 +85,10 @@ impl Instrument {
             Err("A pattern save is in progress".into())
         } else {
             match code {
+                key if key == midi_bank_key => {
+                    self.open_midi_bank_prompt(usize::from(id == KeyboardId::Secondary));
+                    Ok(())
+                }
                 key if key == legends.shortcut_key(0x43) => {
                     self.open_clock_menu();
                     Ok(())

@@ -430,6 +430,7 @@ fn midi_status_lines(vm: &ViewModel) -> Vec<(&'static str, String)> {
         vec![("out", vm.midi_output.clone().unwrap_or_else(|| "-".into()))]
     };
     lines.push(("master", vm.master_pitch.to_string()));
+    lines.push(("bank", format!("KB1 {} / KB2 {}", vm.numpad_banks[0], vm.numpad_banks[1])));
     lines.push(("program", format!("KB1 {} / KB2 {}", vm.numpad_programs[0], vm.numpad_programs[1])));
     if vm.surface_sources_swapped {
         lines.push(("sources", "Touchpad <-> PMP".into()));
@@ -1193,6 +1194,7 @@ fn view_shortcut(code: u16, legends: KeyboardLegends) -> Option<&'static str> {
     else if code == 0x6D { Some("Scale <") }
     else if code == legends.shortcut_key(0x49) { Some("Instru\nment") }
     else if code == legends.shortcut_key(0x4D) { Some("Mapping") }
+    else if code == legends.shortcut_key(0x53) { Some("MIDI\nBank") }
     else if code == legends.shortcut_key(0x41) { Some("Arp\nEditor") }
     else if code == legends.shortcut_key(0x43) { Some("Clock") }
     else if code == legends.shortcut_key(0x51) { Some("Quant") }
@@ -1249,7 +1251,6 @@ fn selector_aware_legend(
     }
     let legend = |view: Option<&KeyView>, keyboard: &KeyboardView| {
         if keyboard.selector_active {
-            if key.code == Some(display.legends.shortcut_key(0x42)) { return "MIDI\nBank".into(); }
             if key.note {
                 let editing_drums = view.is_some_and(|key| key.drum_label.is_some());
                 if editing_drums { return "Edit".into(); }
@@ -1446,7 +1447,7 @@ fn terminal_key_enabled(key: KeySpec, mode: TerminalKeys, primary: &KeyboardView
     if menu_active(primary, secondary) && view_shortcut(code, legends).is_some() { return true; }
     let selector = [primary, secondary].iter().any(|keyboard| keyboard.device_name.is_some()
         && keyboard.fun_keys.iter().any(|key| key.key_code == 0xA3 && key.state == KeyPressState::Down));
-    selector && (code == legends.shortcut_key(0x42) || code == 0xA2)
+    selector && code == 0xA2
 }
 
 fn render_key(
@@ -1731,14 +1732,19 @@ mod tests {
     }
 
     #[test]
-    fn midi_status_shows_current_programs_directly_below_master() {
+    fn midi_status_shows_current_banks_and_programs_below_master() {
         let mut view = ViewModel::empty();
+        view.numpad_banks = [1, 42];
         view.numpad_programs = [9, 127];
         let lines = midi_status_lines(&view);
         let master = lines.iter().position(|(label, _)| *label == "master").unwrap();
-        assert_eq!(lines[master + 1], ("program", "KB1 9 / KB2 127".into()));
+        assert_eq!(lines[master + 1], ("bank", "KB1 1 / KB2 42".into()));
+        assert_eq!(lines[master + 2], ("program", "KB1 9 / KB2 127".into()));
+        view.numpad_banks = [127, 0];
         view.numpad_programs = [10, 0];
-        assert_eq!(midi_status_lines(&view)[master + 1], ("program", "KB1 10 / KB2 0".into()));
+        let lines = midi_status_lines(&view);
+        assert_eq!(lines[master + 1], ("bank", "KB1 127 / KB2 0".into()));
+        assert_eq!(lines[master + 2], ("program", "KB1 10 / KB2 0".into()));
     }
 
     #[test]
@@ -2105,15 +2111,10 @@ mod tests {
     }
 
     #[test]
-    fn selector_labels_midi_bank_on_localized_key() {
-        let view = ViewModel::empty();
-        let mut primary = view.primary_keyboard;
-        primary.device_name = Some("first".into());
-        primary.selector_active = true;
+    fn menu_labels_midi_bank_and_mapping_on_localized_keys() {
         for legends in KeyboardLegends::ALL {
-            let display = KeyboardDisplay { legends, ..Default::default() };
-            let key = KeySpec::note("B", legends.shortcut_key(0x42));
-            assert_eq!(selector_aware_legend(key, None, None, &primary, &view.secondary_keyboard, display), "MIDI\nBank");
+            assert_eq!(view_shortcut(legends.shortcut_key(0x53), legends), Some("MIDI\nBank"));
+            assert_eq!(view_shortcut(legends.shortcut_key(0x4D), legends), Some("Mapping"));
         }
     }
 
@@ -2386,6 +2387,8 @@ mod tests {
             &primary, &secondary, display), "Clock");
         assert_eq!(selector_aware_legend(i, None, None, &primary, &secondary, display), "Instru\nment");
         assert_eq!(selector_aware_legend(m, None, None, &primary, &secondary, display), "Mapping");
+        assert_eq!(selector_aware_legend(KeySpec::note("S", 0x53), None, None,
+            &primary, &secondary, display), "MIDI\nBank");
         assert_eq!(selector_aware_legend(a, None, None, &primary, &secondary, display), "Arp\nEditor");
         for (code, label) in [(0x46, "Full\nscreen"), (0x57, "Frame"), (0x58, "Multi\ntouch"),
             (0x54, "Trans\nparency"), (0x42, "Back\nground"), (0x52, "Refresh\nkeys")] {

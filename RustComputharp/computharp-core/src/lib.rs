@@ -454,16 +454,6 @@ impl Instrument {
             return true;
         }
         if self.process_view_shortcut(id, key_code, state, selector) { return true; }
-        if id != KeyboardId::NaK && selector && state == KeyPressState::Down
-            && key_code == self.keyboard_display.legends.shortcut_key(0x42)
-            && !self.console_editing() && self.arpeggiator_editor_pending().is_none()
-            && self.find_key(id, key_code).is_some_and(|(_, _, old)| old == KeyPressState::Up)
-        {
-            self.set_key_state(id, key_code, state);
-            self.shortcut_keys.push(shortcut);
-            self.open_midi_bank_prompt(usize::from(id == KeyboardId::Secondary));
-            return true;
-        }
         if state == KeyPressState::Down && matches!(key_code, 0x6B | 0x6D)
             && id != KeyboardId::NaK && !self.console.active
             && self.find_key(id, key_code).is_some_and(|(_, _, previous)| previous == KeyPressState::Up)
@@ -1361,6 +1351,7 @@ impl Instrument {
                 self.midi_port.get_device_name_for_source(ControlSource::Pmp),
             ]),
             master_pitch: self.master_pitch,
+            numpad_banks: self.numpad_banks(),
             numpad_programs: self.numpad_programs(),
             h_rule: self.h_rule,
             v_rule: self.v_rule,

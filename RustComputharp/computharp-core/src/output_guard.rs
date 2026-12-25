@@ -1669,11 +1669,11 @@ mod tests {
             instrument.process_key_event(device, 0x61, Up);
             let scale = instrument.scale_selection();
             messages.lock().unwrap().clear();
-            instrument.process_key_event(device, 0xA3, Down);
-            instrument.process_key_event(device, 0x42, Down);
-            instrument.process_key_event(device, 0x42, Down);
-            instrument.process_key_event(device, 0x42, Up);
-            instrument.process_key_event(device, 0xA3, Up);
+            instrument.process_key_event(device, 0x5D, Down);
+            instrument.process_key_event(device, 0x53, Down);
+            instrument.process_key_event(device, 0x53, Down);
+            instrument.process_key_event(device, 0x53, Up);
+            instrument.process_key_event(device, 0x5D, Up);
             assert_eq!(instrument.scale_selection(), scale);
             assert!(instrument.notes_on.is_empty());
             assert_eq!(instrument.console_view().edit.unwrap().0, format!("KB{} MIDI bank (0-127)", player + 1));
@@ -1681,6 +1681,9 @@ mod tests {
             for character in bank.to_string().chars() { instrument.console_edit_key(EditKey::Char(character)); }
             instrument.console_edit_key(EditKey::Enter);
             assert!(!instrument.console_active());
+            let view = instrument.view_model();
+            assert_eq!(view.numpad_banks[player], bank);
+            assert_eq!(view.numpad_programs[player], 42);
             assert_eq!(*messages.lock().unwrap(), [
                 (Some(source), vec![0xB0 | (channel - 1), 0, bank]),
                 (Some(source), vec![0xC0 | (channel - 1), 42]),

@@ -663,6 +663,12 @@ impl Instrument {
         })
     }
 
+    pub(crate) fn numpad_banks(&self) -> [u8; 2] {
+        std::array::from_fn(|player| {
+            self.numpad.selections[player][usize::from(self.numpad_channel(player) - 1)].bank
+        })
+    }
+
     fn numpad_keyboard_channels(&self, multiplayer: bool) -> [u8; 2] {
         if multiplayer { [self.player_channel(0).expect("KB1"), self.player_channel(1).expect("KB2")] }
         else { [1, 1] }

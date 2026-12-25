@@ -46,6 +46,7 @@ repository or stage the ignored reference files.
   physical parsers, axis inversions, input plots and MIDI port selections stay
   physical. Multiplayer ignores the preference without clearing it.
 - Menu (Apps) + I/M/A/C selects Instrument/Mapping/Arpeggiator/Clock;
+  Menu + S opens MIDI Bank Select for the originating keyboard.
   Menu + Q toggles the live quantizer and Menu + D toggles Drums per keyboard.
   Menu + F/W/X/T/B controls fullscreen/frame/multitouch/transparency/background
   capture. Modifiers belong to the originating keyboard. Do not revive AltGr

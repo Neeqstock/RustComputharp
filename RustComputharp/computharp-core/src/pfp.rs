@@ -2291,6 +2291,30 @@ mod tests {
     }
 
     #[test]
+    fn selector_m_and_b_select_their_sounding_notes_with_transpose() {
+        use crate::music::{AbsNotes, ScaleCodes};
+        for (h, v, code, pitch, root) in [
+            (1, 3, 0x4D, 67, AbsNotes::G),
+            (1, 3, 0x42, 65, AbsNotes::F),
+            (2, 5, 0x4D, 73, AbsNotes::SC),
+        ] {
+            let (mut instrument, out) = setup(BowModeView::Off);
+            instrument.set_layout(h, v, [0; 5]).unwrap();
+            instrument.primary_keyboard.transp = 1;
+            instrument.set_scale_selection(Some(AbsNotes::D), ScaleCodes::Maj);
+            key(&mut instrument, code, KeyPressState::Down);
+            assert_eq!(out.notes(), [(pitch, 127)]);
+            key(&mut instrument, code, KeyPressState::Up);
+            out.notes();
+            key(&mut instrument, 0xA3, KeyPressState::Down);
+            key(&mut instrument, code, KeyPressState::Down);
+            assert_eq!(instrument.scale_selection(), (Some(root), ScaleCodes::Maj));
+            assert!(!instrument.console_editing());
+            assert!(out.notes().is_empty());
+        }
+    }
+
+    #[test]
     fn selector_respects_player_pedal_and_rejects_unplayable_pitch() {
         use crate::music::{AbsNotes, ScaleCodes};
         let (mut instrument, _) = setup(BowModeView::Off);

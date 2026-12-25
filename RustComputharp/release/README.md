@@ -265,13 +265,16 @@ keypad's output and channel. Computharp tracks each keypad/channel locally,
 starting at bank 0 and program 0; external changes are not detected. Selecting
 another keypad destination resets its tracked values. Mapping settings and
 presets save the actions, not the current bank/program.
-**SEL+B** opens a numeric MIDI bank prompt for the originating keyboard's
+**Menu + S** opens a numeric MIDI bank prompt for the originating keyboard's
 keypad route and channel. Enter a bank from 0 to 127 and press Enter; Escape
 cancels. Like a Bank key, it sends CC0 followed by the current Program Change.
 While the terminal is active, unavailable keys are dark gray; keys used for
 menu navigation or the current text prompt remain available.
-The MIDI panel shows the tracked KB1/KB2 program numbers directly below `master`,
-using the current keypad routes and MIDI numbering (0-127).
+The MIDI panel shows the locally tracked KB1/KB2 bank and program numbers
+below `master`, using the current keypad routes and MIDI numbering (0-127).
+These values do not confirm that a receiver received or accepted the messages.
+On Linux, if the keypad uses its independent output, connect `KB1 keypad` or
+`KB2 keypad` to the synthesizer; otherwise select the keyboard route.
 
 An **Arpeggiator pattern** action recalls a saved pattern for the keypad's
 keyboard. Save a pattern first, then choose its name in the pad's **Pattern**
