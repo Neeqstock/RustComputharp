@@ -11,6 +11,51 @@ use std::time::Duration;
 pub(crate) struct SharedMidi(Arc<Mutex<OwnedMidi>>, Arc<Mutex<Option<Sender<ClockEvent>>>>);
 
 impl SharedMidi {
+    pub(crate) fn drum_note(&self, player: usize, channel: u8, note: u8, velocity: u8, retrigger: bool)
+        -> Result<(), String>
+    {
+        if player >= 2 || !(1..=16).contains(&channel) || note > 127 || velocity > 127 {
+            return Err("Invalid drum MIDI event".into());
+        }
+        let target = self.1.lock().map_err(|_| "Quantizer MIDI lock poisoned")?;
+        if let Some(sender) = target.as_ref() {
+            let event = if velocity == 0 { ClockEvent::DrumOff(player, channel, note) }
+                else { ClockEvent::DrumOn(player, channel, note, velocity, retrigger) };
+            return sender.send(event).map_err(|error| format!("Quantizer stopped: {error}"));
+        }
+        let mut port = self.0.lock().map_err(|_| "MIDI ownership lock poisoned")?;
+        if retrigger { port.send_drum_message(player, [0x90 | (channel - 1), note, 0])?; }
+        port.send_drum_message(player, [0x90 | (channel - 1), note, velocity])
+    }
+
+    pub(crate) fn clear_quantized_drums(&self, player: usize) -> Result<(), String> {
+        if player >= 2 { return Err("Invalid drum player".into()); }
+        let target = self.1.lock().map_err(|_| "Quantizer MIDI lock poisoned")?;
+        if let Some(sender) = target.as_ref() {
+            let (reply, result) = mpsc::channel();
+            sender.send(ClockEvent::ClearDrums(player, reply)).map_err(|error| format!("Quantizer stopped: {error}"))?;
+            result.recv().map_err(|error| format!("Quantizer did not respond: {error}"))??;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn clear_quantized_notes(&self, source: ControlSource) -> Result<(), String> {
+        let target = self.1.lock().map_err(|_| "Quantizer MIDI lock poisoned")?;
+        if let Some(sender) = target.as_ref() {
+            let (reply, result) = mpsc::channel();
+            sender.send(ClockEvent::ClearNotes(source, reply)).map_err(|error| format!("Quantizer stopped: {error}"))?;
+            result.recv().map_err(|error| format!("Quantizer did not respond: {error}"))?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn direct_drum_event(&self, player: usize, channel: u8, note: u8, velocity: u8)
+        -> Result<(), String>
+    {
+        self.0.lock().map_err(|_| "MIDI ownership lock poisoned")?
+            .send_drum_message(player, [0x90 | (channel - 1), note, velocity])
+    }
+
     pub(crate) fn new(port: Box<dyn MidiPort>) -> Self {
         Self(Arc::new(Mutex::new(OwnedMidi::new(port))), Arc::new(Mutex::new(None)))
     }
@@ -26,7 +71,7 @@ impl SharedMidi {
             let (reply, result) = mpsc::channel();
             let event = if suspend { ClockEvent::Suspend(reply) } else { ClockEvent::Resume(reply) };
             sender.send(event).map_err(|error| format!("Quantizer stopped: {error}"))?;
-            result.recv().map_err(|error| format!("Quantizer did not respond: {error}"))?;
+            result.recv().map_err(|error| format!("Quantizer did not respond: {error}"))??;
         }
         Ok(())
     }
@@ -72,6 +117,9 @@ macro_rules! forward {
 
 impl MidiPort for SharedMidi {
     forward! {
+        fn drum_output_choices(&self) -> Vec<String>;
+        fn configure_drum_output(&mut self, player: usize, destination: Option<&str>) -> Result<(), String>;
+        fn send_drum_message(&mut self, player: usize, message: [u8; 3]) -> Result<(), String>;
         fn set_surface_mapping_enabled(&mut self, enabled: bool);
         fn set_surface_controls(&mut self, controls: &[crate::midi::SurfaceControl]);
         fn clear_surface_controls(&mut self);

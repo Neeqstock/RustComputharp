@@ -1198,7 +1198,8 @@ fn view_shortcut(code: u16, legends: KeyboardLegends) -> Option<&'static str> {
     else if code == legends.shortcut_key(0x51) { Some("Quant") }
     else if code == legends.shortcut_key(0x46) { Some("Full\nscreen") }
     else if code == legends.shortcut_key(0x57) { Some("Frame") }
-    else if code == legends.shortcut_key(0x44) { Some("Multi\ntouch") }
+    else if code == legends.shortcut_key(0x58) { Some("Multi\ntouch") }
+    else if code == legends.shortcut_key(0x44) { Some("Drums") }
     else if code == legends.shortcut_key(0x54) { Some("Trans\nparency") }
     else if code == legends.shortcut_key(0x42) { Some("Back\nground") }
     else if code == legends.shortcut_key(0x52) { Some("Refresh\nkeys") }
@@ -1260,8 +1261,20 @@ fn selector_aware_legend(
         key_legend(key, view, None, false, false, display, display.legends)
     };
     if !primary.selector_active && !secondary.selector_active {
-        return key_legend(key, first, second, primary.device_name.is_some(), secondary.device_name.is_some(),
+        let mut legend = key_legend(key, first, second, primary.device_name.is_some(), secondary.device_name.is_some(),
             display, display.legends);
+        if key.note {
+            let first_drum = first.and_then(|key| key.drum_label.as_deref()).filter(|_| primary.device_name.is_some());
+            let second_drum = second.and_then(|key| key.drum_label.as_deref()).filter(|_| secondary.device_name.is_some());
+            match (first_drum, second_drum) {
+                (Some(first), Some(second)) if first == second => legend.push_str(&format!("\n{first}")),
+                (Some(first), Some(second)) => legend.push_str(&format!("\n1:{first}\n2:{second}")),
+                (Some(first), None) => legend.push_str(&format!("\n1:{first}")),
+                (None, Some(second)) => legend.push_str(&format!("\n2:{second}")),
+                (None, None) => {}
+            }
+        }
+        return legend;
     }
     let first = legend(first, primary);
     let second = legend(second, secondary);
@@ -1804,7 +1817,7 @@ mod tests {
             effective_note: MidiNotes::from_pitch_value(60),
             scale_degree: Some("1"),
             key_type: KKeyType::Note, background: RgbaColor::BLACK, is_active_key: false, is_drone: false,
-            arp_cell: None,
+            arp_cell: None, drum_label: None,
         }
     }
 
@@ -2368,7 +2381,7 @@ mod tests {
         assert_eq!(selector_aware_legend(i, None, None, &primary, &secondary, display), "Instru\nment");
         assert_eq!(selector_aware_legend(m, None, None, &primary, &secondary, display), "Mapping");
         assert_eq!(selector_aware_legend(a, None, None, &primary, &secondary, display), "Arp\nEditor");
-        for (code, label) in [(0x46, "Full\nscreen"), (0x57, "Frame"), (0x44, "Multi\ntouch"),
+        for (code, label) in [(0x46, "Full\nscreen"), (0x57, "Frame"), (0x58, "Multi\ntouch"),
             (0x54, "Trans\nparency"), (0x42, "Back\nground"), (0x52, "Refresh\nkeys")] {
             assert_eq!(selector_aware_legend(KeySpec::note("?", code), None, None,
                 &primary, &secondary, display), label);

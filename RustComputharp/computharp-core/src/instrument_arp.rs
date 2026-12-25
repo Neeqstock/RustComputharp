@@ -22,6 +22,7 @@ pub struct ArpEditor {
     player: usize,
     session: EditorSession,
     context: ArpConsoleContext,
+    pending_create: Option<String>,
 }
 
 impl ArpEditor {
@@ -68,7 +69,7 @@ impl Instrument {
         let arp_key = legends.shortcut_key(0x41);
         if id == KeyboardId::NaK || selector || self.console_editing()
             || ![instrument_key, mapping_key, arp_key, legends.shortcut_key(0x51),
-                legends.shortcut_key(0x43), legends.shortcut_key(0x44)].contains(&code)
+                legends.shortcut_key(0x43), legends.shortcut_key(0x58), legends.shortcut_key(0x44)].contains(&code)
             || !self.find_key(id, 0x5D).is_some_and(|(_, _, old)| old == KeyPressState::Down)
         {
             return false;
@@ -95,11 +96,20 @@ impl Instrument {
                         self.console.events.push(crate::console::ConsoleEvent::SettingsChanged);
                     })
                 }
-                key if key == legends.shortcut_key(0x44) => {
+                key if key == legends.shortcut_key(0x58) => {
                     let player = usize::from(id == KeyboardId::Secondary);
                     let enabled = !self.multitouch_enabled()[player];
                     self.set_multitouch_enabled(player, enabled).map(|()| {
                         self.preview_multitouch(player, enabled);
+                        self.console.events.push(crate::console::ConsoleEvent::SettingsChanged);
+                    })
+                }
+                key if key == legends.shortcut_key(0x44) => {
+                    let player = usize::from(id == KeyboardId::Secondary);
+                    let enabled = !self.drums_enabled()[player];
+                    self.set_drums_enabled(player, enabled).map(|()| {
+                        self.set_console_message(Some(format!("KB{} Drums {}", player + 1,
+                            if enabled { "on" } else { "off" })));
                         self.console.events.push(crate::console::ConsoleEvent::SettingsChanged);
                     })
                 }
@@ -150,7 +160,10 @@ impl Instrument {
             if down && self.find_key(id, code).is_some_and(|(_, _, old)| old == KeyPressState::Up) {
                 self.shortcut_keys.push((id, code));
                 self.set_key_state(id, code, state);
-                let result = self.set_arpeggiator_enabled(!self.arpeggiator_enabled());
+                let player = usize::from(id == KeyboardId::Secondary);
+                let enabled = if self.arp_shared { self.arp_shared_owner.is_none() }
+                    else { !self.arp_enabled_players[player] };
+                let result = self.set_arpeggiator_player_enabled(player, enabled);
                 if let Err(error) = result {
                     eprintln!("{error}");
                     self.set_console_message(Some(error));
@@ -264,6 +277,113 @@ impl Instrument {
 
     pub fn arpeggiator_enabled(&self) -> bool { self.arp_scheduler.is_some() }
 
+    pub fn arpeggiator_shared(&self) -> bool { self.arp_shared }
+    pub fn arpeggiator_players(&self) -> [bool; 2] { self.arp_enabled_players }
+    pub fn arpeggiator_shared_owner(&self) -> Option<usize> { self.arp_shared_owner }
+
+    pub(crate) fn arpeggiates_keyboard(&self, player: usize) -> bool {
+        self.arp_scheduler.is_some() && if self.arp_shared {
+            self.arp_shared_owner.is_some()
+        } else {
+            self.arp_enabled_players[player]
+        }
+    }
+
+    pub fn set_arpeggiator_shared(&mut self, shared: bool) -> Result<(), String> {
+        if self.arp_shared == shared { return Ok(()); }
+        if self.arp_editor.is_some() {
+            return Err("Close the arpeggiator editor before changing scope".into());
+        }
+        self.set_arpeggiator_enabled(false)?;
+        if shared {
+            self.arp_individual = Some((self.arp_patterns, self.arp_pattern_ids));
+        } else if let Some((patterns, ids)) = self.arp_individual.take() {
+            self.arp_pattern_ids = ids;
+            self.arp_patterns = std::array::from_fn(|player| ids[player]
+                .and_then(|id| self.saved_patterns.iter().find(|saved| saved.id == id))
+                .map_or(patterns[player], |saved| saved.pattern));
+        }
+        self.arp_shared = shared;
+        Ok(())
+    }
+
+    pub fn set_arpeggiator_player_enabled(&mut self, player: usize, enabled: bool) -> Result<(), String> {
+        if player >= 2 { return Err("Invalid arpeggiator player".into()); }
+        let mut players = self.arp_enabled_players;
+        let mut owner = self.arp_shared_owner;
+        if self.arp_shared {
+            owner = enabled.then_some(player);
+            players = [false; 2];
+            if enabled { players[player] = true; }
+        } else {
+            players[player] = enabled;
+        }
+        self.set_arpeggiator_players(players, owner)
+    }
+
+    fn set_arpeggiator_players(&mut self, players: [bool; 2], owner: Option<usize>) -> Result<(), String> {
+        if players == self.arp_enabled_players && owner == self.arp_shared_owner { return Ok(()); }
+        let was_enabled = self.arpeggiator_enabled();
+        let enabled = players.iter().any(|enabled| *enabled);
+        if !was_enabled && enabled {
+            let scheduler = self.create_arpeggiator(self.arp_config)?;
+            self.arp_enabled_players = players;
+            self.arp_shared_owner = owner;
+            self.arp_scheduler = Some(scheduler);
+            self.resync_arp_and_live_notes();
+            let result = (|| {
+                if self.arp_config.clock == ClockSource::Internal {
+                    self.arp_scheduler.as_ref().expect("scheduler just installed")
+                        .start_at(self.arp_clock_input.internal_origin()?)?;
+                }
+                self.arp_clock_input.attach(self.arp_config.clock,
+                    self.arp_scheduler.as_ref().expect("scheduler just installed"))
+            })();
+            if let Err(error) = result {
+                self.arp_scheduler = None;
+                self.arp_enabled_players = [false; 2];
+                self.arp_shared_owner = None;
+                self.resync_arp_and_live_notes();
+                return Err(error);
+            }
+        } else if was_enabled && !enabled {
+            self.arp_clock_input.detach()?;
+            if let Some(scheduler) = self.arp_scheduler.take() { scheduler.stop()?; }
+            self.arp_held = Default::default();
+            self.arp_touch = [None; 2];
+            self.arp_enabled_players = players;
+            self.arp_shared_owner = owner;
+            self.resync_arp_and_live_notes();
+        } else {
+            if let Some(scheduler) = &self.arp_scheduler {
+                for player in 0..2 {
+                    if self.arp_enabled_players[player] && !players[player] {
+                        scheduler.clear(player)?;
+                        self.arp_held[player].clear();
+                        self.arp_touch[player] = None;
+                    }
+                }
+            }
+            self.arp_enabled_players = players;
+            self.arp_shared_owner = owner;
+            self.resync_arp_and_live_notes();
+        }
+        Ok(())
+    }
+
+    fn resync_arp_and_live_notes(&mut self) {
+        if self.multiplayer.enabled && self.multiplayer.active_player.is_none() {
+            for player in 0..2 {
+                self.with_player(player, |instrument| {
+                    if instrument.bow_mode.is_touch_gated() { instrument.sync_pfp_notes(); }
+                    else { instrument.sync_held_notes(); }
+                });
+            }
+        } else if self.bow_mode.is_touch_gated() { self.sync_pfp_notes(); }
+        else { self.sync_held_notes(); }
+        self.sync_drums();
+    }
+
     pub(crate) fn playback_view(&self) -> crate::view_model::PlaybackView {
         use crate::view_model::PlaybackView;
         if self.arpeggiator_enabled() {
@@ -287,9 +407,6 @@ impl Instrument {
     pub fn quantizer_config(&self) -> crate::quantizer::QuantizerConfig { self.quantizer_config }
 
     pub fn quantizer_status(&self) -> Option<String> {
-        if self.arpeggiator_enabled() && self.quantizer_config.enabled {
-            return Some("Bypass: arpeggiator active".into());
-        }
         self.quantizer_runtime.as_ref().map(|runtime| match runtime.status() {
             Ok(status) => status,
             Err(error) => {
@@ -302,7 +419,7 @@ impl Instrument {
     pub fn configure_quantizer(&mut self, config: crate::quantizer::QuantizerConfig) -> Result<(), String> {
         config.validate().map_err(str::to_string)?;
         if self.quantizer_config == config { return Ok(()); }
-        if !self.arpeggiator_enabled() { self.replace_quantizer(config)?; }
+        self.replace_quantizer(config)?;
         self.quantizer_config = config;
         Ok(())
     }
@@ -316,7 +433,34 @@ impl Instrument {
                 self.shared_midi.clone(), config, self.arp_config, origin,
             )?)
         } else { None };
-        self.midi_panic();
+        if self.arpeggiator_enabled() {
+            self.shared_midi.quantizer_suspend(true)?;
+            for player in 0..2 {
+                if let Err(error) = self.clear_drum_voices(player) {
+                    if let Err(resume) = self.shared_midi.quantizer_suspend(false) {
+                        return Err(format!("{error}; could not resume quantizer: {resume}"));
+                    }
+                    return Err(error);
+                }
+            }
+            if self.multiplayer.enabled && self.multiplayer.active_player.is_none() {
+                for player in 0..2 {
+                    self.with_player(player, |instrument| {
+                        for note in std::mem::take(&mut instrument.notes_on) {
+                            instrument.midi_port.note_off(note.pitch_value() as u8);
+                        }
+                    });
+                }
+            } else if cfg!(target_os = "linux") && !self.multiplayer.enabled {
+                self.sync_routed_notes(Default::default(), 127);
+            } else {
+                for note in std::mem::take(&mut self.notes_on) {
+                    self.midi_port.note_off(note.pitch_value() as u8);
+                }
+            }
+        } else {
+            self.midi_panic();
+        }
         self.arp_clock_input.detach_quantizer()?;
         self.shared_midi.set_quantizer(None)?;
         self.quantizer_runtime = None;
@@ -325,16 +469,14 @@ impl Instrument {
             self.shared_midi.set_quantizer(Some(runtime.sender()))?;
             self.quantizer_runtime = Some(runtime);
         }
+        if self.arpeggiator_enabled() { self.resync_arp_and_live_notes(); }
         Ok(())
     }
 
     pub(crate) fn arpeggiator_drone(&mut self, player: usize) -> Result<(), String> {
         let scheduler = self.arp_scheduler.as_ref().ok_or("Arpeggiator is disabled")?;
         let notes = scheduler.latch_drone(player)?;
-        if !self.multiplayer.enabled {
-            scheduler.clear_drone(1 - player)?;
-            self.routed_drones = Default::default();
-        }
+        if !self.multiplayer.enabled { self.routed_drones[player].clear(); }
         self.drone_notes.clear();
         for note in notes {
             let Some(pitch) = crate::music::MidiNotes::from_pitch_value(i32::from(note.pitch)) else { continue };
@@ -351,6 +493,7 @@ impl Instrument {
     pub(crate) fn clear_arpeggiator_drones(&mut self) {
         if let Some(scheduler) = &self.arp_scheduler {
             let players: &[usize] = match self.multiplayer.active_player {
+                Some(player) if self.arp_shared && self.arp_shared_owner != Some(player) => &[],
                 Some(0) => &[0], Some(1) => &[1], _ => &[0, 1],
             };
             for &player in players {
@@ -446,7 +589,7 @@ impl Instrument {
         }
         self.arp_config = config;
         self.arp_clock_input.configure_view(config)?;
-        if self.quantizer_config.enabled && !self.arpeggiator_enabled() {
+        if self.quantizer_config.enabled {
             self.replace_quantizer(self.quantizer_config)?;
         }
         self.arp_gate_values = [None; 2];
@@ -455,31 +598,11 @@ impl Instrument {
     }
 
     pub fn set_arpeggiator_enabled(&mut self, enabled: bool) -> Result<(), String> {
-        if self.arpeggiator_enabled() == enabled { return Ok(()); }
-        if enabled {
-            let scheduler = self.create_arpeggiator(self.arp_config)?;
-            if self.quantizer_runtime.is_some() {
-                self.replace_quantizer(crate::quantizer::QuantizerConfig {
-                    enabled: false, ..self.quantizer_config
-                })?;
-            }
-            if let Err(error) = self.replace_arpeggiator(scheduler, self.arp_config) {
-                if self.quantizer_config.enabled {
-                    if let Err(rollback) = self.replace_quantizer(self.quantizer_config) {
-                        return Err(format!("{error}; could not restore quantizer: {rollback}"));
-                    }
-                }
-                return Err(error);
-            }
-        } else {
-            self.midi_panic();
-            self.arp_clock_input.detach()?;
-            if let Some(scheduler) = self.arp_scheduler.take() { scheduler.stop()?; }
-            self.arp_held = Default::default();
-            self.arp_touch = [None; 2];
-            if self.quantizer_config.enabled { self.replace_quantizer(self.quantizer_config)?; }
-        }
-        Ok(())
+        let owner = (self.arp_shared && enabled).then_some(self.console.arp_player);
+        let players = if self.arp_shared {
+            std::array::from_fn(|player| owner == Some(player))
+        } else { [enabled; 2] };
+        self.set_arpeggiator_players(players, owner)
     }
 
     fn create_arpeggiator(&self, config: ArpeggiatorConfig) -> Result<Scheduler, String> {
@@ -536,6 +659,7 @@ impl Instrument {
 
     pub fn open_arpeggiator_editor(&mut self, player: usize) -> Result<(), String> {
         if player >= 2 { return Err("Invalid arpeggiator player".into()); }
+        let player = self.arp_shared_owner.unwrap_or(player);
         if self.arp_editor.is_some() { return Err("The arpeggiator editor is already open".into()); }
         let selected = match self.arp_pattern_ids[player] {
             Some(id) => Some(self.saved_patterns.iter().find(|pattern| pattern.id == id)
@@ -557,7 +681,7 @@ impl Instrument {
         self.set_arpeggiator_pattern(player, saved.pattern, true)?;
         self.arp_pattern_ids[player] = Some(saved.id);
         let context = self.enter_arpeggiator_context();
-        self.arp_editor = Some(ArpEditor { player, session, context });
+        self.arp_editor = Some(ArpEditor { player, session, context, pending_create: None });
         self.console.arp_player = player;
         if creating {
             self.console.events.push(crate::console::ConsoleEvent::SaveArpeggiator { resolve_transition: false });
@@ -626,11 +750,13 @@ impl Instrument {
     }
 
     pub fn arpeggiator_pattern_id(&self, player: usize) -> Option<u64> {
-        self.arp_pattern_ids.get(player).copied().flatten()
+        if player >= 2 { return None; }
+        self.arp_pattern_ids[self.arp_shared_owner.unwrap_or(player)]
     }
 
     pub fn saved_arpeggiator_selections(&self) -> [Option<u64>; 2] {
-        self.arp_pattern_ids.map(|id| id.filter(|id| self.saved_patterns.iter().any(|pattern| pattern.id == *id)))
+        self.arp_individual.as_ref().map_or(self.arp_pattern_ids, |(_, ids)| *ids)
+            .map(|id| id.filter(|id| self.saved_patterns.iter().any(|pattern| pattern.id == *id)))
     }
 
     pub fn restore_arpeggiator_selections(&mut self, ids: [Option<u64>; 2]) -> Result<(), String> {
@@ -642,12 +768,30 @@ impl Instrument {
             self.set_arpeggiator_pattern(player, patterns[player].unwrap_or_default(), true)?;
         }
         self.arp_pattern_ids = ids;
+        if self.arp_shared { self.arp_individual = Some((self.arp_patterns, ids)); }
         Ok(())
     }
 
     pub fn create_arpeggiator_pattern(&mut self, player: usize, name: String) -> Result<(), String> {
         if player >= 2 { return Err("Invalid arpeggiator player".into()); }
-        if self.arp_editor.is_some() { return Err("Close the current pattern editor first".into()); }
+        let player = self.arp_shared_owner.unwrap_or(player);
+        if let Some(editor) = &mut self.arp_editor {
+            if editor.session.pending().is_some() { return Err("A pattern save is already in progress".into()); }
+            let current = editor.session.editor().edit().pending_save();
+            let mut patterns = self.saved_patterns.clone();
+            if let Some(saved) = patterns.iter_mut().find(|saved| saved.id == current.id) {
+                *saved = current;
+            } else {
+                patterns.push(current);
+            }
+            let id = patterns.iter().map(|pattern| pattern.id).max().unwrap_or(0)
+                .checked_add(1).ok_or("No pattern IDs remain")?;
+            patterns.push(SavedPattern { id, name: name.clone(), pattern: Pattern::default() });
+            crate::arpeggiator::validate_patterns(&patterns)?;
+            editor.pending_create = Some(name);
+            self.request_arpeggiator_transition(EditorTransition::Create { player })?;
+            return Ok(());
+        }
         let id = self.saved_patterns.iter().map(|pattern| pattern.id).max().unwrap_or(0)
             .checked_add(1).ok_or("No pattern IDs remain")?;
         let saved = SavedPattern { id, name, pattern: Pattern::default() };
@@ -659,7 +803,7 @@ impl Instrument {
         self.set_arpeggiator_pattern(player, saved.pattern, true)?;
         self.arp_pattern_ids[player] = Some(saved.id);
         let context = self.enter_arpeggiator_context();
-        self.arp_editor = Some(ArpEditor { player, session, context });
+        self.arp_editor = Some(ArpEditor { player, session, context, pending_create: None });
         self.console.arp_player = player;
         self.console.events.push(crate::console::ConsoleEvent::SaveArpeggiator { resolve_transition: false });
         Ok(())
@@ -669,6 +813,7 @@ impl Instrument {
         let saved = self.saved_patterns.iter().find(|pattern| pattern.id == id)
             .ok_or("Selected arpeggiator pattern no longer exists")?.clone();
         if player >= 2 { return Err("Invalid arpeggiator player".into()); }
+        let player = self.arp_shared_owner.unwrap_or(player);
         if self.arp_editor.is_some() {
             return self.request_arpeggiator_transition(EditorTransition::Select { player, pattern_id: id });
         }
@@ -772,11 +917,29 @@ impl Instrument {
                     .unwrap_or_else(|| self.enter_arpeggiator_context());
                 self.set_arpeggiator_pattern(player, saved.pattern, true)?;
                 self.arp_pattern_ids[player] = Some(pattern_id);
-                self.arp_editor = Some(ArpEditor { player, session, context });
+                self.arp_editor = Some(ArpEditor { player, session, context, pending_create: None });
                 self.console.arp_player = player;
                 self.console.arp_pattern_cursor = self.saved_patterns.iter()
                     .position(|pattern| pattern.id == pattern_id).expect("selected pattern");
                 self.console.events.push(crate::console::ConsoleEvent::SettingsChanged);
+            }
+            EditorTransition::Create { player } => {
+                let name = self.arp_editor.as_mut().and_then(|editor| editor.pending_create.take())
+                    .ok_or("New pattern name is missing")?;
+                let id = self.saved_patterns.iter().map(|pattern| pattern.id).max().unwrap_or(0)
+                    .checked_add(1).ok_or("No pattern IDs remain")?;
+                let saved = SavedPattern { id, name, pattern: Pattern::default() };
+                let mut patterns = self.saved_patterns.clone();
+                patterns.push(saved.clone());
+                crate::arpeggiator::validate_patterns(&patterns)?;
+                let session = EditorSession::new(PatternEditor::new(PatternEdit::new(saved.clone())?), true);
+                let context = self.arp_editor.as_ref().ok_or("The arpeggiator editor is not open")?.context;
+                self.midi_panic();
+                self.set_arpeggiator_pattern(player, saved.pattern, true)?;
+                self.arp_pattern_ids[player] = Some(id);
+                self.arp_editor = Some(ArpEditor { player, session, context, pending_create: None });
+                self.console.arp_player = player;
+                self.console.events.push(crate::console::ConsoleEvent::SaveArpeggiator { resolve_transition: false });
             }
         }
         Ok(())

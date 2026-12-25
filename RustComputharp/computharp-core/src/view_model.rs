@@ -120,6 +120,7 @@ pub struct KeyView {
     pub is_active_key: bool,
     pub is_drone: bool,
     pub arp_cell: Option<ArpeggiatorCell>,
+    pub drum_label: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

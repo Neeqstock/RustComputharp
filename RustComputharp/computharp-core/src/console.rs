@@ -106,6 +106,7 @@ pub enum ConsoleScreen {
     NumpadRouting,
     NumpadSwap,
     NumpadCards,
+    Drums,
     ResetConfirm,
 }
 
@@ -120,6 +121,7 @@ impl ConsoleScreen {
             Self::NumpadRouting => Some((Self::Keyboard, 8)),
             Self::NumpadSwap => Some((Self::NumpadRouting, 8)),
             Self::NumpadCards => Some((Self::Keyboard, 9)),
+            Self::Drums => Some((Self::Keyboard, 10)),
             Self::RowOffsets => Some((Self::Music, 5)),
             Self::Arpeggiator => Some((Self::Music, 7)),
             Self::ArpeggiatorSettings => Some((Self::Arpeggiator, 8)),
@@ -143,6 +145,7 @@ impl ConsoleScreen {
             Self::NumpadRouting => "Numpad routing & look",
             Self::NumpadSwap => "Swap card keys",
             Self::NumpadCards => "Keypad cards",
+            Self::Drums => "Drum layouts",
             Self::RowOffsets => "Row offsets",
             Self::Arpeggiator => "Arpeggiator",
             Self::ArpeggiatorSettings => "Gate and notes",
@@ -166,6 +169,7 @@ impl ConsoleScreen {
             Self::NumpadRouting => "numpad routing & look",
             Self::NumpadSwap => "swap card keys",
             Self::NumpadCards => "keypad cards",
+            Self::Drums => "drum layouts",
             Self::RowOffsets => "row offsets",
             Self::Arpeggiator => "arpeggiator",
             Self::ArpeggiatorSettings => "gate and notes",
@@ -226,6 +230,11 @@ pub enum EditKey {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EditPurpose {
     MidiBank { player: usize, origin_active: bool },
+    DrumNote { player: usize, key: u16, origin_active: bool },
+    DrumLabel { player: usize, key: u16, note: Option<u8>, origin_active: bool },
+    DrumCreate,
+    DrumDuplicate,
+    DrumRename,
     LayoutSave,
     ArpCreate,
     ArpRename,
@@ -319,6 +328,7 @@ enum Row {
     RowOffsetsMenu,
     ArpMenu,
     ArpEnabled,
+    ArpScope,
     ArpTempo,
     ArpSubdivision,
     ArpGate,
@@ -387,6 +397,14 @@ enum Row {
     NumpadOffSource,
     NumpadChannel,
     NumpadOutput,
+    DrumOutput,
+    DrumMenu,
+    DrumPick,
+    DrumActivate,
+    DrumCreate,
+    DrumDuplicate,
+    DrumRename,
+    DrumDelete,
     NumpadName,
     NumpadColor,
     NumpadRgb,
@@ -458,6 +476,7 @@ pub struct ConsoleState {
     numpad_digit: usize,
     numpad_fixed: bool,
     card_index: usize,
+    drum_index: usize,
     surface_card_index: usize,
     bank_index: usize,
     mapping_editor: Option<MappingEditorState>,
@@ -663,8 +682,9 @@ impl Instrument {
         self.console.edit.is_some()
     }
 
-    pub fn midi_bank_prompt_open(&self) -> bool {
-        self.console.edit.as_ref().is_some_and(|edit| matches!(edit.purpose, EditPurpose::MidiBank { .. }))
+    pub fn transient_prompt_open(&self) -> bool {
+        self.console.edit.as_ref().is_some_and(|edit| matches!(edit.purpose,
+            EditPurpose::MidiBank { .. } | EditPurpose::DrumNote { .. } | EditPurpose::DrumLabel { .. }))
     }
 
     pub(crate) fn open_midi_bank_prompt(&mut self, player: usize) {
@@ -674,17 +694,27 @@ impl Instrument {
         self.console.edit = Some(TextEdit::new(EditPurpose::MidiBank { player, origin_active }, None, String::new()));
     }
 
+    pub(crate) fn open_drum_key_prompt(&mut self, player: usize, key: u16) {
+        let origin_active = self.console.active;
+        let binding = self.drum_library.layout(self.drum_library.selected[player])
+            .and_then(|layout| layout.key(key));
+        let value = binding.and_then(|binding| binding.note).map_or_else(String::new, |note| note.to_string());
+        self.set_console_active(true);
+        self.console.message = None;
+        self.console.edit = Some(TextEdit::new(EditPurpose::DrumNote { player, key, origin_active }, None, value));
+    }
+
     /// Feeds typed text to the open prompt; ignored when no prompt is open.
     pub fn console_edit_key(&mut self, key: EditKey) {
         let Some(edit) = &mut self.console.edit else { return };
         match key {
             EditKey::Char(c) => {
                 let is_path = matches!(edit.purpose, EditPurpose::ImportFile | EditPurpose::ExportFile);
-                let allowed = if matches!(edit.purpose, EditPurpose::MidiBank { .. }) {
+                let allowed = if matches!(edit.purpose, EditPurpose::MidiBank { .. } | EditPurpose::DrumNote { .. }) {
                     c.is_ascii_digit()
                 } else if edit.purpose == EditPurpose::NumpadRgb {
                     c.is_ascii_hexdigit()
-                } else if is_path || matches!(edit.purpose, EditPurpose::ArpRename | EditPurpose::NumpadName | EditPurpose::CardCreate | EditPurpose::CardDuplicate | EditPurpose::CardRename | EditPurpose::SurfaceCardRename | EditPurpose::MappingBankCreate | EditPurpose::MappingBankRename) {
+                } else if is_path || matches!(edit.purpose, EditPurpose::ArpRename | EditPurpose::NumpadName | EditPurpose::CardCreate | EditPurpose::CardDuplicate | EditPurpose::CardRename | EditPurpose::SurfaceCardRename | EditPurpose::MappingBankCreate | EditPurpose::MappingBankRename | EditPurpose::DrumLabel { .. }) {
                     !c.is_control()
                 } else {
                     c.is_alphanumeric() || matches!(c, ' ' | '-' | '_')
@@ -714,9 +744,11 @@ impl Instrument {
                 }
             }
             EditKey::Cancel => {
-                let origin = if let EditPurpose::MidiBank { origin_active, .. } = edit.purpose {
-                    Some(origin_active)
-                } else { None };
+                let origin = match edit.purpose {
+                    EditPurpose::MidiBank { origin_active, .. } | EditPurpose::DrumNote { origin_active, .. }
+                    | EditPurpose::DrumLabel { origin_active, .. } => Some(origin_active),
+                    _ => None,
+                };
                 self.console.edit = None;
                 if let Some(active) = origin {
                     self.console.message = None;
@@ -734,6 +766,74 @@ impl Instrument {
                             self.set_console_active(origin_active);
                         }
                         None => self.console.message = Some("Enter a MIDI bank number from 0 to 127".into()),
+                    }
+                    return;
+                }
+                if let EditPurpose::DrumNote { player, key, origin_active } = purpose {
+                    let note = if value.is_empty() { None } else {
+                        match value.parse::<u8>().ok().filter(|note| *note <= 127) {
+                            Some(note) => Some(note),
+                            None => {
+                                self.console.message = Some("Enter a MIDI note from 0 to 127, or leave blank to disable".into());
+                                return;
+                            }
+                        }
+                    };
+                    let label = self.drum_library.layout(self.drum_library.selected[player])
+                        .and_then(|layout| layout.key(key)).map_or_else(String::new, |binding| binding.label.clone());
+                    self.console.message = None;
+                    self.console.edit = Some(TextEdit::new(EditPurpose::DrumLabel { player, key, note, origin_active }, None, label));
+                    return;
+                }
+                if let EditPurpose::DrumLabel { player, key, note, origin_active } = purpose {
+                    let mut library = self.drum_library.clone();
+                    let id = library.selected[player];
+                    let layout = library.layouts.iter_mut().find(|layout| layout.id == id).expect("validated drum layout");
+                    if let Some(binding) = layout.keys.iter_mut().find(|binding| binding.key_code == key) {
+                        binding.note = note;
+                        binding.label = value;
+                    } else {
+                        layout.keys.push(crate::drums::DrumKey { key_code: key, note, label: value });
+                    }
+                    match self.configure_drum_library(library) {
+                        Ok(()) => {
+                            self.console.edit = None;
+                            self.console.message = None;
+                            self.console.events.push(ConsoleEvent::SettingsChanged);
+                            self.set_console_active(origin_active);
+                        }
+                        Err(error) => self.console.message = Some(error),
+                    }
+                    return;
+                }
+                if matches!(purpose, EditPurpose::DrumCreate | EditPurpose::DrumDuplicate | EditPurpose::DrumRename) {
+                    let mut library = self.drum_library.clone();
+                    let name = value.trim().to_string();
+                    let index = self.console.drum_index;
+                    let result = if purpose == EditPurpose::DrumRename {
+                        match library.layouts.get_mut(index) {
+                            Some(layout) => { layout.name = name; Ok(index) }
+                            None => Err("No drum layout selected".into()),
+                        }
+                    } else {
+                        let next = library.layouts.iter().map(|layout| layout.id).max().unwrap_or(0).checked_add(1)
+                            .ok_or_else(|| "No drum layout IDs available".to_string());
+                        next.and_then(|id| {
+                            let keys = if purpose == EditPurpose::DrumDuplicate {
+                                library.layouts.get(index).ok_or("No drum layout selected")?.keys.clone()
+                            } else { Vec::new() };
+                            library.layouts.push(crate::drums::DrumLayout { id, name, keys });
+                            Ok(library.layouts.len() - 1)
+                        })
+                    };
+                    match result.and_then(|index| self.configure_drum_library(library).map(|()| index)) {
+                        Ok(index) => {
+                            self.console.drum_index = index;
+                            self.console.edit = None;
+                            self.console.message = None;
+                            self.console.events.push(ConsoleEvent::SettingsChanged);
+                        }
+                        Err(error) => self.console.message = Some(error),
                     }
                     return;
                 }
@@ -905,7 +1005,7 @@ impl Instrument {
             ConsoleScreen::Arpeggiator => vec![Row::ArpEnabled, Row::ClockMenu, Row::ArpSubdivision,
                 Row::ArpGate, Row::ArpPlayer, Row::ArpPattern, Row::ArpEdit, Row::ArpCreate, Row::ArpSettingsMenu,
                 Row::ArpRename],
-            ConsoleScreen::ArpeggiatorSettings => vec![Row::ArpPlayer, Row::ArpGateSource, Row::ArpNoteMode],
+            ConsoleScreen::ArpeggiatorSettings => vec![Row::ArpPlayer, Row::ArpGateSource, Row::ArpNoteMode, Row::ArpScope],
             ConsoleScreen::Clock => vec![Row::ArpClockSource, Row::ArpTempo, Row::ClockNumerator,
                 Row::ClockDenominator, Row::ArpClockInput, Row::ArpClockRefresh, Row::ClockOutput],
             ConsoleScreen::Quantizer => vec![Row::QuantizerEnabled, Row::QuantizerSubdivision, Row::QuantizerRelease],
@@ -915,6 +1015,7 @@ impl Instrument {
                 Row::NumpadMenu,
                 Row::NumpadRoutingMenu,
                 Row::NumpadCardsMenu,
+                Row::DrumMenu,
             ],
             ConsoleScreen::Appearance => vec![Row::BackgroundTransparency, Row::ScreenTransparency,
                 Row::KeyTransparency, Row::ColoredKeyTransparency, Row::TransparencyEnabled, Row::WoodBorder, Row::WoodPlank],
@@ -930,11 +1031,13 @@ impl Instrument {
             ConsoleScreen::NumpadCcBehavior => vec![Row::NumpadToggle, Row::NumpadSendOn, Row::NumpadSendOff],
             ConsoleScreen::NumpadRouting => vec![Row::NumpadPlayer, Row::NumpadChannel, Row::NumpadOutput,
                 Row::NumpadDigit, Row::NumpadName, Row::NumpadColor, Row::NumpadRgb, Row::NumpadScope,
-                Row::NumpadSwapMenu],
+                Row::NumpadSwapMenu, Row::DrumOutput],
             ConsoleScreen::NumpadSwap => vec![Row::NumpadSwapTarget, Row::NumpadSwapConfirm],
             ConsoleScreen::NumpadCards => vec![Row::CardPick, Row::CardActivate, Row::CardCreate,
                 Row::CardDuplicate, Row::CardRename, Row::CardDelete, Row::CardMoveUp,
                 Row::CardMoveDown, Row::CardAssign],
+            ConsoleScreen::Drums => vec![Row::NumpadPlayer, Row::DrumPick, Row::DrumActivate,
+                Row::DrumCreate, Row::DrumDuplicate, Row::DrumRename, Row::DrumDelete, Row::DrumOutput],
             ConsoleScreen::SurfaceCards => vec![Row::SurfacePick, Row::SurfaceCreate, Row::SurfaceDuplicate,
                 Row::SurfaceRename, Row::SurfaceDelete, Row::SurfaceMoveUp, Row::SurfaceMoveDown,
                 Row::SurfaceEdit, Row::MappingSource],
@@ -1371,11 +1474,7 @@ impl Instrument {
                     }
                 }
                 Some(Row::ArpCreate) => {
-                    if self.arpeggiator_editor_open() {
-                        self.console.message = Some("Close the current pattern editor first".into());
-                    } else {
-                        self.console.edit = Some(TextEdit::new(EditPurpose::ArpCreate, None, String::new()));
-                    }
+                    self.console.edit = Some(TextEdit::new(EditPurpose::ArpCreate, None, String::new()));
                 }
                 Some(Row::ArpRename) => {
                     let player = self.arpeggiator_editor_view().map_or(self.console.arp_player, |editor| editor.player);
@@ -1511,6 +1610,53 @@ impl Instrument {
                 Some(Row::MultiplayerMenu) => self.console_go(ConsoleScreen::Multiplayer, 0),
                 Some(Row::NumpadMenu) => self.console_go(ConsoleScreen::Numpad, 0),
                 Some(Row::NumpadCardsMenu) => self.console_go(ConsoleScreen::NumpadCards, 0),
+                Some(Row::DrumMenu) => self.console_go(ConsoleScreen::Drums, 0),
+                Some(Row::DrumActivate) => {
+                    if let Some(layout) = self.drum_library.layouts.get(self.console.drum_index) {
+                        let mut library = self.drum_library.clone();
+                        library.selected[self.console.numpad_player] = layout.id;
+                        match self.configure_drum_library(library) {
+                            Ok(()) => { self.console.message = None; self.console.events.push(ConsoleEvent::SettingsChanged); }
+                            Err(error) => self.console.message = Some(error),
+                        }
+                    }
+                }
+                Some(row @ (Row::DrumCreate | Row::DrumDuplicate | Row::DrumRename)) => {
+                    let layout = self.drum_library.layouts.get(self.console.drum_index);
+                    let purpose = match row {
+                        Row::DrumCreate => EditPurpose::DrumCreate,
+                        Row::DrumDuplicate => EditPurpose::DrumDuplicate,
+                        _ => EditPurpose::DrumRename,
+                    };
+                    let value = match row {
+                        Row::DrumCreate => String::new(),
+                        Row::DrumDuplicate => layout.map_or_else(String::new, |layout| format!("{} copy", layout.name)),
+                        _ => layout.map_or_else(String::new, |layout| layout.name.clone()),
+                    };
+                    self.console.edit = Some(TextEdit::new(purpose, None, value));
+                }
+                Some(Row::DrumDelete) => {
+                    if let Some(layout) = self.drum_library.layouts.get(self.console.drum_index) {
+                        if self.drum_library.selected.contains(&layout.id) {
+                            self.console.message = Some("Cannot delete a layout selected by a keyboard".into());
+                        } else if !self.console.confirm_delete {
+                            self.console.confirm_delete = true;
+                            self.console.message = Some(format!("Press Enter again to delete '{}'", layout.name));
+                        } else {
+                            let mut library = self.drum_library.clone();
+                            library.layouts.remove(self.console.drum_index);
+                            match self.configure_drum_library(library) {
+                                Ok(()) => {
+                                    self.console.drum_index = self.console.drum_index.min(self.drum_library.layouts.len() - 1);
+                                    self.console.confirm_delete = false;
+                                    self.console.message = None;
+                                    self.console.events.push(ConsoleEvent::SettingsChanged);
+                                }
+                                Err(error) => self.console.message = Some(error),
+                            }
+                        }
+                    }
+                }
                 Some(Row::NumpadCcBehaviorMenu) => self.console_go(ConsoleScreen::NumpadCcBehavior, 0),
                 Some(Row::NumpadRoutingMenu) => self.console_go(ConsoleScreen::NumpadRouting, 0),
                 Some(Row::NumpadSwapMenu) => {
@@ -1589,12 +1735,12 @@ impl Instrument {
                     | Row::CardPick | Row::NumpadSwapTarget | Row::NumpadScope | Row::NumpadPlayer | Row::NumpadDigit | Row::NumpadKind
                     | Row::NumpadToggle | Row::NumpadOnSource | Row::NumpadOffSource
                     | Row::NumpadSendOn | Row::NumpadSendOff
-                    | Row::NumpadChannel | Row::NumpadOutput) => { self.console_adjust(1); }
+                    | Row::NumpadChannel | Row::NumpadOutput | Row::DrumOutput | Row::DrumPick) => { self.console_adjust(1); }
                 Some(Row::NumpadColor) => { self.console_adjust(1); }
                 Some(Row::MultiplayerEnabled | Row::PlayerOneMode | Row::PlayerTwoMode) => {
                     self.console_adjust(1);
                 }
-                Some(Row::ArpEnabled | Row::ArpPlayer | Row::ArpGateSource | Row::ArpNoteMode | Row::ArpClockSource
+                Some(Row::ArpEnabled | Row::ArpPlayer | Row::ArpGateSource | Row::ArpNoteMode | Row::ArpScope | Row::ArpClockSource
                     | Row::ClockNumerator | Row::ClockDenominator) => { self.console_adjust(1); }
                 Some(Row::QuantizerEnabled | Row::QuantizerRelease) => { self.console_adjust(1); }
                 Some(Row::XOutput | Row::MappingSource | Row::InvertX | Row::InvertY | Row::Layout | Row::KeyLabels | Row::KeyAlignment
@@ -1671,10 +1817,21 @@ impl Instrument {
                 true
             }
             Row::ArpEnabled => {
-                if let Err(error) = self.set_arpeggiator_enabled(!self.arpeggiator_enabled()) {
+                let player = self.console.arp_player;
+                let enabled = if self.arpeggiator_shared() { self.arpeggiator_shared_owner().is_none() }
+                    else { !self.arpeggiator_players()[player] };
+                if let Err(error) = self.set_arpeggiator_player_enabled(player, enabled) {
                     self.console.message = Some(error);
                 } else {
                     self.console.message = None;
+                    self.console.events.push(ConsoleEvent::SettingsChanged);
+                }
+                true
+            }
+            Row::ArpScope => {
+                match self.set_arpeggiator_shared(!self.arpeggiator_shared()) {
+                    Ok(()) => { self.console.message = None; self.console.events.push(ConsoleEvent::SettingsChanged); }
+                    Err(error) => self.console.message = Some(error),
                 }
                 true
             }
@@ -1832,6 +1989,29 @@ impl Instrument {
                     }
                     Err(error) => self.console.message = Some(error),
                 }
+                true
+            }
+            Row::DrumOutput => {
+                let player = self.console.numpad_player;
+                let choices = self.drum_output_choices();
+                let outputs = self.drum_outputs();
+                let current = outputs[player].as_ref()
+                    .and_then(|name| choices.iter().position(|choice| choice == name))
+                    .map_or(0, |index| index + 1);
+                let next = (current as i32 + sign).rem_euclid((choices.len() + 1) as i32) as usize;
+                let destination = (next != 0).then(|| choices[next - 1].clone());
+                match self.set_drum_output(player, destination) {
+                    Ok(()) => {
+                        self.console.message = None;
+                        self.console.events.push(ConsoleEvent::SettingsChanged);
+                    }
+                    Err(error) => self.console.message = Some(error),
+                }
+                true
+            }
+            Row::DrumPick => {
+                self.console.drum_index = (self.console.drum_index as i32 + sign)
+                    .rem_euclid(self.drum_library.layouts.len() as i32) as usize;
                 true
             }
             Row::NumpadColor => {
@@ -2334,7 +2514,9 @@ impl Instrument {
             Row::BankActivate | Row::BankCreate | Row::BankRename | Row::MultitouchInputMenu | Row::SurfaceCardsMenu | Row::SurfaceCreate | Row::SurfaceDuplicate | Row::SurfaceRename | Row::SurfaceDelete
             | Row::SurfaceMoveUp | Row::SurfaceMoveDown | Row::SurfaceEdit
             | Row::ArpMenu | Row::QuantizerMenu | Row::ClockMenu | Row::ArpEdit | Row::ArpCreate | Row::ArpRename | Row::ArpSettingsMenu | Row::ArpClockRefresh | Row::RowOffsetsMenu | Row::ResetRowOffsets | Row::NumpadMenu | Row::NumpadCcBehaviorMenu | Row::NumpadRoutingMenu | Row::NumpadSwapMenu | Row::NumpadSwapConfirm | Row::NumpadCardsMenu | Row::CardActivate | Row::CardCreate | Row::CardDuplicate | Row::CardRename | Row::CardDelete | Row::CardMoveUp | Row::CardMoveDown | Row::CardAssign | Row::NumpadName | Row::NumpadRgb | Row::MultiplayerMenu | Row::MappingLoad | Row::MappingSaveAs | Row::MappingDuplicate | Row::MappingRename
-            | Row::MappingDelete | Row::MappingImport | Row::MappingExport => false,
+            | Row::MappingDelete | Row::MappingImport | Row::MappingExport
+            | Row::DrumMenu | Row::DrumActivate | Row::DrumCreate | Row::DrumDuplicate
+            | Row::DrumRename | Row::DrumDelete => false,
             Row::ClockOutput | Row::LayoutSave | Row::Refresh | Row::Disconnect | Row::ApplyInput
             | Row::ResetInput | Row::LearnX | Row::LearnY | Row::LearnFingers | Row::LearnDistance | Row::LearnArea => false,
         }
@@ -2505,7 +2687,13 @@ impl Instrument {
                     Row::QuantizerEnabled => entry("Quantizer", Some(if self.quantizer_config().enabled { "on" } else { "off" }.into()), true, false),
                     Row::QuantizerSubdivision => entry("Grid", Some(format!("1/{}", self.quantizer_config().subdivision)), true, false),
                     Row::QuantizerRelease => entry("Quantize release", Some(if self.quantizer_config().quantize_release { "on" } else { "off" }.into()), true, false),
-                    Row::ArpEnabled => entry("Arpeggiator", Some(if self.arpeggiator_enabled() { "on" } else { "off" }.into()), true, false),
+                    Row::ArpEnabled => entry("Arpeggiator", Some(if self.arpeggiator_shared() {
+                        self.arpeggiator_shared_owner().map_or_else(|| "off".into(), |owner| format!("shared KB{}", owner + 1))
+                    } else { format!("KB{} {}", self.console.arp_player + 1,
+                        if self.arpeggiator_players()[self.console.arp_player] { "on" } else { "off" }) }), true, false),
+                    Row::ArpScope => entry("Arpeggiator scope", Some(if self.arpeggiator_shared() {
+                        "Shared".into()
+                    } else { "Individual".into() }), true, false),
                     Row::ArpTempo => entry("Internal tempo", Some(format!("{} BPM", self.arpeggiator_config().bpm)),
                         self.arpeggiator_config().clock == crate::arpeggiator::ClockSource::Internal, false),
                     Row::ArpSubdivision => entry("Subdivision", Some(format!("1/{}", self.arpeggiator_config().subdivision)), true, false),
@@ -2610,6 +2798,18 @@ impl Instrument {
                             .unwrap_or_else(|| format!("Follow KB{}", self.console.numpad_player + 1)) }
                             else { self.numpad_routes()[self.console.numpad_player].destination
                                 .clone().unwrap_or_else(|| "Keyboard".into()) }), true, false),
+                    Row::DrumOutput => entry("Drums output", Some(self.drum_outputs()[self.console.numpad_player]
+                        .clone().unwrap_or_else(|| if cfg!(target_os = "linux") {
+                            format!("Drums KB{}", self.console.numpad_player + 1)
+                        } else { "Disconnected".into() })), true, false),
+                    Row::DrumMenu => entry("Drum layouts", None, false, false),
+                    Row::DrumPick => entry("Layout", self.drum_library.layouts.get(self.console.drum_index)
+                        .map(|layout| layout.name.clone()), true, false),
+                    Row::DrumActivate => entry("Select for keyboard", None, false, false),
+                    Row::DrumCreate => entry("New blank layout", None, false, false),
+                    Row::DrumDuplicate => entry("Duplicate layout", None, false, false),
+                    Row::DrumRename => entry("Rename layout", None, false, false),
+                    Row::DrumDelete => entry("Delete layout", None, false, false),
                     Row::NumpadName | Row::NumpadColor | Row::NumpadRgb => {
                         let appearance = self.numpad_appearance();
                         let pad = &appearance[self.console.numpad_player][self.console.numpad_digit];
@@ -2775,6 +2975,11 @@ impl Instrument {
             edit: self.console.edit.as_ref().map(|edit| (match edit.purpose {
                 EditPurpose::MidiBank { player: 0, .. } => "KB1 MIDI bank (0-127)",
                 EditPurpose::MidiBank { .. } => "KB2 MIDI bank (0-127)",
+                EditPurpose::DrumNote { .. } => "Drum note 0-127 (blank = disabled)",
+                EditPurpose::DrumLabel { .. } => "Drum label (blank = note number)",
+                EditPurpose::DrumCreate => "new drum layout name",
+                EditPurpose::DrumDuplicate => "duplicate drum layout as",
+                EditPurpose::DrumRename => "rename drum layout",
                 EditPurpose::SaveAs => "save as",
                 EditPurpose::LayoutSave => "save H/V layout as",
                 EditPurpose::ArpCreate => "new pattern name",
@@ -2792,7 +2997,8 @@ impl Instrument {
                 EditPurpose::CardRename => "rename card",
                 EditPurpose::SurfaceCardRename => "rename surface card",
             }.to_string(), edit.value.clone())),
-            edit_digits_only: self.console.edit.as_ref().is_some_and(|edit| matches!(edit.purpose, EditPurpose::MidiBank { .. })),
+            edit_digits_only: self.console.edit.as_ref().is_some_and(|edit| matches!(edit.purpose,
+                EditPurpose::MidiBank { .. } | EditPurpose::DrumNote { .. })),
             edit_cursor: self.console.edit.as_ref().map(|edit| edit.cursor),
             preview: self.console_preview(),
             numpad_card_names: self.numpad_deck().selected.map(|id| self.numpad_deck().cards.iter()
@@ -3016,6 +3222,7 @@ impl Row {
             Self::Layout => "Layout preset", Self::HRule => "H rule", Self::VRule => "V rule",
             Self::LayoutSave => "Save H/V layout",
             Self::ArpMenu | Self::ArpEnabled => "Arpeggiator",
+            Self::ArpScope => "Arpeggiator scope",
             Self::ArpTempo => "Tempo", Self::ArpSubdivision => "Subdivision",
             Self::ArpGate => "Gate", Self::ArpPlayer => "Editor player",
             Self::ArpPattern => "Select saved pattern", Self::ArpEdit => "Open editor",
@@ -3057,6 +3264,11 @@ impl Row {
             Self::NumpadSendOn => "Send on press", Self::NumpadSendOff => "Send on release",
             Self::NumpadOnSource => "On source", Self::NumpadOffSource => "Off source",
             Self::NumpadChannel => "MIDI channel", Self::NumpadOutput => "MIDI output",
+            Self::DrumOutput => "Drums output",
+            Self::DrumMenu => "Drum layouts", Self::DrumPick => "Layout",
+            Self::DrumActivate => "Select for keyboard", Self::DrumCreate => "New blank layout",
+            Self::DrumDuplicate => "Duplicate layout", Self::DrumRename => "Rename layout",
+            Self::DrumDelete => "Delete layout",
             Self::NumpadName => "Key name", Self::NumpadColor => "Key color", Self::NumpadRgb => "Custom RGB",
             Self::NumpadCardsMenu => "Keypad cards", Self::NumpadScope => "Editor",
             Self::CardPick => "Card", Self::CardActivate => "Activate / edit card",
@@ -3211,6 +3423,18 @@ mod tests {
         tap_editor_key(&mut instrument, 0x6B);
         editor_key(&mut instrument, 0x5D, Up);
         assert_eq!(instrument.scale_selection(), initial);
+    }
+
+    #[test]
+    fn creating_pattern_in_editor_rejects_duplicate_name_without_losing_edit() {
+        let mut instrument = Instrument::new(Box::new(SilentMidi));
+        instrument.create_arpeggiator_pattern(0, "Original".into()).unwrap();
+        instrument.arpeggiator_editor_key(0, 0x58, true).unwrap();
+        instrument.arpeggiator_editor_key(0, 0x58, false).unwrap();
+        assert!(instrument.create_arpeggiator_pattern(0, "original".into()).is_err());
+        assert_eq!(instrument.arpeggiator_editor_view().unwrap().name, "Original");
+        assert_eq!(instrument.arpeggiator_pattern(0).unwrap().get(0, 1), Some(true));
+        assert!(instrument.arpeggiator_editor_pending().is_none());
     }
 
     #[test]
@@ -3883,7 +4107,7 @@ mod tests {
         instrument.console_input(ConsoleKey::Digit(8));
         instrument.console_input(ConsoleKey::Digit(9));
         assert_eq!(instrument.console.screen, ConsoleScreen::ArpeggiatorSettings);
-        assert_eq!(instrument.console_view().entries.len(), 3);
+        assert_eq!(instrument.console_view().entries.len(), 4);
         instrument.console_input(ConsoleKey::Digit(1));
         instrument.console_input(ConsoleKey::Digit(2));
         assert_eq!(instrument.arpeggiator_gate_sources()[1], crate::arpeggiator::GateSource::X);
@@ -4142,21 +4366,21 @@ mod tests {
     }
 
     #[test]
-    fn menu_d_toggles_only_originating_player_once() {
+    fn menu_x_toggles_only_originating_player_once() {
         let mut instrument = Instrument::new(Box::new(SilentMidi));
         instrument.primary_keyboard.raw_device_name = Some("keyboard".into());
         instrument.secondary_keyboard.raw_device_name = Some("keyboard2".into());
         use crate::KeyPressState::{Down, Up};
         instrument.process_key_event("keyboard2", 0x5D, Down);
-        instrument.process_key_event("keyboard2", 0x44, Down);
-        instrument.process_key_event("keyboard2", 0x44, Down);
+        instrument.process_key_event("keyboard2", 0x58, Down);
+        instrument.process_key_event("keyboard2", 0x58, Down);
         assert_eq!(instrument.multitouch_enabled(), [true, false]);
         assert_eq!(instrument.console_view().preview.title, "KB2 MULTITOUCH");
-        instrument.process_key_event("keyboard2", 0x44, Up);
+        instrument.process_key_event("keyboard2", 0x58, Up);
         instrument.process_key_event("keyboard2", 0x5D, Up);
         instrument.process_key_event("keyboard", 0x5D, Down);
-        instrument.process_key_event("keyboard", 0x44, Down);
-        instrument.process_key_event("keyboard", 0x44, Up);
+        instrument.process_key_event("keyboard", 0x58, Down);
+        instrument.process_key_event("keyboard", 0x58, Up);
         instrument.process_key_event("keyboard", 0x5D, Up);
         assert_eq!(instrument.multitouch_enabled(), [false, false]);
     }
@@ -4182,8 +4406,8 @@ mod tests {
 
         use crate::KeyPressState::{Down, Up};
         instrument.process_key_event("keyboard", 0x5D, Down);
-        instrument.process_key_event("keyboard", 0x44, Down);
-        instrument.process_key_event("keyboard", 0x44, Up);
+        instrument.process_key_event("keyboard", 0x58, Down);
+        instrument.process_key_event("keyboard", 0x58, Up);
         instrument.process_key_event("keyboard", 0x5D, Up);
         assert_eq!(instrument.multitouch_enabled(), [true, true]);
         assert_eq!(instrument.console_view().entries[7].value.as_deref(), Some("on"));

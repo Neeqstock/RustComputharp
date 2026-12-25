@@ -45,14 +45,20 @@ repository or stage the ignored reference files.
 - The saved Touchpad/PMP swap exchanges mapping roles only in singleplayer;
   physical parsers, axis inversions, input plots and MIDI port selections stay
   physical. Multiplayer ignores the preference without clearing it.
-- Menu (Apps) + I/M/A/Q selects Instrument/Mapping/Arpeggiator/Clock.
-  Menu + F/W/D/T/B controls fullscreen/frame/multitouch/transparency/background
+- Menu (Apps) + I/M/A/C selects Instrument/Mapping/Arpeggiator/Clock;
+  Menu + Q toggles the live quantizer and Menu + D toggles Drums per keyboard.
+  Menu + F/W/X/T/B controls fullscreen/frame/multitouch/transparency/background
   capture. Modifiers belong to the originating keyboard. Do not revive AltGr
   view shortcuts, F11/F12 aliases or the former SEL window/capture bindings.
   Mapping bank shortcuts display Map > / Map <, not MIDI Bank labels.
 - Optional multiplayer routes KB1/touchpad and KB2/PMP to distinct MIDI
   outputs and channels and independent play modes, modifiers, drones and note state.
   Scale and H/V remain shared.
+- Drums uses a shared library of per-key MIDI layouts with independent KB1/KB2
+  selections and outputs. Preserve the active play mode's gate and velocity,
+  bypass the arpeggiator, and quantize drum events when enabled. Global arp
+  combines melodic keys and routes through the activating keyboard; individual
+  arp and live quantization can run concurrently.
 - Linux multiplayer exposes two named virtual ALSA MIDI outputs; Windows uses
   two existing destinations. Route delayed controller messages by their
   originating player, and silence old outputs before changing routing.

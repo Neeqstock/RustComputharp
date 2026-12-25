@@ -21,7 +21,7 @@ pub struct OutputGuard {
     pending: Vec<Option<i16>>,
     numpad_pending: [Option<(ControlSource, u8, u8, u8, Option<(usize, bool)>)>; 2 * crate::numpad::NUMPAD_KEYS],
     values: Vec<Option<i16>>,
-    surface_streams: Vec<(ControlSource, OutputDestination, bool, ControlSource)>,
+    surface_streams: Vec<(ControlSource, OutputDestination, bool, ControlSource, Option<u8>)>,
     surface_enabled: [bool; 2],
     next: usize,
     mappings: [OutputMapping; 2],
@@ -126,7 +126,7 @@ impl OutputGuard {
             && self.destination(kind) == destination && self.values[kind].is_some())
             .filter_map(|kind| {
                 let source = if kind >= 10 {
-                    let (_, _, active, source) = self.surface_streams[kind - 10];
+                    let (_, _, active, source, _) = self.surface_streams[kind - 10];
                     if !active { return None; }
                     source.index()
                 } else { (kind - 1) / 4 };
@@ -218,7 +218,7 @@ impl OutputGuard {
         }
     }
     fn clear_surface_stream(&mut self, index: usize, at: Duration) {
-        let (_, destination, _, _) = self.surface_streams[index];
+        let (_, destination, _, _, reset_default) = self.surface_streams[index];
         let kind = index + 10;
         let had_value = self.values[kind].take().is_some();
         self.surface_streams[index].2 = false;
@@ -228,7 +228,7 @@ impl OutputGuard {
         if let Some(owner) = self.owner(destination, kind) {
             self.send(owner, self.values[owner].expect("owner value"), at);
         } else {
-            self.send(kind, -1, at);
+            self.send(kind, reset_default.map_or(-1, i16::from), at);
         }
     }
 
@@ -248,6 +248,13 @@ impl OutputGuard {
 }
 
 impl MidiPort for OutputGuard {
+    fn drum_output_choices(&self) -> Vec<String> { self.inner.drum_output_choices() }
+    fn configure_drum_output(&mut self, player: usize, destination: Option<&str>) -> Result<(), String> {
+        self.inner.configure_drum_output(player, destination)
+    }
+    fn send_drum_message(&mut self, player: usize, message: [u8; 3]) -> Result<(), String> {
+        self.inner.send_drum_message(player, message)
+    }
     fn set_surface_mapping_enabled(&mut self, enabled: bool) {
         let source = self.source.index();
         if self.surface_enabled[source] == enabled { return; }
@@ -265,14 +272,14 @@ impl MidiPort for OutputGuard {
     fn set_surface_controls(&mut self, controls: &[crate::midi::SurfaceControl]) {
         let at = self.clock.elapsed();
         for index in 0..self.surface_streams.len() {
-            let (source, destination, _, _) = self.surface_streams[index];
+            let (source, destination, _, _, _) = self.surface_streams[index];
             if source != self.source || controls.iter().any(|control| control.destination == destination) { continue; }
             self.clear_surface_stream(index, at);
         }
         for control in controls.iter().filter(|control| control.destination != OutputDestination::Disabled) {
-            let index = self.surface_streams.iter().position(|&(source, destination, _, _)|
+            let index = self.surface_streams.iter().position(|&(source, destination, _, _, _)|
                 source == self.source && destination == control.destination).unwrap_or_else(|| {
-                    self.surface_streams.push((self.source, control.destination, false, control.source));
+                    self.surface_streams.push((self.source, control.destination, false, control.source, control.reset_default));
                     self.sent.push(None);
                     self.pending.push(None);
                     self.values.push(None);
@@ -284,6 +291,7 @@ impl MidiPort for OutputGuard {
             let previous_owner = self.owner(control.destination, kind);
             self.surface_streams[index].2 = control.active;
             self.surface_streams[index].3 = control.source;
+            self.surface_streams[index].4 = control.reset_default;
             self.values[kind] = Some(i16::from(control.value));
             let owner = self.owner(control.destination, kind);
             if owner != previous_owner {
@@ -329,7 +337,7 @@ impl MidiPort for OutputGuard {
     fn clear_surface_controls(&mut self) {
         let at = self.clock.elapsed();
         for index in 0..self.surface_streams.len() {
-            let (source, _, _, _) = self.surface_streams[index];
+            let (source, _, _, _, _) = self.surface_streams[index];
             if source != self.source { continue; }
             self.clear_surface_stream(index, at);
         }
@@ -705,7 +713,7 @@ mod tests {
         guard.set_surface_mapping_enabled(true);
         guard.set_control_touch(Some(Duration::ZERO));
         let controls: Vec<_> = (20..40).map(|cc| SurfaceControl {
-            destination: OutputDestination::Cc(cc), value: 100, active: true, source: ControlSource::Touchpad,
+            destination: OutputDestination::Cc(cc), value: 100, active: true, source: ControlSource::Touchpad, reset_default: None,
         }).collect();
         let now = guard.clock.elapsed();
         guard.last_sent = Some(now);
@@ -717,7 +725,7 @@ mod tests {
         guard.set_surface_mapping_enabled(true);
         guard.set_control_touch(Some(Duration::from_secs(1)));
         let control = |value, active| SurfaceControl { destination: OutputDestination::Cc(20), value, active,
-            source: ControlSource::Pmp };
+            source: ControlSource::Pmp, reset_default: None };
         guard.set_surface_controls(&[control(80, true)]);
         guard.flush_at(now + Duration::from_secs(21));
         assert_eq!(messages.lock().unwrap().last().unwrap().1, [0xB0, 20, 80]);
@@ -742,7 +750,7 @@ mod tests {
         let mut guard = OutputGuard::new(Box::new(port));
         guard.set_control_touch(Some(Duration::ZERO));
         let control = |value, active| SurfaceControl {
-            destination: OutputDestination::ChannelPressure, value, active, source: ControlSource::Touchpad,
+            destination: OutputDestination::ChannelPressure, value, active, source: ControlSource::Touchpad, reset_default: None,
         };
         guard.set_surface_controls(&[control(30, true)]);
         guard.set_control_source(ControlSource::Pmp);
@@ -777,7 +785,7 @@ mod tests {
         guard.set_control_touch(Some(Duration::ZERO));
         guard.last_sent = Some(guard.clock.elapsed());
         guard.set_surface_controls(&[SurfaceControl { destination: OutputDestination::ChannelPressure,
-            value: 90, active: true, source: ControlSource::Pmp }]);
+            value: 90, active: true, source: ControlSource::Pmp, reset_default: None }]);
         guard.set_control_source(ControlSource::Touchpad);
         guard.restore_keyboard_controls();
         messages.lock().unwrap().clear();
@@ -903,7 +911,7 @@ mod tests {
         guard.set_surface_mapping_enabled(true);
         guard.set_surface_controls(&[SurfaceControl {
             destination: OutputDestination::Cc(20), value: 83, active: true,
-            source: ControlSource::Pmp,
+            source: ControlSource::Pmp, reset_default: None,
         }]);
         guard.flush_at(guard.clock.elapsed() + Duration::from_secs(1));
         assert!(messages.lock().unwrap().iter().any(|(source, message)|
@@ -1396,7 +1404,107 @@ mod tests {
         assert!(!wire.iter().any(|(_, message)| message == &[0xB0, 20, 0] || message == &[0xB0, 20, 99]), "{wire:?}");
         messages.lock().unwrap().clear();
         instrument.midi_panic();
-        assert!(messages.lock().unwrap().iter().any(|(_, message)| message == &[0xB0, 20, 0]));
+        assert!(messages.lock().unwrap().iter().any(|(_, message)| message == &[0xB0, 20, 99]));
+    }
+
+    #[test]
+    fn area_default_survives_mode_change_without_zero() {
+        use crate::input::TouchpadFrame;
+        use crate::surface_mapping::{MappingCard, MappingSource, MappingTarget};
+        use crate::view_model::BowModeView;
+        let messages = Arc::new(Mutex::new(Vec::new()));
+        let port = RouteRecorder { source: ControlSource::Touchpad, channel: 1, separated: false,
+            reject_channel: None, messages: messages.clone() };
+        let mut instrument = crate::Instrument::new(Box::new(OutputGuard::new(Box::new(port))));
+        instrument.set_bow_mode(BowModeView::Pad);
+        instrument.configure_touchpad(crate::pfp::TouchpadSettings {
+            multitouch_guard_ms: 0, ..Default::default()
+        }).unwrap();
+        instrument.configure_mapping_cards(BowModeView::Pad, ControlSource::Touchpad, Some(vec![
+            MappingCard { source: MappingSource::Area, target: MappingTarget::Midi(OutputDestination::Cc(20)),
+                release: crate::midi::MultitouchRelease { send_default: true, default_value: 127 },
+                ..Default::default() },
+        ])).unwrap();
+        instrument.process_touchpad(TouchpadFrame { position: Some((0.0, 0.0)),
+            contacts: vec![(0.0, 0.0), (1.0, 0.0), (0.0, 1.0)], contact_ids: vec![1, 2, 3],
+            at: Duration::from_millis(10) }).unwrap();
+        instrument.tick_pfp(Duration::from_secs(1));
+        for _ in 0..50 {
+            instrument.midi_port.flush_expression();
+            if messages.lock().unwrap().iter().any(|(_, message)| message == &[0xB0, 20, 64]) { break; }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(messages.lock().unwrap().iter().any(|(_, message)| message == &[0xB0, 20, 64]));
+        messages.lock().unwrap().clear();
+        instrument.set_bow_mode(BowModeView::Guitar);
+        let values: Vec<_> = messages.lock().unwrap().iter().filter_map(|(_, message)|
+            (message.len() == 3 && message[0] == 0xB0 && message[1] == 20).then(|| message[2])).collect();
+        assert!(!values.is_empty() && values.iter().all(|value| *value == 127), "{values:?}");
+    }
+
+    #[test]
+    fn bank_change_sends_area_default_without_zero() {
+        use crate::input::TouchpadFrame;
+        use crate::surface_mapping::{MappingCard, MappingSource, MappingTarget};
+        let messages = Arc::new(Mutex::new(Vec::new()));
+        let port = RouteRecorder { source: ControlSource::Touchpad, channel: 1, separated: false,
+            reject_channel: None, messages: messages.clone() };
+        let mut instrument = crate::Instrument::new(Box::new(OutputGuard::new(Box::new(port))));
+        let mut library = instrument.mapping_library().clone();
+        library.banks.iter_mut().find(|bank| bank.id == 3).unwrap().cards.push(MappingCard {
+            source: MappingSource::TouchpadArea, target: MappingTarget::Midi(OutputDestination::Cc(20)),
+            release: crate::midi::MultitouchRelease { send_default: true, default_value: 127 },
+            ..Default::default()
+        });
+        instrument.configure_mapping_library(library).unwrap();
+        instrument.select_mapping_bank(0, 3).unwrap();
+        instrument.configure_touchpad(crate::pfp::TouchpadSettings {
+            multitouch_guard_ms: 0, ..Default::default()
+        }).unwrap();
+        instrument.process_touchpad(TouchpadFrame { position: Some((0.0, 0.0)),
+            contacts: vec![(0.0, 0.0), (1.0, 0.0), (0.0, 1.0)], contact_ids: vec![1, 2, 3],
+            at: Duration::from_millis(10) }).unwrap();
+        instrument.tick_pfp(Duration::from_secs(1));
+        for _ in 0..50 {
+            instrument.midi_port.flush_expression();
+            if messages.lock().unwrap().iter().any(|(_, message)| message == &[0xB0, 20, 64]) { break; }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(messages.lock().unwrap().iter().any(|(_, message)| message == &[0xB0, 20, 64]));
+        messages.lock().unwrap().clear();
+        instrument.select_mapping_bank(0, 2).unwrap();
+        let values: Vec<_> = messages.lock().unwrap().iter().filter_map(|(_, message)|
+            (message.len() == 3 && message[0] == 0xB0 && message[1] == 20).then(|| message[2])).collect();
+        assert!(!values.is_empty() && values.iter().all(|value| *value == 127), "{values:?}");
+    }
+
+    #[test]
+    fn clearing_mapping_uses_default_only_without_another_live_owner() {
+        use crate::midi::SurfaceControl;
+        let port = Recorder::default();
+        let mut guard = OutputGuard::new(Box::new(port.clone()));
+        let control = |source, value, reset_default| SurfaceControl {
+            destination: OutputDestination::Cc(20), value, active: true, source, reset_default,
+        };
+        guard.set_control_touch(Some(Duration::ZERO));
+        guard.set_surface_controls(&[control(ControlSource::Touchpad, 50, Some(127))]);
+        guard.set_control_source(ControlSource::Pmp);
+        guard.set_control_touch(Some(Duration::from_secs(1)));
+        guard.set_surface_controls(&[control(ControlSource::Pmp, 80, Some(42))]);
+        port.1.lock().unwrap().clear();
+        guard.clear_surface_controls();
+        assert_eq!(*port.1.lock().unwrap(), [vec![0xB0, 20, 50]]);
+        guard.set_control_source(ControlSource::Touchpad);
+        port.1.lock().unwrap().clear();
+        guard.clear_surface_controls();
+        assert_eq!(*port.1.lock().unwrap(), [vec![0xB0, 20, 127]]);
+
+        guard.set_control_touch(Some(Duration::ZERO));
+        guard.set_surface_controls(&[control(ControlSource::Touchpad, 50, None)]);
+        port.1.lock().unwrap().clear();
+        guard.clear_surface_controls();
+        assert_eq!(*port.1.lock().unwrap(), [vec![0xB0, 20, 0]]);
+
     }
 
     #[test]
@@ -1407,7 +1515,7 @@ mod tests {
         guard.set_surface_mapping_enabled(true);
         guard.set_control_touch(Some(Duration::ZERO));
         let control = |value, active| SurfaceControl { destination: OutputDestination::PitchBend, value, active,
-            source: ControlSource::Touchpad };
+            source: ControlSource::Touchpad, reset_default: None };
         let now = guard.clock.elapsed();
         for (step, value, expected) in [(1, 0, [0xE0, 0, 0]), (2, 64, [0xE0, 0, 64]),
             (3, 127, [0xE0, 127, 127])]
@@ -1418,7 +1526,7 @@ mod tests {
         }
         port.1.lock().unwrap().clear();
         guard.set_surface_controls(&[SurfaceControl {
-            destination: OutputDestination::ChannelPressure, value: 95, active: true, source: ControlSource::Touchpad,
+            destination: OutputDestination::ChannelPressure, value: 95, active: true, source: ControlSource::Touchpad, reset_default: None,
         }]);
         guard.flush_at(now + Duration::from_secs(4));
         assert!(port.1.lock().unwrap().contains(&vec![0xE0, 0, 64]), "removed bend is centered");

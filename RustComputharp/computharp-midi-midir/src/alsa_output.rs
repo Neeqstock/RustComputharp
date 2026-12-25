@@ -18,6 +18,7 @@ pub struct AlsaOutput {
     seq: Seq,
     ports: [i32; 2],
     keypad_ports: [Option<i32>; 2],
+    drum_ports: [i32; 2],
     destination: Option<Addr>,
 }
 
@@ -57,7 +58,8 @@ impl AlsaOutput {
             PortType::MIDI_GENERIC | PortType::APPLICATION,
         ).map_err(|e| e.to_string());
         let ports = [create(c"KB1")?, create(c"KB2")?];
-        Ok(Self { seq, ports, keypad_ports: [None, None], destination: None })
+        let drum_ports = [create(c"Drums KB1")?, create(c"Drums KB2")?];
+        Ok(Self { seq, ports, keypad_ports: [None, None], drum_ports, destination: None })
     }
 
     pub fn configure_keypad(&mut self, player: usize, enabled: bool) -> Result<(), String> {
@@ -109,8 +111,11 @@ impl AlsaOutput {
     }
 
     pub fn send(&mut self, player: usize, message: &[u8]) -> Result<(), String> {
-        let port = if player < 2 { self.ports[player] } else {
-            self.keypad_ports.get(player - 2).copied().flatten().ok_or("Keypad MIDI output is not enabled")?
+        let port = match player {
+            0..=1 => self.ports[player],
+            2..=3 => self.keypad_ports[player - 2].ok_or("Keypad MIDI output is not enabled")?,
+            4..=5 => self.drum_ports[player - 4],
+            _ => return Err("Invalid MIDI output source".into()),
         };
         let mut encoder = MidiEvent::new(32).map_err(|e| e.to_string())?;
         encoder.enable_running_status(false);

@@ -60,6 +60,13 @@ impl OwnedMidi {
 }
 
 impl MidiPort for OwnedMidi {
+    fn drum_output_choices(&self) -> Vec<String> { self.inner.drum_output_choices() }
+    fn configure_drum_output(&mut self, player: usize, destination: Option<&str>) -> Result<(), String> {
+        self.inner.configure_drum_output(player, destination)
+    }
+    fn send_drum_message(&mut self, player: usize, message: [u8; 3]) -> Result<(), String> {
+        self.inner.send_drum_message(player, message)
+    }
     fn set_surface_mapping_enabled(&mut self, enabled: bool) { self.inner.set_surface_mapping_enabled(enabled); }
     fn set_surface_controls(&mut self, controls: &[crate::midi::SurfaceControl]) {
         self.inner.set_surface_controls(controls);

@@ -65,9 +65,9 @@ impl KeyboardCapture {
             return false;
         }
         let enter = matches!(event.key_code, 0x0D | computharp_core::input::NUMPAD_ENTER);
-        if down && enter && instrument.midi_bank_prompt_open() {
+        if down && enter && instrument.transient_prompt_open() {
             self.bank_enter_seen = true;
-        } else if down && !instrument.midi_bank_prompt_open() {
+        } else if down && !instrument.transient_prompt_open() {
             self.bank_enter_seen = false;
         }
         if self.suppress_bank_enter && down {
@@ -449,6 +449,10 @@ impl ComputharpApp {
             self.instrument.as_mut().expect("instrument was checked").set_clock_meter(settings.clock_meter.into())?;
         }
         if let Some(instrument) = &mut self.instrument {
+            for player in 0..2 {
+                instrument.set_drums_enabled(player, false)?;
+                instrument.set_drum_output(player, None)?;
+            }
             instrument.set_numpad_deck(Default::default())?;
             for player in 0..2 {
                 instrument.set_numpad_route(player, Default::default())?;
@@ -473,6 +477,7 @@ impl ComputharpApp {
             instrument.set_layout(settings.h_rule, settings.v_rule, settings.row_offsets)?;
             instrument.set_saved_layouts(settings.saved_layouts.clone().into_iter().map(Into::into).collect())?;
             instrument.set_saved_patterns(settings.saved_patterns.clone().into_iter().map(Into::into).collect())?;
+            instrument.configure_drum_library(settings.drum_library.clone())?;
             for (player, source) in settings.arpeggiator.gate_sources()?.into_iter().enumerate() {
                 instrument.set_arpeggiator_gate_source(player, source)?;
             }
@@ -480,6 +485,7 @@ impl ComputharpApp {
                 instrument.set_arpeggiator_note_mode(player, mode)?;
             }
             instrument.restore_arpeggiator_selections(settings.arpeggiator.selected)?;
+            instrument.set_arpeggiator_shared(settings.arpeggiator.shared)?;
             instrument.configure_quantizer(settings.quantizer.config()?)?;
             instrument.configure_touchpad(settings.touchpad)?;
             instrument.set_surface_sources_swapped(settings.surface_sources_swapped);
@@ -499,6 +505,10 @@ impl ComputharpApp {
                 instrument.set_player_mode(index, mode)?;
             }
             instrument.set_multiplayer_enabled(settings.multiplayer_enabled)?;
+            for player in 0..2 {
+                instrument.set_drum_output(player, settings.drum_outputs[player].clone())?;
+                instrument.set_drums_enabled(player, settings.drum_enabled[player])?;
+            }
             for (player, enabled) in settings.multitouch_enabled.into_iter().enumerate() {
                 instrument.set_multitouch_enabled(player, enabled)?;
             }
@@ -544,10 +554,14 @@ impl ComputharpApp {
             row_offsets: instrument.row_offsets,
             saved_layouts: instrument.saved_layouts().iter().cloned().map(Into::into).collect(),
             saved_patterns: instrument.saved_patterns().iter().cloned().map(Into::into).collect(),
+            drum_library: instrument.drum_library().clone(),
+            drum_enabled: instrument.drums_enabled(),
+            drum_outputs: instrument.drum_outputs(),
             clock_meter: instrument.clock_meter().into(),
             arpeggiator: settings::ArpeggiatorSetting::from_config(
                 instrument.arpeggiator_config(), instrument.saved_arpeggiator_selections(),
-                instrument.arpeggiator_gate_sources(), instrument.arpeggiator_note_modes(), self.arp_clock_input.clone()),
+                instrument.arpeggiator_gate_sources(), instrument.arpeggiator_note_modes(), self.arp_clock_input.clone(),
+                instrument.arpeggiator_shared()),
             quantizer: instrument.quantizer_config().into(),
             primary_keyboard_device: instrument.primary_keyboard.raw_device_name.clone(),
             secondary_keyboard_device: instrument.secondary_keyboard.raw_device_name.clone(),
@@ -596,9 +610,14 @@ impl ComputharpApp {
                 .and_then(|(mut settings, complete)| {
                     let current = self.current_settings()?;
                     settings.saved_patterns = current.saved_patterns.clone();
+                    let shared = settings.arpeggiator.shared;
                     settings.arpeggiator = current.arpeggiator.clone();
+                    if complete { settings.arpeggiator.shared = shared; }
                     settings.quantizer = current.quantizer;
                     if !complete {
+                        settings.drum_library = current.drum_library;
+                        settings.drum_enabled = current.drum_enabled;
+                        settings.drum_outputs = current.drum_outputs;
                         settings.clock_meter = current.clock_meter;
                         settings.keyboard_display = current.keyboard_display;
                         settings.scale_root = current.scale_root;
@@ -697,7 +716,7 @@ impl ComputharpApp {
             if !create { return Err("Pattern was deleted; create a new pattern before saving".into()); }
             settings.saved_patterns.push(replacement);
         }
-        if let Some(instrument) = &self.instrument {
+        if let Some(instrument) = self.instrument.as_ref().filter(|instrument| !instrument.arpeggiator_shared()) {
             for player in 0..2 {
                 if instrument.arpeggiator_pattern_id(player) == Some(edit.id()) {
                     settings.arpeggiator.selected[player] = Some(edit.id());
@@ -1560,7 +1579,7 @@ fn update(state: &mut ComputharpApp, message: Message) -> Task<Message> {
                 state.console_enter_down = true;
             }
             if let Some(instrument) = &mut state.instrument {
-                let bank_enter = key == EditKey::Enter && instrument.midi_bank_prompt_open();
+                let bank_enter = key == EditKey::Enter && instrument.transient_prompt_open();
                 if key == EditKey::Enter && !instrument.console_editing() {
                     instrument.console_input(computharp_core::console::ConsoleKey::Enter);
                 } else {
@@ -2054,6 +2073,7 @@ mod tests {
             }),
             ..Default::default()
         };
+        wanted.arpeggiator.shared = true;
         wanted.mapping_cards[0] = Some(Vec::new());
         wanted.mapping_cards[3] = Some(vec![computharp_core::surface_mapping::MappingCard::default()]);
         #[cfg(target_os = "linux")]
@@ -2086,6 +2106,7 @@ mod tests {
         app.mapping_event(ConsoleEvent::MappingLoad("duet".into()));
         let actual = app.current_settings().unwrap();
         assert_eq!(actual.clock_meter, wanted.clock_meter);
+        assert!(actual.arpeggiator.shared);
         assert_eq!(actual.mapping_cards, wanted.mapping_cards);
         assert!(actual.multiplayer_enabled);
         assert_eq!(actual.player_modes, wanted.player_modes);
@@ -2120,6 +2141,7 @@ mod tests {
         let mut reopened = test_app(reopened_instrument);
         reopened.restore_settings(path.clone());
         assert_eq!(reopened.current_settings().unwrap().mapping_cards, wanted.mapping_cards);
+        assert!(reopened.current_settings().unwrap().arpeggiator.shared);
 
         app.apply_settings(reset.clone()).unwrap();
         assert_eq!(app.current_settings().unwrap().clock_meter, reset.clock_meter);
@@ -2169,6 +2191,11 @@ mod tests {
         instrument.primary_keyboard.octave = 2;
         instrument.set_layout(1, 3, [1, -2, 0, 0, 0]).unwrap();
         instrument.set_clock_meter(computharp_core::clock_view::ClockMeter { numerator: 3, denominator: 4 }).unwrap();
+        instrument.set_arpeggiator_shared(true).unwrap();
+        instrument.set_drums_enabled(1, true).unwrap();
+        let mut drums = instrument.drum_library().clone();
+        drums.layouts[0].keys[0].label = "Snare".into();
+        instrument.configure_drum_library(drums.clone()).unwrap();
         instrument.set_bow_mode(Mode::Pad);
         instrument.configure_mapping_cards(Mode::Bow, ControlSource::Touchpad,
             Some(vec![computharp_core::surface_mapping::MappingCard::default()])).unwrap();
@@ -2183,6 +2210,9 @@ mod tests {
         assert_eq!(current.scale_mode, computharp_core::music::ScaleCodes::Dorian);
         assert_eq!(current.clock_meter, settings::ClockMeterSetting { numerator: 3, denominator: 4 },
             "A mapping-only preset preserves the active global meter");
+        assert!(current.arpeggiator.shared);
+        assert_eq!(current.drum_enabled, [false, true]);
+        assert_eq!(current.drum_library, drums);
         std::fs::remove_file(preset).unwrap();
         std::fs::remove_dir(directory.join("mappings")).unwrap();
         std::fs::remove_file(path).unwrap();
@@ -4251,6 +4281,37 @@ mod tests {
         reopened.restore_settings(path.clone());
         assert_eq!(reopened.instrument.as_ref().unwrap().arpeggiator_pattern(0).unwrap().get(0, 1), Some(true));
         assert_eq!(reopened.instrument.as_ref().unwrap().arpeggiator_pattern(0).unwrap().muted(0, 3), Some(true));
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn creating_pattern_inside_editor_saves_current_and_keeps_editor_open() {
+        use computharp_core::console::{ConsoleKey, EditKey};
+        let directory = std::env::temp_dir().join(format!("computharp-pattern-create-in-editor-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("touchpad.conf");
+        let mut app = test_app(sounding_touchpad(Arc::default()));
+        app.restore_settings(path.clone());
+        let instrument = app.instrument.as_mut().unwrap();
+        instrument.create_arpeggiator_pattern(0, "First".into()).unwrap();
+        app.apply_console_events();
+        let instrument = app.instrument.as_mut().unwrap();
+        instrument.arpeggiator_editor_key(0, 0x58, true).unwrap();
+        instrument.arpeggiator_editor_key(0, 0x58, false).unwrap();
+        instrument.set_console_active(true);
+        instrument.console_input(ConsoleKey::Digit(8));
+        assert!(instrument.console_editing());
+        for ch in "Second".chars() { instrument.console_edit_key(EditKey::Char(ch)); }
+        instrument.console_edit_key(EditKey::Enter);
+        app.apply_console_events();
+        app.apply_console_events();
+        let instrument = app.instrument.as_ref().unwrap();
+        assert_eq!(instrument.arpeggiator_editor_view().unwrap().name, "Second");
+        let saved = settings::load(&path).unwrap().unwrap().saved_patterns;
+        assert_eq!(saved.len(), 2);
+        assert_eq!(saved[0].rows[0], 2);
+        assert_eq!(saved[1].name, "Second");
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(directory).unwrap();
     }

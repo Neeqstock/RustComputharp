@@ -169,6 +169,41 @@ choice list. Long lists scroll to keep the current item visible, including
 scale/mode choices, MIDI destinations and saved mappings. It returns to the
 Play mode list when the terminal closes.
 
+## Drums
+
+**Menu + D** toggles the Drums layout for the keyboard issuing the shortcut;
+**Menu + X** toggles Multitouch. Drums replaces that keyboard's melodic notes,
+but retains its current play mode's touch gate and velocity. Guitar remains
+polyphonic for drums. The normal note colors and labels remain visible, with
+drum labels below; `1:` and `2:` distinguish different keyboard assignments.
+
+Open **Keyboard > Drum layouts** (scroll past the numbered entries) to choose
+a keyboard and select, create, duplicate, rename or delete a layout. Layouts
+are shared, but each keyboard has its own selection. While Drums is active,
+**SEL + note key** edits its MIDI note (0–127, or empty to disable) and optional
+label. A new blank layout has no assigned notes. Layouts and selections are
+saved and included in configuration presets.
+
+On Linux, connect the separate **Drums KB1** and **Drums KB2** ALSA sources to
+your instruments. On Windows, select a destination for each in the Drums
+menu; an unselected output is disconnected. Drums use the corresponding
+keyboard's MIDI channel in multiplayer and channel 1 in solo mode.
+
+The default General MIDI layout uses physical positions (punctuation labels
+vary with keyboard legends):
+
+| Physical keys | MIDI note | Instrument |
+|---|---:|---|
+| F1/1, F2/2, F3/3 | 42, 44, 46 | Closed, pedal, open hi-hat |
+| F4/4, F5/5, F6/6 | 49, 51, 52 | Crash 1, ride 1, Chinese cymbal |
+| F7/7, F8/8, F9/9 | 53, 55, 57 | Ride bell, splash, crash 2 |
+| F10/0, F11/key after 0, F12/next key | 59, 54, 56 | Ride 2, tambourine, cowbell |
+| Q/A, W/S, E/D, R/F, T/G, Y/H | 41, 43, 45, 47, 48, 50 | Low floor, high floor, low, low-mid, high-mid, high tom |
+| U/J, I/K, O/L, P/next, next/next, next/next | 37, 39, 60, 61, 62, 63 | Side stick, clap, high/low bongo, mute/open high conga |
+| Z/X, C/V, B/N, M/comma, period/minus | 38, 40, 35, 75, 36 | Acoustic/electric snare, acoustic bass drum, claves, bass drum 1 |
+
+Drums bypass the arpeggiator but follow the live quantizer when it is enabled.
+
 ## Multiplayer and numpad MIDI
 
 Open **Keyboard > Multiplayer** to enable two independent players: KB1 uses
@@ -358,10 +393,16 @@ the arpeggiator editor, **Menu + M** opens the surface mapping editor, and
 **Menu + I** returns to the instrument view. The mapping editor requires a
 touch play mode. The former AltGr shortcuts and F11/F12 editor aliases are no
 longer used.
+You can create a new named pattern while the editor is open; pending changes
+to the current pattern are saved before switching. If saving fails, the current
+edit remains open and the error is displayed.
 Hold Menu to see the shortcuts on the keyboard. **SEL + left Ctrl**
-toggles the arpeggiator; **Menu + Q** independently toggles the live quantizer.
-When the arpeggiator is on, the live quantizer is bypassed and resumes its
-previous enabled state when the arpeggiator is turned off.
+toggles the arpeggiator for that keyboard; **Menu + Q** independently toggles
+the live quantizer. In **Gate and notes > Arpeggiator scope**, select individual
+or global. Global combines both keyboards' melodic notes with the activating
+keyboard's pattern, gate and MIDI output. Changing scope stops playback; the
+individual pattern selections remain available. Arpeggiated notes bypass the
+live quantizer, while other live notes and Drums can still be quantized.
 The MUSIC panel's **Quantize** line shows **ARP [pattern name]** for the selected
 player (or the open editor), **NO** for normal play, or the live quantizer's
 step size, such as **1/16**.
@@ -620,7 +661,7 @@ In **Surface mapping cards**, assign **Touchpad distance** or **Touchpad area**
 as a card source. Cards belong to their bank and are saved in settings and
 mapping presets; the default banks have no distance or area bindings.
 
-- **Menu + D** toggles multitouch for the originating player, with a temporary ON/OFF
+- **Menu + X** toggles multitouch for the originating player, with a temporary ON/OFF
   preview. The selection is saved per player and defaults to ON. In single-player
   the shared touchpad uses KB1's setting; PMP geometry is configured separately.
 - With multitouch OFF, new fingers retrigger the held keyboard notes in Bow,
@@ -651,9 +692,13 @@ mapping presets; the default banks have no distance or area bindings.
   value from 0 to 127. These settings are saved with the card. For pitch bend,
   64 is center and 0 is full bend down.
   Focus loss, paused capture and terminal entry preserve area/distance outputs;
-  they do not trigger the release action. Changing mode, explicitly resetting capture or disabling multitouch
-  neutralizes controls: CC/pressure -> 0, pitch bend -> center. A real value zero
-  still means full bend down.
+  they do not trigger the release action. When an area/distance stream is
+  cleared, **Send default** uses its saved CC or pressure value; **Hold last
+  value** resets CC/pressure to 0. Pitch bend resets to center for safety.
+  Safety resets and entering Keyboard
+  also send MIDI Reset All Controllers and restore standard keyboard controls,
+  which can override controller values depending on the receiving synth. A real
+  pitch-bend value zero still means full bend down.
 - Values use raw normalized contact coordinates, independently of Bow
   sensitivity, smoothing and deadzone. All mapped outputs share the Guard budget.
 - With multitouch ON, extra fingers do not add notes or take over the primary musical contact.

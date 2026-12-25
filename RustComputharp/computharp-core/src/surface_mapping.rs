@@ -439,7 +439,7 @@ pub fn conflicts(cards: &[MappingCard]) -> Vec<String> {
 pub(crate) struct MappingState {
     retained: Vec<Option<u8>>,
     was_live: Vec<bool>,
-    pub(crate) resolved: Vec<(MappingTarget, u8, bool, MappingSource)>,
+    pub(crate) resolved: Vec<(MappingTarget, u8, bool, usize)>,
 }
 
 impl MappingState {
@@ -484,11 +484,11 @@ impl MappingState {
             if self.resolved.iter().any(|(target, _, _, _)| *target == card.target) { continue; }
             let winner = cards.iter().enumerate()
                 .filter(|(_, other)| other.enabled && other.target == card.target)
-                .find_map(|(index, other)| live[index].map(|value| (value, true, other.source)))
+                .find_map(|(index, _)| live[index].map(|value| (value, true, index)))
                 .or_else(|| cards.iter().enumerate()
                     .filter(|(_, other)| other.enabled && other.target == card.target)
-                    .find_map(|(index, other)| self.retained[index].map(|value| (value, false, other.source))));
-            if let Some((value, active, source)) = winner { self.resolved.push((card.target, value, active, source)); }
+                    .find_map(|(index, _)| self.retained[index].map(|value| (value, false, index))));
+            if let Some((value, active, index)) = winner { self.resolved.push((card.target, value, active, index)); }
         }
     }
 

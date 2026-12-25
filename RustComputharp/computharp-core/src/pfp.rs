@@ -290,7 +290,7 @@ impl Instrument {
         if mode == self.bow_mode {
             return;
         }
-        if self.arp_scheduler.is_some() || self.quantizer_config.enabled {
+        if self.multiplayer.active_player.is_none() && (self.arp_scheduler.is_some() || self.quantizer_config.enabled) {
             self.midi_panic();
         }
         if self.multiplayer.active_player.is_none() { self.reset_numpad(); }
@@ -306,6 +306,7 @@ impl Instrument {
             self.pressure = if mode == BowModeView::Off { 127 } else { 0 };
             if mode == BowModeView::Off { self.midi_port.restore_keyboard_controls(); }
             if mode == BowModeView::PadHold { self.initialize_pad_hold(); }
+            self.sync_arp_notes();
             return;
         }
         let pfp_transition = mode.is_touch_gated() || self.bow_mode.is_touch_gated();
@@ -770,6 +771,7 @@ impl Instrument {
             }
         }
         self.update_surface_mapping();
+        self.sync_drums();
         if self.arp_scheduler.is_some() {
             self.sync_arp_notes();
         }
@@ -786,6 +788,114 @@ impl Instrument {
         }
     }
 
+    pub fn drums_enabled(&self) -> [bool; 2] { self.drum_enabled }
+
+    pub fn set_drums_enabled(&mut self, player: usize, enabled: bool) -> Result<(), String> {
+        if player >= 2 { return Err("Invalid drum player".into()); }
+        if self.drum_enabled[player] == enabled { return Ok(()); }
+        self.clear_drum_voices(player)?;
+        let id = if player == 0 { KeyboardId::Primary } else { KeyboardId::Secondary };
+        let keyboard = if player == 0 { &self.primary_keyboard } else { &self.secondary_keyboard };
+        for key in keyboard.note_keys.iter().flatten().filter(|key| key.key_press_state == KeyPressState::Down) {
+            if !self.selector_keys.contains(&(id, key.key_code)) {
+                self.selector_keys.push((id, key.key_code));
+            }
+        }
+        self.pfp.held.retain(|(keyboard, _)| *keyboard != id);
+        self.drum_enabled[player] = enabled;
+        if self.multiplayer.enabled && self.multiplayer.active_player.is_none() {
+            self.with_player(player, |instrument| {
+                if instrument.bow_mode.is_touch_gated() { instrument.sync_pfp_notes(); }
+                else { instrument.sync_held_notes(); }
+            });
+        } else if self.bow_mode.is_touch_gated() {
+            self.sync_pfp_notes();
+        } else {
+            self.sync_held_notes();
+        }
+        Ok(())
+    }
+
+    pub(crate) fn clear_drum_voices(&mut self, player: usize) -> Result<(), String> {
+        let mut notes = Vec::new();
+        for &(_, note, channel) in &self.drum_voices[player] {
+            if !notes.contains(&(note, channel)) { notes.push((note, channel)); }
+        }
+        for (note, channel) in notes {
+            self.shared_midi.drum_note(player, channel, note, 0, false)?;
+        }
+        self.shared_midi.clear_quantized_drums(player)?;
+        self.drum_voices[player].clear();
+        Ok(())
+    }
+
+    pub(crate) fn sync_drums(&mut self) {
+        if self.arp_suspending { return; }
+        if self.multiplayer.enabled && self.multiplayer.active_player.is_none() {
+            for player in 0..2 {
+                self.with_player(player, |instrument| instrument.sync_drums());
+            }
+            return;
+        }
+        let players: &[usize] = match self.multiplayer.active_player {
+            Some(0) => &[0], Some(1) => &[1], _ => &[0, 1],
+        };
+        for &player in players {
+            if let Err(error) = self.sync_drum_player(player) {
+                eprintln!("Drum MIDI: {error}");
+                self.pfp.error = Some(error);
+            }
+        }
+    }
+
+    fn sync_drum_player(&mut self, player: usize) -> Result<(), String> {
+        let channel = if self.multiplayer.enabled {
+            self.player_channel(player).ok_or("Invalid drum player")?
+        } else { 1 };
+        if self.drum_voices[player].iter().any(|&(_, _, old)| old != channel) {
+            self.clear_drum_voices(player)?;
+        }
+        let id = if player == 0 { KeyboardId::Primary } else { KeyboardId::Secondary };
+        let source = if self.multiplayer.active_player.is_some() { self.pfp.source } else { self.playing_source() };
+        let surface = self.surface(source);
+        let virtual_touch = self.virtual_touch_active();
+        let gate = !self.bow_mode.notes_require_touch() || virtual_touch || surface.active
+            || (self.multiplayer.active_player.is_none() && self.pfp.other_surface.active);
+        let velocity = if !self.bow_mode.is_touch_gated() { self.pressure.max(1) }
+            else if virtual_touch { 127 }
+            else {
+                let velocity = if self.bow_mode.is_speed_bow() { surface.onset_velocity }
+                    else { surface.y.sample.map_or(surface.onset_velocity, |(y, _)| (y.round() as u8).max(1)) };
+                let fallback = if self.has_mapping_cards(self.bow_mode, source) { 127 } else { velocity };
+                surface.mapping.value(crate::surface_mapping::MappingTarget::Velocity).map_or(fallback, |value| value.max(1))
+            };
+        let layout = self.drum_library.layout(self.drum_library.selected[player]).ok_or("Selected drum layout does not exist")?;
+        let desired: Vec<(u16, u8)> = if self.drum_enabled[player] && gate {
+            self.pfp.held.iter().filter(|(keyboard, key)| *keyboard == id
+                && !self.selector_keys.contains(&(id, *key)))
+                .filter_map(|&(_, key)| layout.key(key).and_then(|binding| binding.note).map(|note| (key, note)))
+                .collect()
+        } else { Vec::new() };
+        let mut sounding = Vec::new();
+        for &(_, note, _) in &self.drum_voices[player] {
+            if !sounding.contains(&note) { sounding.push(note); }
+        }
+        for &note in &sounding {
+            if !desired.iter().any(|&(_, target)| target == note) {
+                self.shared_midi.drum_note(player, channel, note, 0, false)?;
+            }
+        }
+        sounding.retain(|note| desired.iter().any(|&(_, target)| target == *note));
+        self.drum_voices[player].retain(|&(key, note, _)| desired.contains(&(key, note)));
+        for (key, note) in desired {
+            if self.drum_voices[player].iter().any(|&(old, pitch, _)| old == key && pitch == note) { continue; }
+            self.shared_midi.drum_note(player, channel, note, velocity, sounding.contains(&note))?;
+            if !sounding.contains(&note) { sounding.push(note); }
+            self.drum_voices[player].push((key, note, channel));
+        }
+        Ok(())
+    }
+
     pub(crate) fn set_virtual_touch(&mut self, id: KeyboardId, pressed: bool) {
         if !self.bow_mode.notes_require_touch() { return; }
         if pressed {
@@ -793,9 +903,9 @@ impl Instrument {
         } else {
             self.pfp.virtual_touches.retain(|keyboard| *keyboard != id);
         }
+        self.sync_drums();
         if self.arp_scheduler.is_some() {
             self.sync_arp_notes();
-            return;
         }
         if self.pfp.surface.active
             || (self.multiplayer.active_player.is_none() && self.pfp.other_surface.active)
@@ -821,24 +931,41 @@ impl Instrument {
 
     fn finish_midi_panic(&mut self, hold_multitouch: bool) {
         let previous = self.arp_suspending;
+        let local = !previous && self.multiplayer.active_player.is_some();
         self.arp_suspending = true;
-        if !previous {
+        if local {
+            let source = Self::player_source(self.multiplayer.active_player.expect("local player"));
+            if let Err(error) = self.shared_midi.clear_quantized_notes(source) {
+                eprintln!("Could not clear player quantizer: {error}");
+                self.pfp.error = Some(error);
+            }
+        } else if !previous {
             if let Err(error) = self.shared_midi.quantizer_suspend(true) {
                 eprintln!("Could not suspend quantizer: {error}");
                 self.pfp.error = Some(error);
             }
         }
-        self.finish_midi_panic_inner(hold_multitouch);
-        if !previous {
+        self.finish_midi_panic_inner(hold_multitouch, local && self.arp_shared);
+        if !previous && !local {
             if let Err(error) = self.shared_midi.quantizer_suspend(false) {
                 eprintln!("Could not resume quantizer: {error}");
                 self.pfp.error = Some(error);
             }
         }
         self.arp_suspending = previous;
+        if local && self.arp_shared { self.sync_arp_notes(); }
     }
 
-    fn finish_midi_panic_inner(&mut self, hold_multitouch: bool) {
+    fn finish_midi_panic_inner(&mut self, hold_multitouch: bool, preserve_shared_arp: bool) {
+        let players: &[usize] = match self.multiplayer.active_player {
+            Some(0) => &[0], Some(1) => &[1], _ => &[0, 1],
+        };
+        for &player in players {
+            if let Err(error) = self.clear_drum_voices(player) {
+                eprintln!("Could not release drums: {error}");
+                self.pfp.error = Some(error);
+            }
+        }
         if let Some(player) = self.multiplayer.active_player {
             self.reset_numpad_player(player);
         } else {
@@ -850,7 +977,7 @@ impl Instrument {
             }
             return;
         }
-        if let Some(scheduler) = &self.arp_scheduler {
+        if let Some(scheduler) = self.arp_scheduler.as_ref().filter(|_| !preserve_shared_arp) {
             let players: &[usize] = match self.multiplayer.active_player {
                 Some(0) => &[0],
                 Some(1) => &[1],
@@ -974,46 +1101,53 @@ impl Instrument {
         })?;
         let note = keyboard.effective_note(key.midi_note)?;
         MidiNotes::from_pitch_value(note.pitch_value()
-            + if self.octave_pedal { self.octave_pedal_rule } else { 0 }).map(|note| (note, row))
+            + if self.player_pedal(id) { self.octave_pedal_rule } else { 0 }).map(|note| (note, row))
     }
 
     pub(crate) fn sync_arp_notes(&mut self) {
         if self.arp_suspending { return; }
         if self.arp_scheduler.is_none() { return; }
-        let players: &[usize] = match self.multiplayer.active_player {
-            Some(0) => &[0],
-            Some(1) => &[1],
-            _ => &[0, 1],
+        let players: Vec<usize> = if self.arp_shared {
+            self.arp_shared_owner.into_iter().collect()
+        } else {
+            match self.multiplayer.active_player {
+                Some(player) => vec![player],
+                None => vec![0, 1],
+            }
         };
-        for &player in players {
+        for player in players {
             let scheduler = self.arp_scheduler.as_ref().expect("checked above");
             let id = if player == 0 { KeyboardId::Primary } else { KeyboardId::Secondary };
-            let source = if self.multiplayer.active_player.is_some() {
-                self.pfp.source
+            let mode = if self.multiplayer.enabled && self.multiplayer.active_player != Some(player) {
+                self.player_mode(player).expect("valid arpeggiator player")
+            } else { self.bow_mode };
+            let source = if self.multiplayer.enabled {
+                ControlSource::ALL[player]
             } else {
                 self.playing_source()
             };
             let surface = self.surface(source);
-            let virtual_touch = self.virtual_touch_active();
-            let touch = !self.bow_mode.notes_require_touch() || virtual_touch
+            let virtual_touch = if self.multiplayer.enabled { self.pfp.virtual_touches.contains(&id) }
+                else { self.virtual_touch_active() };
+            let touch = !mode.notes_require_touch() || virtual_touch
                 || surface.active
-                || (self.multiplayer.active_player.is_none() && self.pfp.other_surface.active);
-            let velocity = if !self.bow_mode.is_touch_gated() || virtual_touch {
+                || (!self.multiplayer.enabled && self.pfp.other_surface.active);
+            let velocity = if !mode.is_touch_gated() || virtual_touch {
                 127
-            } else if self.bow_mode.is_speed_bow() {
+            } else if mode.is_speed_bow() {
                 surface.onset_velocity
             } else {
                 surface.y.sample.map_or(surface.onset_velocity, |(y, _)| (y.round() as u8).max(1))
             };
             let velocity = if virtual_touch { velocity } else {
-                let fallback = if self.has_mapping_cards(self.bow_mode, source) { 127 } else { velocity };
+                let fallback = if self.has_mapping_cards(mode, source) { 127 } else { velocity };
                 surface.mapping.value(crate::surface_mapping::MappingTarget::Velocity).map_or(fallback, |value| value.max(1))
             };
             let controller = ControlSource::ALL[player];
-            let gate_source = if self.has_mapping_cards(self.surface_mode(controller), controller) {
+            let gate_source = if self.has_mapping_cards(mode, controller) {
                 crate::arpeggiator::GateSource::Fixed
             } else { self.arp_gate_sources[player] };
-            let hold = self.surface_mode(controller) == BowModeView::PadHold;
+            let hold = mode == BowModeView::PadHold;
             let gate = match gate_source {
                 crate::arpeggiator::GateSource::Fixed => None,
                 crate::arpeggiator::GateSource::X | crate::arpeggiator::GateSource::XInverted =>
@@ -1026,10 +1160,19 @@ impl Instrument {
             }).map_or(self.arp_config.gate, |value| ((u16::from(value) * 99 + 63) / 127 + 1) as u8);
             let gate = self.surface(controller).mapping.value(crate::surface_mapping::MappingTarget::Gate)
                 .map_or(gate, |value| ((u16::from(value) * 99 + 63) / 127 + 1) as u8);
-            let desired: Vec<_> = self.pfp.held.iter().filter(|(keyboard, _)| *keyboard == id)
-                .filter_map(|&(_, key)| {
-                    let (note, _) = self.pfp_note(id, key)?;
+            let desired: Vec<_> = self.pfp.held.iter()
+                .filter(|(keyboard, _)| {
+                    if *keyboard == KeyboardId::NaK { return false; }
+                    let keyboard_player = usize::from(*keyboard == KeyboardId::Secondary);
+                    !self.drum_enabled[keyboard_player]
+                        && if self.arp_shared { true } else { *keyboard == id && self.arp_enabled_players[player] }
+                })
+                .filter_map(|&(keyboard, key)| {
+                    let (note, _) = self.pfp_note(keyboard, key)?;
                     let pitch = u8::try_from(note.pitch_value()).ok().filter(|pitch| *pitch < 128)?;
+                    let key = if self.arp_shared && keyboard == KeyboardId::Secondary {
+                        key | crate::arpeggiator::SHARED_SECONDARY_KEY
+                    } else { key };
                     Some(crate::arpeggiator::HeldNote { key, pitch, velocity })
                 }).collect();
             let previous = &self.arp_held[player];
@@ -1067,9 +1210,9 @@ impl Instrument {
     }
 
     pub(crate) fn sync_pfp_notes(&mut self) {
+        self.sync_drums();
         if self.arp_scheduler.is_some() {
             self.sync_arp_notes();
-            return;
         }
         if self.bow_mode.notes_require_touch() && !self.pfp.surface.active
             && (self.multiplayer.active_player.is_some() || !self.pfp.other_surface.active)
@@ -1077,14 +1220,19 @@ impl Instrument {
         {
             return;
         }
-        let mut desired = self.drone_notes.clone();
+        let arp_drone = self.multiplayer.active_player.map_or(self.arp_scheduler.is_some(),
+            |player| self.arpeggiates_keyboard(player));
+        let mut desired = if arp_drone { Vec::new() } else { self.drone_notes.clone() };
         let mut routed: [Vec<MidiNotes>; 2] = std::array::from_fn(|player|
-            self.routed_drones[player].iter().copied().filter(|note| self.drone_notes.contains(note)).collect());
+            self.routed_drones[player].iter().copied().filter(|note|
+                !self.arpeggiates_keyboard(player) && self.drone_notes.contains(note)).collect());
         let mut strings: Vec<(KeyboardId, usize, u16, MidiNotes)> = Vec::new();
         let guitar = self.bow_mode.is_guitar();
         let row_monophony = guitar;
         for &(id, code) in &self.pfp.held {
             if self.active_keyboard().is_some_and(|keyboard| id != keyboard) { continue; }
+            if id != KeyboardId::NaK && self.drum_enabled[usize::from(id == KeyboardId::Secondary)] { continue; }
+            if id != KeyboardId::NaK && self.arpeggiates_keyboard(usize::from(id == KeyboardId::Secondary)) { continue; }
             if let Some((note, row)) = self.pfp_note(id, code) {
                 if row_monophony {
                     if let Some(string) = strings.iter_mut().find(|(keyboard, index, _, _)| {
@@ -1893,10 +2041,14 @@ impl Instrument {
             self.pressure = if self.multiplayer.active_player.is_some() { pressure }
                 else { pressure.max(self.pfp.other_surface.pressure) };
         }
-        let controls: Vec<_> = surface.mapping.resolved.iter().filter_map(|&(target, value, active, source)| {
+        let controls: Vec<_> = surface.mapping.resolved.iter().filter_map(|&(target, value, active, index)| {
             if let crate::surface_mapping::MappingTarget::Midi(destination) = target {
+                let card = &cards[index];
                 Some(crate::midi::SurfaceControl { destination, value, active,
-                    source: source.physical_source(self.pfp.source, self.multiplayer.active_player == Some(1), swapped) })
+                    source: card.source.physical_source(self.pfp.source, self.multiplayer.active_player == Some(1), swapped),
+                    reset_default: (card.source.is_multitouch() && card.release.send_default
+                        && destination != crate::midi::OutputDestination::PitchBend)
+                        .then_some(card.release.default_value) })
             } else { None }
         }).collect();
         self.midi_port.set_surface_controls(&controls);

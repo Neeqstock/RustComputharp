@@ -2,6 +2,7 @@ pub mod color;
 pub mod arpeggiator;
 pub mod clock_view;
 pub mod console;
+pub mod drums;
 pub mod filter;
 pub mod input;
 pub mod jack_clock;
@@ -41,6 +42,10 @@ pub struct Instrument {
     pub midi_port: Box<dyn MidiPort>,
     shared_midi: shared_midi::SharedMidi,
     arp_scheduler: Option<arp_scheduler::Scheduler>,
+    arp_enabled_players: [bool; 2],
+    arp_shared: bool,
+    arp_shared_owner: Option<usize>,
+    arp_individual: Option<([arpeggiator::Pattern; 2], [Option<u64>; 2])>,
     arp_clock_input: ClockInput,
     quantizer_config: quantizer::QuantizerConfig,
     quantizer_runtime: Option<quantizer_runtime::QuantizerRuntime>,
@@ -60,6 +65,10 @@ pub struct Instrument {
     pub row_offsets: [i32; ROW_COUNT],
     saved_layouts: Vec<layout::SavedLayout>,
     saved_patterns: Vec<arpeggiator::SavedPattern>,
+    drum_library: drums::DrumLibrary,
+    drum_enabled: [bool; 2],
+    drum_voices: [Vec<(u16, u8, u8)>; 2],
+    drum_outputs: [Option<String>; 2],
     pub scale: Option<Scale>,
     pub last_note: Option<MidiNotes>,
     pub bow_mode: BowModeView,
@@ -149,6 +158,10 @@ impl Instrument {
             midi_port: Box::new(shared_midi.clone()),
             shared_midi,
             arp_scheduler: None,
+            arp_enabled_players: [false; 2],
+            arp_shared: false,
+            arp_shared_owner: None,
+            arp_individual: None,
             arp_clock_input: ClockInput::default(),
             quantizer_config: quantizer::QuantizerConfig::default(),
             quantizer_runtime: None,
@@ -168,6 +181,10 @@ impl Instrument {
             row_offsets: [0; ROW_COUNT],
             saved_layouts: Vec::new(),
             saved_patterns: Vec::new(),
+            drum_library: drums::DrumLibrary::default(),
+            drum_enabled: [false; 2],
+            drum_voices: Default::default(),
+            drum_outputs: Default::default(),
             scale: None,
             last_note: None,
             bow_mode: BowModeView::Off,
@@ -256,6 +273,10 @@ impl Instrument {
             KeyboardId::Secondary => 1,
             KeyboardId::NaK => return,
         };
+        if let Err(error) = self.clear_drum_voices(player) {
+            eprintln!("Could not release drums: {error}");
+            self.pfp.error = Some(error);
+        }
         if self.multiplayer.enabled && self.multiplayer.active_player.is_none() {
             self.with_player(player, |instrument| instrument.midi_panic());
         }
@@ -319,16 +340,17 @@ impl Instrument {
     fn sync_held_notes(&mut self) {
         if self.arp_scheduler.is_some() {
             self.sync_arp_notes();
-            return;
         }
         if cfg!(target_os = "linux") && !self.multiplayer.enabled {
             let desired = std::array::from_fn(|player| {
                 let (id, keyboard) = if player == 0 { (KeyboardId::Primary, &self.primary_keyboard) }
                     else { (KeyboardId::Secondary, &self.secondary_keyboard) };
                 let mut notes = self.routed_drones[player].iter().copied()
-                    .filter(|note| self.drone_notes.contains(note)).collect::<Vec<_>>();
+                    .filter(|note| !self.arpeggiates_keyboard(player) && self.drone_notes.contains(note)).collect::<Vec<_>>();
                 for key in keyboard.note_keys.iter().flatten().filter(|key|
-                    key.key_press_state == KeyPressState::Down && !self.selector_keys.contains(&(id, key.key_code)))
+                    !self.drum_enabled[player] && !self.arpeggiates_keyboard(player)
+                        && key.key_press_state == KeyPressState::Down
+                        && !self.selector_keys.contains(&(id, key.key_code)))
                 {
                     if let Some(note) = keyboard.effective_note(key.midi_note).and_then(|note|
                         MidiNotes::from_pitch_value(note.pitch_value()
@@ -348,6 +370,8 @@ impl Instrument {
                 (*id == KeyboardId::Primary && player == 0)
                     || (*id == KeyboardId::Secondary && player == 1)
             }))
+            .filter(|(id, _)| !self.drum_enabled[usize::from(*id == KeyboardId::Secondary)])
+            .filter(|(id, _)| !self.arpeggiates_keyboard(usize::from(*id == KeyboardId::Secondary)))
             .flat_map(|(id, keyboard)| {
             keyboard.note_keys.iter().flatten()
                 .filter(|key| key.key_press_state == KeyPressState::Down && !self.selector_keys.contains(&(*id, key.key_code)))
@@ -646,7 +670,9 @@ impl Instrument {
                 } else if selector {
                     if previous_state == KeyPressState::Up && !self.selector_keys.contains(&selector_key) {
                         self.selector_keys.push(selector_key);
-                        if let Some((_, note, _)) = self.find_key(kb_id, key_code) {
+                        if self.drum_enabled[usize::from(kb_id == KeyboardId::Secondary)] {
+                            self.open_drum_key_prompt(usize::from(kb_id == KeyboardId::Secondary), key_code);
+                        } else if let Some((_, note, _)) = self.find_key(kb_id, key_code).filter(|(_, note, _)| *note != MidiNotes::NAN) {
                             self.select_scale_root(note.to_abs_note());
                         }
                         self.set_key_state(kb_id, key_code, state);
@@ -668,6 +694,7 @@ impl Instrument {
         if self.bow_mode.is_touch_gated() {
             self.sync_pfp_notes();
         }
+        self.sync_drums();
         true
     }
 
@@ -785,6 +812,9 @@ impl Instrument {
 
     fn process_note_key(&mut self, kb_id: KeyboardId, key_code: u16, base_note: MidiNotes, state: KeyPressState) {
         self.pfp_key(kb_id, key_code, state);
+        if kb_id != KeyboardId::NaK && self.drum_enabled[usize::from(kb_id == KeyboardId::Secondary)] {
+            return;
+        }
         let keyboard = match kb_id {
             KeyboardId::Primary => &self.primary_keyboard,
             KeyboardId::Secondary => &self.secondary_keyboard,
@@ -904,9 +934,10 @@ impl Instrument {
                     }
                     // Drone pedal
                     0xA2 => { // LeftCtrl
-                        if self.arp_scheduler.is_some() {
-                            let player = self.multiplayer.active_player.unwrap_or(usize::from(kb_id == KeyboardId::Secondary));
-                            if let Err(error) = self.arpeggiator_drone(player) {
+                        let player = self.multiplayer.active_player.unwrap_or(usize::from(kb_id == KeyboardId::Secondary));
+                        if self.arpeggiates_keyboard(player) && !self.drum_enabled[player] {
+                            let arp_player = self.arp_shared_owner.unwrap_or(player);
+                            if let Err(error) = self.arpeggiator_drone(arp_player) {
                                 eprintln!("Could not latch arpeggiator drone: {error}");
                                 self.set_console_message(Some(error));
                             }
@@ -1065,14 +1096,15 @@ pub(crate) const ROW_KEY_CODES: [&[u16]; ROW_COUNT] = [
 
 fn rebuild_note_keys(keyboard: &mut Keyboard, master_pitch: i32, h: i32, v: i32, offsets: [i32; ROW_COUNT]) {
     keyboard.note_keys = ROW_KEY_CODES.iter().enumerate().map(|(row, codes)| {
-        codes.iter().enumerate().filter_map(|(col, &key_code)| {
-            let note = MidiNotes::from_pitch_value(master_pitch + row as i32 * v + col as i32 * h + offsets[row])?;
+        codes.iter().enumerate().map(|(col, &key_code)| {
+            let note = MidiNotes::from_pitch_value(master_pitch + row as i32 * v + col as i32 * h + offsets[row])
+                .unwrap_or(MidiNotes::NAN);
             let state = keyboard.note_keys.iter().flatten().find(|key| key.key_code == key_code)
                 .map_or(KeyPressState::Up, |key| key.key_press_state);
-            Some(keyboard::KKey {
+            keyboard::KKey {
                 text: key_text(key_code), key_code, key_press_state: state, midi_note: note,
                 key_type: KKeyType::Note, base_background: note.to_abs_note().get_standard_color(),
-            })
+            }
         }).collect()
     }).collect();
 }
@@ -1186,6 +1218,16 @@ impl Instrument {
             keyboard.raw_device_name.is_some()
                 && effective(id, keyboard, note).is_some_and(|note| self.player_drone_contains(id, note))
         };
+        let drum_label = |player: usize, code: u16| {
+            self.drum_enabled[player].then(|| {
+                self.drum_library.layout(self.drum_library.selected[player])
+                    .and_then(|layout| layout.key(code))
+                    .map_or_else(|| "-".into(), |key| {
+                        if !key.label.is_empty() { key.label.clone() }
+                        else { key.note.map_or_else(|| "-".into(), |note| note.to_string()) }
+                    })
+            })
+        };
         ViewModel {
             clock: self.clock_view_at(std::time::Instant::now()),
             arpeggiator_editor: self.arpeggiator_editor_view(),
@@ -1222,6 +1264,7 @@ impl Instrument {
                         is_active_key: false,
                         is_drone: is_drone(KeyboardId::Primary, &self.primary_keyboard, k.midi_note),
                         arp_cell: self.arpeggiator_cell(k.key_code),
+                        drum_label: drum_label(0, k.key_code),
                     }).collect()
                 }).collect(),
                 fun_keys: self.primary_keyboard.fun_keys.iter().map(|k| KeyView {
@@ -1236,6 +1279,7 @@ impl Instrument {
                     is_active_key: false,
                     is_drone: false,
                     arp_cell: None,
+                    drum_label: None,
                 }).collect(),
             },
             secondary_keyboard: KeyboardView {
@@ -1262,6 +1306,7 @@ impl Instrument {
                         is_active_key: false,
                         is_drone: is_drone(KeyboardId::Secondary, &self.secondary_keyboard, k.midi_note),
                         arp_cell: self.arpeggiator_cell(k.key_code),
+                        drum_label: drum_label(1, k.key_code),
                     }).collect()
                 }).collect(),
                 fun_keys: self.secondary_keyboard.fun_keys.iter().map(|k| KeyView {
@@ -1276,6 +1321,7 @@ impl Instrument {
                     is_active_key: false,
                     is_drone: false,
                     arp_cell: None,
+                    drum_label: None,
                 }).collect(),
             },
             layout_preset: self.layout_preset(),

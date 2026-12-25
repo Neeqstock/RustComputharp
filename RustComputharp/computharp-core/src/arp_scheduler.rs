@@ -49,8 +49,12 @@ pub(crate) enum ClockEvent {
     NoteOff(crate::view_model::ControlSource, u8),
     Retrigger(crate::view_model::ControlSource, u8, u8),
     DroneOn(crate::view_model::ControlSource, u8, u8),
-    Suspend(Sender<()>),
-    Resume(Sender<()>),
+    DrumOn(usize, u8, u8, u8, bool),
+    DrumOff(usize, u8, u8),
+    ClearDrums(usize, Sender<Result<(), String>>),
+    ClearNotes(crate::view_model::ControlSource, Sender<()>),
+    Suspend(Sender<Result<(), String>>),
+    Resume(Sender<Result<(), String>>),
     Shutdown,
 }
 
@@ -376,6 +380,21 @@ mod tests {
         assert!(receiver.try_recv().is_err());
     }
 
+    #[test]
+    fn clock_input_fans_out_to_arpeggiator_and_quantizer() {
+        let input = ClockInput::default();
+        let (arp_sender, arp_receiver) = mpsc::channel();
+        let (quantizer_sender, quantizer_receiver) = mpsc::channel();
+        *input.target.lock().unwrap() = Some((ClockSource::Midi, arp_sender));
+        input.attach_quantizer(ClockSource::Midi, quantizer_sender).unwrap();
+        let at = Instant::now();
+        input.midi(&[0xF8], at).unwrap();
+        assert!(matches!(arp_receiver.try_recv(), Ok(Command { action: Action::Midi(data, received), .. })
+            if data == [0xF8] && received == at));
+        assert!(matches!(quantizer_receiver.try_recv(), Ok(ClockEvent::Midi(data, received))
+            if data == [0xF8] && received == at));
+    }
+
     struct FakeMidi {
         source: ControlSource,
         events: Sender<(ControlSource, u8, u8)>,
@@ -487,6 +506,7 @@ mod tests {
         }
         scheduler.start().unwrap();
         instrument.arp_scheduler = Some(scheduler);
+        instrument.arp_enabled_players = [true; 2];
         assert_eq!(events.recv_timeout(Duration::from_secs(2)).unwrap(), (ControlSource::Touchpad, 60, 100));
         assert_eq!(events.recv_timeout(Duration::from_secs(2)).unwrap(), (ControlSource::Pmp, 61, 100));
         instrument.midi_panic();
@@ -509,6 +529,7 @@ mod tests {
         scheduler.pattern(0, pattern).unwrap();
         scheduler.gate(0, 100).unwrap();
         instrument.arp_scheduler = Some(scheduler);
+        instrument.arp_enabled_players = [true; 2];
         let key = crate::ROW_KEY_CODES[1][0];
         assert!(instrument.process_key_event("keyboard", key, KeyPressState::Down));
         assert!(events.try_recv().is_err());
@@ -517,6 +538,148 @@ mod tests {
         assert_eq!(events.recv_timeout(Duration::from_secs(2)).unwrap(), (ControlSource::Touchpad, pitch, 127));
         instrument.process_key_event("keyboard", key, KeyPressState::Up);
         assert_eq!(events.recv_timeout(Duration::from_secs(2)).unwrap(), (ControlSource::Touchpad, pitch, 0));
+    }
+
+    #[test]
+    fn shared_arp_combines_keyboard_keys_and_uses_the_activator_route() {
+        use crate::arpeggiator::ArpeggiatorConfig;
+        use crate::keyboard::KeyPressState::{Down, Up};
+        let (output, events) = mpsc::channel();
+        let mut instrument = crate::Instrument::new(Box::new(FakeMidi {
+            source: ControlSource::Touchpad, events: output,
+        }));
+        instrument.set_primary_device("first".into());
+        instrument.set_secondary_device("second".into());
+        instrument.configure_arpeggiator(ArpeggiatorConfig {
+            clock: ClockSource::Midi, gate: 100, ..Default::default()
+        }).unwrap();
+        instrument.set_arpeggiator_pattern(1, Pattern::from_rows([1, 0, 0, 0, 0]), true).unwrap();
+        instrument.set_arpeggiator_shared(true).unwrap();
+        instrument.set_arpeggiator_player_enabled(1, true).unwrap();
+        let key = crate::ROW_KEY_CODES[0][0];
+        instrument.process_key_event("first", key, Down);
+        instrument.process_key_event("second", key, Down);
+        assert_eq!(instrument.arp_held[1].len(), 2);
+        assert_ne!(instrument.arp_held[1][0].key, instrument.arp_held[1][1].key);
+        instrument.arpeggiator_midi_clock(&[0xFA], Instant::now()).unwrap();
+        instrument.arpeggiator_midi_clock(&[0xF8], Instant::now()).unwrap();
+        let (source, pitch, velocity) = events.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(source, ControlSource::Pmp);
+        assert!(velocity > 0);
+        instrument.process_key_event("first", key, Up);
+        assert!(events.try_recv().is_err());
+        instrument.process_key_event("second", key, Up);
+        assert_eq!(events.recv_timeout(Duration::from_secs(1)).unwrap(), (source, pitch, 0));
+    }
+
+    #[test]
+    fn shared_pattern_selection_restores_individual_selections() {
+        use crate::arpeggiator::SavedPattern;
+        let (output, _events) = mpsc::channel();
+        let mut instrument = crate::Instrument::new(Box::new(FakeMidi {
+            source: ControlSource::Touchpad, events: output,
+        }));
+        let patterns: Vec<_> = (1..=3).map(|id| SavedPattern {
+            id, name: format!("Pattern {id}"), pattern: Pattern::from_rows([id, 0, 0, 0, 0]),
+        }).collect();
+        instrument.set_saved_patterns(patterns).unwrap();
+        instrument.restore_arpeggiator_selections([Some(1), Some(2)]).unwrap();
+        instrument.set_arpeggiator_shared(true).unwrap();
+        instrument.set_arpeggiator_player_enabled(1, true).unwrap();
+        instrument.select_arpeggiator_pattern(0, 3).unwrap();
+        assert_eq!(instrument.arpeggiator_pattern_id(0), Some(3));
+        assert_eq!(instrument.arpeggiator_pattern(1), Some(Pattern::from_rows([3, 0, 0, 0, 0])));
+        assert_eq!(instrument.saved_arpeggiator_selections(), [Some(1), Some(2)]);
+        instrument.set_arpeggiator_shared(false).unwrap();
+        assert_eq!(instrument.saved_arpeggiator_selections(), [Some(1), Some(2)]);
+        assert_eq!(instrument.arpeggiator_pattern(1), Some(Pattern::from_rows([2, 0, 0, 0, 0])));
+    }
+
+    #[test]
+    fn shared_drone_from_either_keyboard_latches_the_owner_pattern() {
+        use crate::keyboard::KeyPressState::{Down, Up};
+        let (output, events) = mpsc::channel();
+        let mut instrument = crate::Instrument::new(Box::new(FakeMidi {
+            source: ControlSource::Touchpad, events: output,
+        }));
+        instrument.set_primary_device("first".into());
+        instrument.set_secondary_device("second".into());
+        instrument.configure_arpeggiator(crate::arpeggiator::ArpeggiatorConfig {
+            clock: ClockSource::Midi, gate: 100, ..Default::default()
+        }).unwrap();
+        instrument.set_arpeggiator_pattern(1, Pattern::from_rows([1, 0, 0, 0, 0]), true).unwrap();
+        instrument.set_arpeggiator_shared(true).unwrap();
+        instrument.set_arpeggiator_player_enabled(1, true).unwrap();
+        let key = crate::ROW_KEY_CODES[0][0];
+        instrument.process_key_event("first", key, Down);
+        instrument.arpeggiator_midi_clock(&[0xFA], Instant::now()).unwrap();
+        instrument.arpeggiator_midi_clock(&[0xF8], Instant::now()).unwrap();
+        let (source, pitch, _) = events.recv_timeout(Duration::from_secs(1)).unwrap();
+        instrument.process_key_event("first", 0xA2, Down);
+        instrument.process_key_event("first", 0xA2, Up);
+        instrument.process_key_event("first", key, Up);
+        assert!(events.recv_timeout(Duration::from_millis(50)).is_err());
+        instrument.arpeggiator_midi_clock(&[0xFC], Instant::now()).unwrap();
+        assert_eq!(events.recv_timeout(Duration::from_secs(1)).unwrap(), (source, pitch, 0));
+    }
+
+    #[test]
+    fn changing_one_multiplayer_mode_preserves_other_quantized_notes() {
+        use crate::keyboard::KeyPressState::{Down, Up};
+        use crate::view_model::BowModeView;
+        let (output, events) = mpsc::channel();
+        let mut instrument = crate::Instrument::new(Box::new(FakeMidi {
+            source: ControlSource::Touchpad, events: output,
+        }));
+        instrument.set_primary_device("first".into());
+        instrument.set_secondary_device("second".into());
+        instrument.multiplayer.enabled = true;
+        instrument.configure_arpeggiator(crate::arpeggiator::ArpeggiatorConfig {
+            clock: ClockSource::Midi, ..Default::default()
+        }).unwrap();
+        let mut quantizer = instrument.quantizer_config();
+        quantizer.enabled = true;
+        instrument.configure_quantizer(quantizer).unwrap();
+        let key = crate::ROW_KEY_CODES[0][0];
+        instrument.process_key_event("first", key, Down);
+        instrument.process_key_event("second", key, Down);
+        let first = events.recv_timeout(Duration::from_secs(1)).unwrap();
+        let second = events.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!((first.0, second.0), (ControlSource::Touchpad, ControlSource::Pmp));
+        instrument.set_player_mode(0, BowModeView::Pad).unwrap();
+        assert_eq!(events.recv_timeout(Duration::from_secs(1)).unwrap(), (first.0, first.1, 0));
+        assert!(events.recv_timeout(Duration::from_millis(50)).is_err());
+        instrument.process_key_event("second", key, Up);
+        assert_eq!(events.recv_timeout(Duration::from_secs(1)).unwrap(), (second.0, second.1, 0));
+    }
+
+    #[test]
+    fn changing_other_player_mode_preserves_shared_arpeggio() {
+        use crate::keyboard::KeyPressState::{Down, Up};
+        use crate::view_model::BowModeView;
+        let (output, events) = mpsc::channel();
+        let mut instrument = crate::Instrument::new(Box::new(FakeMidi {
+            source: ControlSource::Touchpad, events: output,
+        }));
+        instrument.set_primary_device("first".into());
+        instrument.set_secondary_device("second".into());
+        instrument.multiplayer.enabled = true;
+        instrument.configure_arpeggiator(crate::arpeggiator::ArpeggiatorConfig {
+            clock: ClockSource::Midi, gate: 100, ..Default::default()
+        }).unwrap();
+        instrument.set_arpeggiator_pattern(1, Pattern::from_rows([1, 0, 0, 0, 0]), true).unwrap();
+        instrument.set_arpeggiator_shared(true).unwrap();
+        instrument.set_arpeggiator_player_enabled(1, true).unwrap();
+        let key = crate::ROW_KEY_CODES[0][0];
+        instrument.process_key_event("first", key, Down);
+        instrument.process_key_event("second", key, Down);
+        instrument.arpeggiator_midi_clock(&[0xFA], Instant::now()).unwrap();
+        instrument.arpeggiator_midi_clock(&[0xF8], Instant::now()).unwrap();
+        let (source, pitch, _) = events.recv_timeout(Duration::from_secs(1)).unwrap();
+        instrument.set_player_mode(0, BowModeView::Pad).unwrap();
+        assert!(events.recv_timeout(Duration::from_millis(50)).is_err());
+        instrument.process_key_event("second", key, Up);
+        assert_eq!(events.recv_timeout(Duration::from_secs(1)).unwrap(), (source, pitch, 0));
     }
 
     #[test]
@@ -536,6 +699,7 @@ mod tests {
         scheduler.pattern(0, pattern).unwrap();
         scheduler.gate(0, 100).unwrap();
         instrument.arp_scheduler = Some(scheduler);
+        instrument.arp_enabled_players = [true; 2];
         let key = crate::ROW_KEY_CODES[1][0];
         instrument.process_key_event("keyboard", key, KeyPressState::Down);
         instrument.process_touchpad(TouchpadFrame {
@@ -567,6 +731,7 @@ mod tests {
             scheduler.pattern(0, Pattern::from_rows([1, 0, 0, 0, 0])).unwrap();
             scheduler.gate(0, 100).unwrap();
             instrument.arp_scheduler = Some(scheduler);
+            instrument.arp_enabled_players = [true; 2];
             instrument.process_key_event("keyboard", crate::ROW_KEY_CODES[1][0], KeyPressState::Down);
             instrument.process_touchpad(TouchpadFrame {
                 position: Some((0.5, 0.0)), contacts: vec![(0.5, 0.0)],
@@ -661,7 +826,7 @@ mod tests {
         pattern.toggle(0, 0).unwrap();
         instrument.set_arpeggiator_pattern(0, pattern, true).unwrap();
         instrument.configure_arpeggiator(ArpeggiatorConfig {
-            bpm: 20, subdivision: 4, gate: 100, ..Default::default()
+            clock: ClockSource::Midi, bpm: 20, subdivision: 4, gate: 100, ..Default::default()
         }).unwrap();
         let key = crate::ROW_KEY_CODES[0][0];
         instrument.process_key_event("keyboard", key, KeyPressState::Down);
@@ -679,7 +844,9 @@ mod tests {
         instrument.set_arpeggiator_enabled(false).unwrap();
         assert!(!instrument.arpeggiator_enabled());
         assert_eq!(instrument.view_model().playback, crate::view_model::PlaybackView::Normal);
-        assert!(events.try_recv().is_err());
+        assert_eq!(events.recv_timeout(Duration::from_secs(1)).unwrap(), (ControlSource::Touchpad, pitch, 127));
+        instrument.process_key_event("keyboard", key, KeyPressState::Up);
+        assert_eq!(events.recv_timeout(Duration::from_secs(1)).unwrap(), (ControlSource::Touchpad, pitch, 0));
     }
 
     #[test]
@@ -982,7 +1149,7 @@ mod tests {
     }
 
     #[test]
-    fn quantizer_shortcut_is_independent_and_bypassed_while_arp_plays() {
+    fn quantizer_shortcut_is_independent_while_arp_plays() {
         use crate::arpeggiator::ArpeggiatorConfig;
         use crate::keyboard::KeyPressState::{Down, Up};
         let (output, events) = mpsc::channel();
@@ -1006,8 +1173,8 @@ mod tests {
         instrument.set_arpeggiator_pattern(0, Pattern::from_rows([1, 0, 0, 0, 0]), true).unwrap();
         instrument.set_arpeggiator_enabled(true).unwrap();
         assert!(instrument.quantizer_config().enabled);
-        assert!(instrument.quantizer_runtime.is_none());
-        assert_eq!(instrument.quantizer_status().as_deref(), Some("Bypass: arpeggiator active"));
+        assert!(instrument.quantizer_runtime.is_some());
+        assert_eq!(instrument.quantizer_status().as_deref(), Some("Bypass: clock stopped or unavailable"));
         instrument.process_key_event("first", crate::ROW_KEY_CODES[0][0], Down);
         instrument.arpeggiator_midi_clock(&[0xFA], Instant::now()).unwrap();
         instrument.arpeggiator_midi_clock(&[0xF8], Instant::now()).unwrap();
@@ -1019,7 +1186,7 @@ mod tests {
         assert!(events.try_recv().is_err(), "toggling the bypassed quantizer must not interrupt the arp");
         shortcut(&mut instrument, "second");
         assert!(instrument.quantizer_config().enabled);
-        assert!(instrument.quantizer_runtime.is_none());
+        assert!(instrument.quantizer_runtime.is_some());
         assert!(events.try_recv().is_err());
         instrument.arpeggiator_midi_clock(&[0xFC], Instant::now()).unwrap();
         assert_eq!(events.recv_timeout(Duration::from_secs(1)).unwrap(), (source, pitch, 0));

@@ -169,6 +169,10 @@ pub struct MidirPort {
     numpad_connections: [Option<MidiOutputConnection>; 2],
     #[cfg(not(target_os = "linux"))]
     numpad_names: [Option<String>; 2],
+    #[cfg(not(target_os = "linux"))]
+    drum_connections: [Option<MidiOutputConnection>; 2],
+    #[cfg(not(target_os = "linux"))]
+    drum_names: [Option<String>; 2],
 }
 
 /// Dedicated virtual clock output on Linux, or a separately selected output on Windows.
@@ -225,6 +229,10 @@ impl MidirPort {
             numpad_connections: [None, None],
             #[cfg(not(target_os = "linux"))]
             numpad_names: [None, None],
+            #[cfg(not(target_os = "linux"))]
+            drum_connections: [None, None],
+            #[cfg(not(target_os = "linux"))]
+            drum_names: [None, None],
         };
         this.refresh_ports()?;
         Ok(this)
@@ -325,6 +333,7 @@ impl MidirPort {
             .ok_or("The current MIDI output is no longer available")?;
         let second = self.ports.iter().position(|(_, name)| {
             name != &self.ports[first].1 && !self.numpad_names.iter().flatten().any(|pad| pad == name)
+                && !self.drum_names.iter().flatten().any(|drum| drum == name)
         }).ok_or("Multiplayer needs two MIDI destinations not used by a numpad; create loopback ports and refresh outputs")?;
         let connect = |index: usize| -> Result<MidiOutputConnection, String> {
             MidiOutput::new("Computharp").map_err(|error| error.to_string())?
@@ -336,6 +345,59 @@ impl MidirPort {
 }
 
 impl MidiPort for MidirPort {
+    fn drum_output_choices(&self) -> Vec<String> {
+        #[cfg(target_os = "linux")]
+        { vec!["Drums virtual output".into()] }
+        #[cfg(not(target_os = "linux"))]
+        { self.ports.iter().map(|(_, name)| name.clone()).collect() }
+    }
+
+    fn configure_drum_output(&mut self, player: usize, destination: Option<&str>) -> Result<(), String> {
+        if player >= 2 { return Err("Invalid drum player".into()); }
+        #[cfg(target_os = "linux")]
+        {
+            if destination.is_none() || destination == Some("Drums virtual output") { Ok(()) }
+            else { Err("Linux drum outputs are fixed virtual ports".into()) }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            if self.drum_names[player].as_deref() == destination { return Ok(()); }
+            let Some(name) = destination else {
+                self.drum_connections[player] = None;
+                self.drum_names[player] = None;
+                return Ok(());
+            };
+            if self.current_port_name.as_deref() == Some(name)
+                || self.player_names.iter().flatten().any(|other| other == name)
+                || self.numpad_names.iter().flatten().any(|other| other == name)
+                || self.drum_names[1 - player].as_deref() == Some(name)
+            {
+                return Err("Choose a MIDI port not used by another output".into());
+            }
+            let ports = Self::enumerate_ports().map_err(|error| error.to_string())?;
+            let mut matching = ports.iter().filter(|(_, candidate)| candidate == name);
+            let (port, _) = matching.next().ok_or_else(|| format!("MIDI output '{name}' was not found"))?;
+            if matching.next().is_some() { return Err(format!("MIDI output name '{name}' is ambiguous")); }
+            let connection = MidiOutput::new("Computharp Drums").map_err(|error| error.to_string())?
+                .connect(port, "Computharp Drums")
+                .map_err(|error| format!("Could not connect drum MIDI output '{name}': {error}"))?;
+            self.drum_connections[player] = Some(connection);
+            self.drum_names[player] = Some(name.into());
+            Ok(())
+        }
+    }
+
+    fn send_drum_message(&mut self, player: usize, message: [u8; 3]) -> Result<(), String> {
+        if player >= 2 { return Err("Invalid drum player".into()); }
+        #[cfg(target_os = "linux")]
+        { self.output.send(player + 4, &message) }
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.drum_connections[player].as_mut().ok_or("Drum MIDI output is not connected")?
+                .send(&message).map_err(|error| format!("Drum MIDI send failed: {error}"))
+        }
+    }
+
     fn numpad_output_choices(&self) -> Vec<String> {
         #[cfg(target_os = "linux")]
         { vec![computharp_core::midi::NUMPAD_LINUX_OUTPUT.into()] }
@@ -365,6 +427,7 @@ impl MidiPort for MidirPort {
             if self.current_port_name.as_deref() == Some(destination)
                 || self.player_names.iter().any(|name| name.as_deref() == Some(destination))
                 || self.numpad_names[1 - player].as_deref() == Some(destination)
+                || self.drum_names.iter().any(|name| name.as_deref() == Some(destination))
             {
                 return Err("Choose a MIDI port not used by a keyboard or the other numpad; use Keyboard to share its output".into());
             }
@@ -527,9 +590,10 @@ impl MidiPort for MidirPort {
         {
         #[cfg(not(target_os = "linux"))]
         if selections.shared.iter().chain(selections.players.iter().flatten())
-            .any(|name| self.numpad_names.iter().flatten().any(|pad| pad == name))
+            .any(|name| self.numpad_names.iter().flatten().chain(self.drum_names.iter().flatten())
+                .any(|other| other == name))
         {
-            return Err("A keyboard output is already used by a numpad".into());
+            return Err("A keyboard output is already used by a numpad or drums".into());
         }
         #[cfg(not(target_os = "linux"))]
         validate_player_selections(self.multiplayer_output_enabled, &selections.players)?;
@@ -615,8 +679,10 @@ impl MidiPort for MidirPort {
         #[cfg(not(target_os = "linux"))]
         {
         #[cfg(not(target_os = "linux"))]
-        if self.numpad_names.iter().flatten().any(|name| name == &self.ports[index].1) {
-            eprintln!("MIDI output is already used by a numpad");
+        if self.numpad_names.iter().flatten().chain(self.drum_names.iter().flatten())
+            .any(|name| name == &self.ports[index].1)
+        {
+            eprintln!("MIDI output is already used by a numpad or drums");
             return false;
         }
         if self.multiplayer_output_enabled {

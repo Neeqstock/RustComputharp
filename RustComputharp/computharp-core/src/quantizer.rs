@@ -127,6 +127,16 @@ impl NoteState {
         }
     }
 
+    pub(crate) fn retrigger_or_on(
+        &mut self, source: ControlSource, pitch: u8, velocity: u8,
+    ) -> Vec<NoteEvent> {
+        if self.notes.contains_key(&(source.index(), pitch)) {
+            self.retrigger(source, pitch, velocity, true)
+        } else {
+            self.note_on(source, pitch, velocity).into_iter().collect()
+        }
+    }
+
     pub(crate) fn note_off(&mut self, source: ControlSource, pitch: u8) -> Option<NoteEvent> {
         let key = (source.index(), pitch);
         match self.notes.get(&key).map(|(_, note)| *note) {
@@ -181,6 +191,26 @@ impl NoteState {
         }).collect();
         self.notes.clear();
         events
+    }
+
+    pub(crate) fn clear_source(&mut self, source: ControlSource) -> Vec<NoteEvent> {
+        let mut events = Vec::new();
+        self.notes.retain(|&(_, pitch), (candidate, note)| {
+            if *candidate != source { return true; }
+            if !matches!(*note, Note::PendingOn(_)) {
+                events.push(NoteEvent::Off { source, pitch });
+            }
+            false
+        });
+        events
+    }
+
+    pub(crate) fn restore_failed_off(&mut self, source: ControlSource, pitch: u8) {
+        self.notes.insert((source.index(), pitch), (source, Note::Sounding));
+    }
+
+    pub(crate) fn forget_failed_on(&mut self, source: ControlSource, pitch: u8) {
+        self.notes.remove(&(source.index(), pitch));
     }
 
     fn quantizing(&self) -> bool { self.config.enabled && self.clock_running }

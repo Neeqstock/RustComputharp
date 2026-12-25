@@ -11,7 +11,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 const FORMAT: &str = "computharp-mapping";
-const VERSION: u32 = 5;
+const VERSION: u32 = 6;
 const MAX_NAME_CHARS: usize = 40;
 
 #[derive(Serialize, Deserialize)]
@@ -96,6 +96,14 @@ struct Configuration {
     multiplayer_enabled: bool,
     player_modes: [String; 2],
     player_channels: [u8; 2],
+    #[serde(default)]
+    drum_library: Option<settings::DrumLibrarySetting>,
+    #[serde(default)]
+    drum_enabled: [bool; 2],
+    #[serde(default)]
+    drum_outputs: [Option<String>; 2],
+    #[serde(default)]
+    arpeggiator_shared: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -289,6 +297,10 @@ fn encode(name: &str, settings: &Settings, complete: bool) -> Result<String, Str
             multiplayer_enabled: settings.multiplayer_enabled,
             player_modes: settings.player_modes.map(|mode| mode.key().into()),
             player_channels: settings.player_channels,
+            drum_library: Some((&settings.drum_library).into()),
+            drum_enabled: settings.drum_enabled,
+            drum_outputs: settings.drum_outputs.clone(),
+            arpeggiator_shared: settings.arpeggiator.shared,
         }),
     };
     serde_json::to_string_pretty(&contents).map_err(|error| error.to_string())
@@ -392,6 +404,10 @@ fn read_mapping(path: &Path) -> Result<(String, Settings, bool), String> {
         settings.midi_input = config.midi_input;
         settings.midi_outputs = config.midi_outputs;
         settings.numpad_routes = config.numpad_routes;
+        settings.drum_library = config.drum_library.map(Into::into).unwrap_or_default();
+        settings.drum_enabled = config.drum_enabled;
+        settings.drum_outputs = config.drum_outputs;
+        settings.arpeggiator.shared = config.arpeggiator_shared;
         settings.keyboard_octaves = config.keyboard_octaves;
         settings.keyboard_transposes = config.keyboard_transposes;
         [settings.primary_keyboard_device, settings.secondary_keyboard_device] = config.keyboard_devices;
@@ -700,17 +716,21 @@ mod tests {
         let mut settings = Settings::default();
         settings.clock_meter = settings::ClockMeterSetting { numerator: 3, denominator: 4 };
         settings.surface_sources_swapped = true;
+        settings.arpeggiator.shared = true;
         save(&directory, "full", &settings).unwrap();
         assert_eq!(load(&directory, "full").unwrap().clock_meter, settings.clock_meter);
         assert!(load(&directory, "full").unwrap().surface_sources_swapped);
+        assert!(load(&directory, "full").unwrap().arpeggiator.shared);
 
         let path = directory.join("full.json");
         let mut json: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         json["configuration"].as_object_mut().unwrap().remove("clock_meter");
         json["configuration"].as_object_mut().unwrap().remove("surface_sources_swapped");
+        json["configuration"].as_object_mut().unwrap().remove("arpeggiator_shared");
         std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
         assert_eq!(load(&directory, "full").unwrap().clock_meter, settings::ClockMeterSetting::default());
         assert!(!load(&directory, "full").unwrap().surface_sources_swapped);
+        assert!(!load(&directory, "full").unwrap().arpeggiator.shared);
 
         json["configuration"]["clock_meter"] = serde_json::json!({"numerator": 6, "denominator": 8});
         std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
@@ -905,7 +925,7 @@ mod tests {
         for (label, broken) in [
             ("not json", "{".to_string()),
             ("wrong format", good.replace("computharp-mapping", "other")),
-            ("future version", good.replace("\"version\": 5", "\"version\": 6")),
+            ("future version", good.replace("\"version\": 6", "\"version\": 7")),
             ("missing output", good.replace("output_touchpad_pad", "output_touchpad_padx")),
             ("bad destination", good.replace("cc:74", "cc:300")),
             ("bad voicing", good.replace("polyphonic", "chorus")),
@@ -978,7 +998,7 @@ mod tests {
         let future_file = source_folder.join("future.json");
         let future_json = String::from_utf8(external_contents)
             .unwrap()
-            .replace("\"version\": 5", "\"version\": 6");
+            .replace("\"version\": 6", "\"version\": 7");
         std::fs::write(&future_file, future_json).unwrap();
         assert!(import_file(&imported, &future_file).unwrap_err().contains("unsupported version"));
         assert_eq!(list(&imported).unwrap(), ["Portable"]);

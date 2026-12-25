@@ -25,11 +25,19 @@ pub struct SurfaceControl {
     pub value: u8,
     pub active: bool,
     pub source: crate::view_model::ControlSource,
+    pub reset_default: Option<u8>,
 }
 
 /// Trait for MIDI output ports.
 /// Converted from NITHdmis.Modules.MIDI.IMidiModule.
 pub trait MidiPort: Send + 'static {
+    fn drum_output_choices(&self) -> Vec<String> { Vec::new() }
+    fn configure_drum_output(&mut self, _player: usize, _destination: Option<&str>) -> Result<(), String> {
+        Err("This MIDI backend does not support drum outputs".into())
+    }
+    fn send_drum_message(&mut self, _player: usize, _message: [u8; 3]) -> Result<(), String> {
+        Err("This MIDI backend does not support drum outputs".into())
+    }
     fn set_surface_mapping_enabled(&mut self, _enabled: bool) {}
     fn set_surface_controls(&mut self, controls: &[SurfaceControl]) {
         for control in controls {

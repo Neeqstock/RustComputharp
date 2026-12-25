@@ -65,6 +65,8 @@ impl Instrument {
     pub(crate) fn player_pedal(&self, id: KeyboardId) -> bool {
         if !self.multiplayer.enabled { return self.octave_pedal; }
         match id {
+            KeyboardId::Primary if self.multiplayer.active_player == Some(0) => self.octave_pedal,
+            KeyboardId::Secondary if self.multiplayer.active_player == Some(1) => self.octave_pedal,
             KeyboardId::Primary => self.multiplayer.players[0].octave_pedal,
             KeyboardId::Secondary => self.multiplayer.players[1].octave_pedal,
             KeyboardId::NaK => false,

@@ -234,6 +234,7 @@ impl PatternEditor {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EditorTransition {
     Select { player: usize, pattern_id: u64 },
+    Create { player: usize },
     Close,
     Instrument,
     Mapping,
@@ -278,6 +279,9 @@ impl EditorSession {
         if self.pending.is_some() { return Err("A pattern save is already in progress"); }
         if let EditorTransition::Select { player, pattern_id } = transition {
             if player >= 2 || pattern_id == 0 { return Err("Invalid pattern selection"); }
+        }
+        if let EditorTransition::Create { player } = transition {
+            if player >= 2 { return Err("Invalid pattern player"); }
         }
         if self.is_dirty() {
             self.pending = Some(transition);
@@ -412,6 +416,8 @@ pub struct HeldNote {
     pub velocity: u8,
 }
 
+pub(crate) const SHARED_SECONDARY_KEY: u16 = 0x100;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NoteEvent {
     On { pitch: u8, velocity: u8 },
@@ -472,9 +478,15 @@ impl Player {
             return Vec::new();
         };
         let pitch = self.sounding.remove(index).pitch;
-        if !self.sounding.iter().any(|note| note.pitch == pitch) {
-            vec![NoteEvent::Off { pitch }]
-        } else { Vec::new() }
+        if self.sounding.iter().any(|note| note.pitch == pitch) { return Vec::new(); }
+        // In the shared arp, either keyboard may continue holding the same pitch.
+        if let Some(replacement) = self.held.iter().find(|held| {
+            held.pitch == pitch && (held.key ^ note.key) & SHARED_SECONDARY_KEY != 0
+        }).copied() {
+            self.sounding.push(replacement);
+            return Vec::new();
+        }
+        vec![NoteEvent::Off { pitch }]
     }
 
     pub fn stop(&mut self) -> Vec<NoteEvent> {

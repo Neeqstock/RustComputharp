@@ -8,6 +8,7 @@ use computharp_core::music::{AbsNotes, ScaleCodes};
 use computharp_core::layout::{validate_rules, validate_row_offsets, ROW_COUNT};
 use computharp_core::arpeggiator::{ArpeggiatorConfig, ClockSource, GateSource, NoteMode};
 use computharp_core::quantizer::QuantizerConfig;
+use computharp_core::drums::{DrumKey, DrumLayout, DrumLibrary};
 use computharp_core::surface_mapping::{MappingBank, MappingCard, MappingLibrary, validate_cards};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -54,6 +55,9 @@ pub struct Settings {
     pub row_offsets: [i32; ROW_COUNT],
     pub saved_layouts: Vec<SavedLayoutSetting>,
     pub saved_patterns: Vec<SavedPatternSetting>,
+    pub drum_library: DrumLibrary,
+    pub drum_enabled: [bool; 2],
+    pub drum_outputs: [Option<String>; 2],
     pub arpeggiator: ArpeggiatorSetting,
     pub quantizer: QuantizerSetting,
     pub clock_meter: ClockMeterSetting,
@@ -214,6 +218,49 @@ pub struct SavedPatternSetting {
     pub muted_rows: [u64; computharp_core::arpeggiator::ROWS],
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DrumKeySetting {
+    pub key_code: u16,
+    pub note: Option<u8>,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DrumLayoutSetting {
+    pub id: u64,
+    pub name: String,
+    pub keys: Vec<DrumKeySetting>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DrumLibrarySetting {
+    pub layouts: Vec<DrumLayoutSetting>,
+    pub selected: [u64; 2],
+}
+
+impl From<&DrumLibrary> for DrumLibrarySetting {
+    fn from(library: &DrumLibrary) -> Self {
+        Self { selected: library.selected, layouts: library.layouts.iter().map(|layout|
+            DrumLayoutSetting { id: layout.id, name: layout.name.clone(),
+                keys: layout.keys.iter().map(|key| DrumKeySetting {
+                    key_code: key.key_code, note: key.note, label: key.label.clone(),
+                }).collect() }).collect() }
+    }
+}
+
+impl From<DrumLibrarySetting> for DrumLibrary {
+    fn from(library: DrumLibrarySetting) -> Self {
+        Self { selected: library.selected, layouts: library.layouts.into_iter().map(|layout|
+            DrumLayout { id: layout.id, name: layout.name,
+                keys: layout.keys.into_iter().map(|key| DrumKey {
+                    key_code: key.key_code, note: key.note, label: key.label,
+                }).collect() }).collect() }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct QuantizerSetting {
@@ -259,6 +306,8 @@ pub struct ArpeggiatorSetting {
     pub note_modes: [String; 2],
     #[serde(default = "default_clock_input")]
     pub clock_input: MidiInputSetting,
+    #[serde(default)]
+    pub shared: bool,
     pub selected: [Option<u64>; 2],
 }
 
@@ -272,7 +321,7 @@ impl Default for ArpeggiatorSetting {
     fn default() -> Self {
         Self { clock: "internal".into(), bpm: 120, subdivision: 16, gate: 80,
             gate_sources: default_gate_sources(), note_modes: default_note_modes(),
-            clock_input: default_clock_input(), selected: [None; 2] }
+            clock_input: default_clock_input(), shared: false, selected: [None; 2] }
     }
 }
 
@@ -314,7 +363,7 @@ impl ArpeggiatorSetting {
     }
 
     pub fn from_config(config: ArpeggiatorConfig, selected: [Option<u64>; 2], sources: [GateSource; 2],
-        modes: [NoteMode; 2], clock_input: MidiInputSetting) -> Self {
+        modes: [NoteMode; 2], clock_input: MidiInputSetting, shared: bool) -> Self {
         Self {
             clock: match config.clock { ClockSource::Internal => "internal", ClockSource::Midi => "midi", ClockSource::Jack => "jack" }.into(),
             bpm: config.bpm, subdivision: config.subdivision, gate: config.gate, selected,
@@ -325,7 +374,7 @@ impl ArpeggiatorSetting {
             note_modes: modes.map(|mode| match mode {
                 NoteMode::Literal => "literal", NoteMode::Cyclic => "cyclic",
             }.into()),
-            clock_input,
+            clock_input, shared,
         }
     }
 }
@@ -554,6 +603,9 @@ impl Default for Settings {
             row_offsets: [0; ROW_COUNT],
             saved_layouts: Vec::new(),
             saved_patterns: Vec::new(),
+            drum_library: DrumLibrary::default(),
+            drum_enabled: [false; 2],
+            drum_outputs: Default::default(),
             arpeggiator: ArpeggiatorSetting::default(),
             quantizer: QuantizerSetting::default(),
             clock_meter: ClockMeterSetting::default(),
@@ -645,6 +697,9 @@ pub fn load(path: &Path) -> Result<Option<Settings>, String> {
         let mut row_offsets = None;
         let mut saved_layouts = None;
         let mut saved_patterns = None;
+        let mut drum_library = None;
+        let mut drum_enabled = None;
+        let mut drum_outputs = None;
         let mut arpeggiator = None;
         let mut quantizer = None;
         let mut clock_meter = None;
@@ -791,6 +846,18 @@ pub fn load(path: &Path) -> Result<Option<Settings>, String> {
                 "saved_patterns" if saved_patterns.is_none() => {
                     saved_patterns = Some(serde_json::from_str::<Vec<SavedPatternSetting>>(value.trim())
                         .map_err(|error| format!("Invalid saved patterns: {error}"))?);
+                }
+                "drum_library" if drum_library.is_none() => {
+                    drum_library = Some(DrumLibrary::from(serde_json::from_str::<DrumLibrarySetting>(value.trim())
+                        .map_err(|error| format!("Invalid drum library: {error}"))?));
+                }
+                "drum_enabled" if drum_enabled.is_none() => {
+                    drum_enabled = Some(serde_json::from_str::<[bool; 2]>(value.trim())
+                        .map_err(|error| format!("Invalid drum modes: {error}"))?);
+                }
+                "drum_outputs" if drum_outputs.is_none() => {
+                    drum_outputs = Some(serde_json::from_str::<[Option<String>; 2]>(value.trim())
+                        .map_err(|error| format!("Invalid drum outputs: {error}"))?);
                 }
                 "arpeggiator" if arpeggiator.is_none() => {
                     arpeggiator = Some(serde_json::from_str::<ArpeggiatorSetting>(value.trim())
@@ -992,6 +1059,9 @@ pub fn load(path: &Path) -> Result<Option<Settings>, String> {
             row_offsets,
             saved_layouts: saved_layouts.unwrap_or_default(),
             saved_patterns: saved_patterns.unwrap_or_default(),
+            drum_library: drum_library.unwrap_or_default(),
+            drum_enabled: drum_enabled.unwrap_or_default(),
+            drum_outputs: drum_outputs.unwrap_or_default(),
             arpeggiator: arpeggiator.unwrap_or_default(),
             quantizer: quantizer.unwrap_or_default(),
             clock_meter: clock_meter.unwrap_or_default(),
@@ -1032,6 +1102,7 @@ pub(crate) fn validate_common(settings: &Settings) -> Result<(), String> {
     }
     settings.touchpad.validate()?;
     settings.mapping_library.validate()?;
+    settings.drum_library.validate()?;
     validate_rate(settings.expression_hz)?;
     validate_rules(settings.h_rule, settings.v_rule)?;
     validate_row_offsets(settings.row_offsets)?;
@@ -1184,6 +1255,12 @@ pub fn save(path: &Path, settings: Settings) -> Result<(), String> {
             writeln!(file, "saved_layouts={}", serde_json::to_string(&settings.saved_layouts)
                 .map_err(io::Error::other)?)?;
             writeln!(file, "saved_patterns={}", serde_json::to_string(&settings.saved_patterns)
+                .map_err(io::Error::other)?)?;
+            writeln!(file, "drum_library={}", serde_json::to_string(&DrumLibrarySetting::from(&settings.drum_library))
+                .map_err(io::Error::other)?)?;
+            writeln!(file, "drum_enabled={}", serde_json::to_string(&settings.drum_enabled)
+                .map_err(io::Error::other)?)?;
+            writeln!(file, "drum_outputs={}", serde_json::to_string(&settings.drum_outputs)
                 .map_err(io::Error::other)?)?;
             writeln!(file, "arpeggiator={}", serde_json::to_string(&settings.arpeggiator)
                 .map_err(io::Error::other)?)?;
@@ -1456,6 +1533,20 @@ mod tests {
     }
 
     #[test]
+    fn drum_library_settings_round_trip_and_reject_invalid_notes() {
+        let mut library = DrumLibrary::default();
+        library.layouts[0].keys[0].label = "Closed hat".into();
+        library.selected = [1, 1];
+        let json = serde_json::to_string(&DrumLibrarySetting::from(&library)).unwrap();
+        let restored: DrumLibrary = serde_json::from_str::<DrumLibrarySetting>(&json).unwrap().into();
+        restored.validate().unwrap();
+        assert_eq!(restored, library);
+        let mut invalid = restored;
+        invalid.layouts[0].keys[0].note = Some(128);
+        assert!(invalid.validate().is_err());
+    }
+
+    #[test]
     fn quantizer_settings_round_trip_default_and_validate() {
         let directory = std::path::PathBuf::from(format!("quantizer-settings-test-{}", std::process::id()));
         std::fs::create_dir(&directory).unwrap();
@@ -1490,6 +1581,7 @@ mod tests {
             clock: "midi".into(), bpm: 142, subdivision: 32, gate: 65,
             gate_sources: ["x_inverted".into(), "y_inverted".into()], clock_input: MidiInputSetting::Virtual,
             note_modes: ["literal".into(), "cyclic".into()],
+            shared: true,
             selected: [Some(17), Some(17)],
         };
         settings.numpads[0].keys[1] = NumpadBinding::Pattern { id: 17 };
@@ -1520,6 +1612,7 @@ mod tests {
     fn old_arpeggiator_settings_default_to_literal_and_reject_invalid_modes() {
         let old = r#"{"clock":"internal","bpm":120,"subdivision":16,"gate":80,"selected":[null,null]}"#;
         let mut settings: ArpeggiatorSetting = serde_json::from_str(old).unwrap();
+        assert!(!settings.shared);
         assert_eq!(settings.note_modes().unwrap(), [NoteMode::Literal; 2]);
         settings.note_modes[1] = "unknown".into();
         assert!(settings.config().unwrap_err().contains("Invalid arpeggiator note mode"));
